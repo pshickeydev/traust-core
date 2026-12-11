@@ -72,6 +72,15 @@ class WriteTimes(Protocol):
 
 
 @runtime_checkable
+class CreateOnly(Protocol):
+    """Optional: write bytes only where none are, so two writers never both think they won."""
+
+    def put_new(self, key: ObjectKey, data: bytes) -> bool:
+        """Write `data` at `key` unless something is there; whether this call wrote it."""
+        ...
+
+
+@runtime_checkable
 class ReclamationCheck(Protocol):
     """Optional preflight for stores whose delete may hide bytes without reclaiming them."""
 
@@ -205,6 +214,25 @@ class LocalObjectStore:
 
     def exists(self, key: ObjectKey) -> bool:
         return self._path(self._rooted(missing_ok=True), key).is_file()
+
+    def put_new(self, key: ObjectKey, data: bytes) -> bool:
+        path = self._path(self._rooted(create=True), key)
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            # a hard link never replaces: whole bytes appear at the key, or nothing does
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: create {key} failed") from e
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        return True
 
     def written_at(self, key: ObjectKey) -> datetime | None:
         try:

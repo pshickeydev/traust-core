@@ -25,6 +25,7 @@ from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.base import Dto
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.repositories.objects.store import (
+    CreateOnly,
     ObjectKey,
     ObjectStore,
     ReclamationCheck,
@@ -223,8 +224,8 @@ class ArtifactRetention:
 
 class Orphans(Dto):
     """One orphan pass: artifact objects listed, unnamed bytes past the grace period (deleted
-    when applied), unnamed bytes still inside it, whether the store is bound to this catalog,
-    and the failure that ended the pass."""
+    when applied), unnamed bytes still inside it, whether the store is bound to this catalog's
+    identity, and the failure that ended the pass."""
 
     listed: int = 0
     orphaned: int = 0
@@ -241,26 +242,42 @@ class Orphans(Dto):
 class OrphanedObjects:
     """Delete the staged artifact bytes no row names once they are past `ORPHAN_GRACE`: what a
     recording left when its transaction rolled back after staging. Deleting needs the store
-    bound to this catalog (`bind`), and each batch holds the bytes lock writers of new rows
-    take shared, so a row is never admitted for bytes this pass removed."""
+    bound to this catalog's identity (`bind`), and each batch holds the bytes lock writers of
+    new rows take shared, so a row is never admitted for bytes this pass removed."""
 
     def __init__(self, objects: ObjectStore, uow: AssessmentsUnitOfWork, clock: Clock) -> None:
         self._objects = objects
         self._rows = ArtifactLane(uow)
         self._clock = clock
 
-    def bind(self) -> UUID:
-        """Bind the store to this catalog, by its first artifact row: an operator's call, made
-        once, against the catalog that wrote the store. Refused for an empty catalog and for a
-        store already bound to another."""
+    def bind(self, *, rebind: bool = False) -> UUID:
+        """Bind the store to this catalog's identity: an operator's call, made once. The marker
+        is created only where none is, so racing binds never both win; a store bound to another
+        identity (the catalog this one was restored or cloned from, say) is re-bound only with
+        `rebind`, deliberately."""
         catalog = self._rows.catalog()
         if catalog is None:
-            raise ConfigError("this catalog has no artifact rows: it cannot own the store")
+            raise ConfigError(
+                "this catalog has no identity yet: enroll it with `traust-server db upgrade "
+                "--apply` first"
+            )
+        if not isinstance(self._objects, CreateOnly):
+            raise ConfigError("the object store cannot create a key only where none is")
         bound = self._bound_to()
-        if bound not in (None, catalog):
-            raise ConfigError(f"the store is bound to catalog {bound}, not {catalog}")
-        payload = json.dumps({"artifact_id": str(catalog)}).encode()
-        self._objects.put(ObjectKey.parse(_CATALOG), payload)
+        if bound == catalog:
+            return catalog
+        if bound is not None and not rebind:
+            raise ConfigError(
+                f"the store is bound to catalog {bound}, not {catalog}: re-bind it deliberately "
+                "(--rebind) only if this catalog now owns the store"
+            )
+        marker = ObjectKey.parse(_CATALOG)
+        payload = json.dumps({"catalog_id": str(catalog)}).encode()
+        if bound is not None:
+            log.warning("orphan store re-bound from catalog %s to %s", bound, catalog)
+            self._objects.put(marker, payload)
+        elif not self._objects.put_new(marker, payload) and self._bound_to() != catalog:
+            raise ConfigError("another catalog bound the store first")
         return catalog
 
     def sweep(self, *, apply: bool) -> Orphans:
@@ -277,7 +294,9 @@ class OrphanedObjects:
             bound = catalog is not None and self._bound_to() == catalog
             if apply and not bound:
                 raise ConfigError(
-                    "the store is not bound to this catalog: run the pass with --bind first"
+                    "the store is not bound to this catalog's identity: run the pass with --bind "
+                    "first (a restored or cloned catalog has a new identity and re-binds "
+                    "deliberately)"
                 )
             if apply and isinstance(self._objects, ReclamationCheck):
                 self._objects.check_reclamation()
@@ -346,10 +365,10 @@ class OrphanedObjects:
         except NotFoundError:
             return None
         try:
-            artifact_id = json.loads(raw)["artifact_id"]
-            if not isinstance(artifact_id, str):
-                raise TypeError("artifact_id is not a string")
-            return UUID(artifact_id)
+            catalog_id = json.loads(raw)["catalog_id"]
+            if not isinstance(catalog_id, str):
+                raise TypeError("catalog_id is not a string")
+            return UUID(catalog_id)
         except (ValueError, KeyError, TypeError) as e:
             raise RepositoryError("the store's catalog binding is unreadable") from e
 

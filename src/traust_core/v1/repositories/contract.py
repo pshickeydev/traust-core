@@ -94,6 +94,7 @@ class SqlTraustUnitOfWork(SqlTablesUnitOfWork):
         self.assessment_reads = AssessmentReads(conn, tables)
         self.census_reads = CensusReads(conn, tables)
         self.artifacts = assessments.SqlArtifactRepository(conn, tables)
+        self.catalog = assessments.SqlCatalogRepository(conn, tables)
         self.occurrences = assessments.SqlOccurrenceRepository(conn, tables)
         self.locations = assessments.SqlLocationRepository(conn, tables)
         self.location_hashes = findings.SqlLocationHashRepository(conn, tables)

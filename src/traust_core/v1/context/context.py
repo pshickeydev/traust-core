@@ -892,6 +892,7 @@ class Context:
             apply_schema(engine, contracts.database_ddl(dialect))
             data_migrations.run_channel(engine, local=True)
             data_migrations.run(engine, cvss=self._advisory_cvss())
+            _enroll_catalog(engine)
             log.info(
                 "store bootstrap fresh dialect=%s: baseline schema and the whole channel applied",
                 dialect,
@@ -906,6 +907,7 @@ class Context:
             if data_migrations.channel_stamped(engine):
                 data_migrations.run_channel(engine, local=local)
                 data_migrations.run_data_channel(engine, local=local, cvss=self._advisory_cvss())
+                _enroll_catalog(engine)
             elif local:
                 # the verified prefix it carries is stamped, the remainder runs
                 # through the runner (opening is the consent), then the data
@@ -913,6 +915,7 @@ class Context:
                 data_migrations.bring_store_on_channel(engine)
                 data_migrations.run_channel(engine, local=True)
                 data_migrations.run_data_channel(engine, local=True, cvss=self._advisory_cvss())
+                _enroll_catalog(engine)
             else:
                 log.warning(
                     "configured database refused: not on the upgrade channel - its "
@@ -1017,6 +1020,7 @@ class Context:
             raise ConfigError(
                 f"the db contract's upgrade channel refused this store: {error}"
             ) from error
+        _enroll_catalog(engine)
         return stamped + ran
 
     def apply_data_migrations(self) -> list[data_migrations.DataMigration]:
@@ -1603,3 +1607,11 @@ def _sla_policy(path: Path) -> SlaPolicy:
         return SlaPolicy.model_validate(document)
     except ValueError as e:
         raise ConfigError(f"SLA policy {path}: {e}") from e
+
+
+def _enroll_catalog(engine: Engine) -> None:
+    """Write the store's identity the first time it is created or enrolled; a store that has
+    one keeps it (a restored copy that left it out gets its own)."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        uow.catalog.enroll()
+        uow.commit()

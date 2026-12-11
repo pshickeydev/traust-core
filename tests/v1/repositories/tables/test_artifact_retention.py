@@ -120,15 +120,6 @@ def test_names_among_narrows_to_the_uris_and_digests_rows_name(
     assert uow.artifacts.names_among([]) == set()
 
 
-def test_oldest_id_is_the_first_row_written(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
-    assert uow.artifacts.oldest_id() is None
-    first = _imported(seed, "artifacts/repo-liveness/first.json")
-    apart()
-    _held(seed, "artifacts/repo-liveness/second.json")
-
-    assert uow.artifacts.oldest_id() == first.id
-
-
 def test_the_bytes_lock_excludes_writers_while_the_orphan_pass_holds_it(engine: Engine) -> None:
     with SqlTraustUnitOfWork(engine) as sweeper, sweeper.write():
         sweeper.artifacts.lock_bytes(exclusive=True)

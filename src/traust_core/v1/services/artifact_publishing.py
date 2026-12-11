@@ -259,9 +259,9 @@ class ArtifactLane:
             return uow.artifacts.names_among(names)
 
     def catalog(self) -> UUID | None:
-        """The catalog's fingerprint: its first artifact row."""
+        """The catalog's identity; None until the store is enrolled."""
         with self._uow as uow:
-            return uow.artifacts.oldest_id()
+            return uow.catalog.identity()
 
     @contextmanager
     def bytes_exclusive(self) -> Iterator[Callable[[Collection[str]], set[str]]]:

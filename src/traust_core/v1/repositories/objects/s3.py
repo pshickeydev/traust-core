@@ -56,7 +56,9 @@ class _S3Paginator(Protocol):
 
 class S3Client(Protocol):
     def list_objects_v2(self, *, Bucket: str, Prefix: str, MaxKeys: int) -> _S3Page: ...
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> object: ...
+    def put_object(
+        self, *, Bucket: str, Key: str, Body: bytes, IfNoneMatch: str = ...
+    ) -> object: ...
     def get_object(self, *, Bucket: str, Key: str) -> _S3Read: ...
     def head_object(self, *, Bucket: str, Key: str) -> _S3Head: ...
     def delete_object(self, *, Bucket: str, Key: str) -> _S3Delete: ...
@@ -166,6 +168,19 @@ class S3ObjectStore:
             raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
         except BotoCoreError as e:
             raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
+        return True
+
+    def put_new(self, key: ObjectKey, data: bytes) -> bool:
+        try:
+            self._client.put_object(
+                Bucket=self._bucket, Key=self._name(key), Body=data, IfNoneMatch="*"
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in {"PreconditionFailed", "412"}:
+                return False
+            raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
+        except BotoCoreError as e:
+            raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
         return True
 
     def written_at(self, key: ObjectKey) -> datetime | None:

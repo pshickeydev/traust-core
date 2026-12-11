@@ -20,7 +20,7 @@ import pytest
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
-from traust_core.v1.models.assessment import Artifact, Assessment
+from traust_core.v1.models.assessment import Artifact, Assessment, Catalog
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.dependencies import (
     Advisory,
@@ -260,6 +260,12 @@ class Seed:
 
     def assessment(self, ref: RepositoryRef | None = None, **kw: Any) -> Assessment:
         return self._add("assessment", self.new_assessment(ref, **kw))
+
+    def new_catalog(self, **kw: Any) -> Catalog:
+        return Catalog(**kw)
+
+    def catalog(self, **kw: Any) -> Catalog:
+        return self._add("catalog", self.new_catalog(**kw))
 
     def new_artifact(self, assessment: Assessment | None = None, **kw: Any) -> Artifact:
         n = self._next()

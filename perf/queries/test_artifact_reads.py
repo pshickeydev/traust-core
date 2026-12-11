@@ -150,8 +150,3 @@ def test_orphan_batch_rereads_its_candidates_in_one_statement(
         )
     (named,) = explained(lambda unit: unit.artifacts.names_among(uris))
     assert named.execution_ms < 2_000, named.plan
-
-
-def test_orphan_catalog_fingerprint_is_one_statement(explained: Profile) -> None:
-    (oldest,) = explained(lambda unit: unit.artifacts.oldest_id())
-    assert oldest.execution_ms < 2_000, oldest.plan

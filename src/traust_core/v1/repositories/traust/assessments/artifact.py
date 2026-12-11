@@ -76,10 +76,6 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         """Those of `names` some row's `uri` or `digest` is."""
         ...
 
-    def oldest_id(self) -> UUID | None:
-        """The first row ever written: the catalog's fingerprint (the table is append-only)."""
-        ...
-
     def lock_bytes(self, *, exclusive: bool) -> None:
         """Writers of new rows hold it shared, the orphan pass exclusive, until the transaction
         ends; on SQLite the caller's write intent is the lock (needs uow.write())."""
@@ -223,11 +219,6 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         stmt = sa.select(c.uri, c.digest).where(sa.or_(c.uri.in_(names), c.digest.in_(names)))
         rows = self._execute(f"names among {len(names)}", stmt)
         return {name for row in rows for name in row} & set(names)
-
-    def oldest_id(self) -> UUID | None:
-        c = self.table.c
-        stmt = sa.select(c.id).order_by(c.created_at, c.id).limit(1)
-        return self._execute("oldest artifact", stmt).scalar_one_or_none()
 
     def lock_bytes(self, *, exclusive: bool) -> None:
         if self._connection.dialect.name == "postgresql":

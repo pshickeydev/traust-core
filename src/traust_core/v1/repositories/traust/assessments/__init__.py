@@ -15,6 +15,11 @@ from traust_core.v1.repositories.traust.assessments.assessment import (
     AssessmentRepository,
     SqlAssessmentRepository,
 )
+from traust_core.v1.repositories.traust.assessments.catalog import (
+    CATALOG,
+    CatalogRepository,
+    SqlCatalogRepository,
+)
 from traust_core.v1.repositories.traust.assessments.location import (
     LOCATION,
     LocationRepository,
@@ -30,7 +35,7 @@ from traust_core.v1.repositories.unit_of_work import UnitOfWork
 if TYPE_CHECKING:
     from traust_core.v1.repositories.contract import AssessmentReads
 
-TABLES = (ASSESSMENT, ARTIFACT, OCCURRENCE, LOCATION)
+TABLES = (ASSESSMENT, ARTIFACT, OCCURRENCE, LOCATION, CATALOG)
 
 
 class AssessmentsUnitOfWork(UnitOfWork, Protocol):
@@ -39,6 +44,7 @@ class AssessmentsUnitOfWork(UnitOfWork, Protocol):
     assessments: AssessmentRepository
     assessment_reads: AssessmentReads
     artifacts: ArtifactRepository
+    catalog: CatalogRepository
     occurrences: OccurrenceRepository
     locations: LocationRepository
 
@@ -48,10 +54,12 @@ __all__ = [
     "ArtifactRepository",
     "AssessmentRepository",
     "AssessmentsUnitOfWork",
+    "CatalogRepository",
     "LocationRepository",
     "OccurrenceRepository",
     "SqlArtifactRepository",
     "SqlAssessmentRepository",
+    "SqlCatalogRepository",
     "SqlLocationRepository",
     "SqlOccurrenceRepository",
 ]
