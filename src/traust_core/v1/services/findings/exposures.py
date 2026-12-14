@@ -4,14 +4,19 @@ repository is one finding, whichever records first."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import time
+from collections.abc import Collection, Sequence
+from datetime import timedelta
 from typing import TYPE_CHECKING
+from uuid import UUID
 
+from traust_core.v1.errors import ConflictError
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
 from traust_core.v1.models.findings import ExposureKey, FindingCandidate
 
 if TYPE_CHECKING:
+    from traust_core.v1.repositories.contract import TraustUnitOfWork
     from traust_core.v1.services.exposure import StoredAdvisories
 
 
@@ -110,3 +115,24 @@ def recorded_identities(
             ]
         out.append(tuple(dict.fromkeys((*tried, plain))))
     return out
+
+
+# the longest an admission or a move sleeps for the database clock to pass a finding's newest
+# move; a move further ahead (the clock set back) is refused at once
+_CLOCK_WAIT = timedelta(milliseconds=250)
+
+
+def wait_past_moves(uow: TraustUnitOfWork, finding_ids: Collection[UUID]) -> bool:
+    """Sleep until the database clock has passed these findings' newest recorded move, else
+    refuse to retry (SQLite's clock is millisecond-grained, and either may be set back); whether
+    they have one."""
+    for _ in range(2):  # sleep out the lead once, then check once more
+        lead = uow.decisions.newest_move_lead(finding_ids)
+        if lead is None or lead < timedelta(0):
+            return lead is not None
+        if lead > _CLOCK_WAIT:
+            break
+        time.sleep(lead.total_seconds() + 0.001)
+    raise ConflictError(
+        "the database clock is behind the newest recorded move; retry once it has passed it"
+    )

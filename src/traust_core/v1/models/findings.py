@@ -969,6 +969,8 @@ class Restatement(Model):
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
 # core's own actor for a D18 re-application of an admitted challenged vector
 REAPPLIER = "machine:traust-core-rating"
+# core's own actor for a settled rebaseline's move (its `baseline_rewrite` from -> to)
+REBASELINER = "machine:traust-core-rebaseline"
 MOVE_FIELDS = (
     "from_fingerprint_algo",
     "from_fingerprint",
@@ -992,7 +994,11 @@ def statement_key(decision: Decision) -> StatementKey:
     judged = {k: str(v) if (v := getattr(decision, k)) is not None else None for k in _JUDGED}
     if decision.challenged_cvss_vector is not None:  # only when set: historical keys never move
         judged["challenged_cvss_vector"] = decision.challenged_cvss_vector
-    if decision.actor == REAPPLIER:  # each re-application is its own transition, at its time
+    if decision.from_fingerprint is not None:  # a move, only when set: historical keys never move
+        judged |= {
+            k: str(v) if (v := getattr(decision, k)) is not None else None for k in MOVE_FIELDS
+        }
+    if decision.actor in (REAPPLIER, REBASELINER):  # each is its own transition, at its time
         judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None

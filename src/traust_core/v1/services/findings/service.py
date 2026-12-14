@@ -535,9 +535,9 @@ class FindingService:
     def settle_move(self, review_item_id: UUID) -> IntakeResult:
         """After a person answers a held move's `rebaseline_mapping` review, in one transaction
         (the caller's, when it answered the review in it): accepted, the recorded finding takes
-        the newest re-audit's identity and every held occurrence (same id, so its decisions
-        follow); rejected, each held candidate is admitted as the finding it is. Settling again
-        admits nothing more."""
+        each held re-audit's identity in turn, ending on the newest, and every held occurrence
+        (same id, so its decisions follow); rejected, each held candidate is admitted as the
+        finding it is. Settling again admits nothing more."""
         with self._uow.write() as uow:
             item = uow.review_items.get(review_item_id)
             if item.reason != REBASELINE_MAPPING:
@@ -551,14 +551,31 @@ class FindingService:
                 raise ConflictError(f"review item {review_item_id} is still pending")
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
-            if held and accepted:
-                self.intake.rebaseline([held[-1][2]], review_item_id)
-            findings: dict[Label, UUID] = {}
-            created: list[UUID] = []
-            for assessment_id, candidate, _ in held:
+            # each audit's held rows settle in one intake, as recording admits rows
+            by_audit: dict[UUID, list[tuple[FindingCandidate, IdentityMove]]] = {}
+            for assessment_id, candidate, move in held:
                 if accepted:
                     candidate = candidate.model_copy(update={"finding_id": item.finding_id})
-                taken = self.intake.accept(assessment_id, [candidate])
+                by_audit.setdefault(assessment_id, []).append((candidate, move))
+            findings: dict[Label, UUID] = {}
+            created: list[UUID] = []
+            # audit by audit, oldest first: accepted, the finding takes the audit's identity (a
+            # step onto the one it holds moves none), then that audit's rows are admitted after
+            # its move (`accept` waits out the move's millisecond) and before the next: a move
+            # applies to a report that admitted the finding after it, so each audit reads its
+            # own step and the finding ends on the newest. A step leaving an exposure for a
+            # path identity takes back the link the finding had on its path before any step.
+            before = self.intake.get(item.finding_id)
+            path_link = (before.advisory_id, before.advisory_match)
+            for assessment_id, rows in by_audit.items():
+                if accepted:  # an audit gives the finding one identity: its last held move
+                    self.intake.rebaseline(
+                        [rows[-1][1]],
+                        review_item_id,
+                        assessment_id=assessment_id,
+                        path_link=path_link,
+                    )
+                taken = self.intake.accept(assessment_id, [c for c, _ in rows])
                 findings |= taken.findings
                 created += taken.created
             uow.commit()
@@ -588,7 +605,7 @@ class FindingService:
         held = []
         for assessment, artifact in sorted(
             self._log.documents(audits, schemas),
-            key=lambda pair: (pair[0].created_at, pair[0].occurred_at),
+            key=lambda pair: (pair[0].created_at, pair[0].id),  # as moves are read back
         ):
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             candidates = with_exposures(

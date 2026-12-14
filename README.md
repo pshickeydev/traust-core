@@ -1038,6 +1038,36 @@ them through the finding-intake identity owner. Only matches with an occurrence
 on this assessment are returned; a row held for rebaseline has no binding until
 admitted. An occurrence that no report row identifies is an integrity error.
 
+**A row's finding after a move (D31).** A settled rebaseline move is recorded by Core's own
+`baseline_rewrite` decision (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`,
+`from_fingerprint`, `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held
+audit the step is settled from), beside the person's decision and proved in the ledger in the
+move's transaction; its `statement_key` covers the five and its time. A move's audit is an
+assessment of the finding's own repository; another repository's is refused. Each identity a
+row is tried by, under every URL the repository has had, is looked up exactly among the
+identities the findings its assessment admitted held when it was admitted, and retained
+claims'. A move applies to its own audit's report and to a report that admitted the finding
+after the move's decision, its settlement (the occurrence's time); any other report reads the
+move's `from`, and one admitted in the same millisecond reads its `from` too. So the first
+report's rows still bind a moved finding, a report admitted while the review was pending reads
+the identity the finding held then, and two findings swapping identities through a third leave
+each report one reading. Intake never files under a recorded `from`: a new filing there is a
+new finding. Settling goes audit by audit, oldest first: the finding takes each audit's
+identity (one step per audit, onto its last held move; a step repeating one its review and audit
+recorded is refused), then that audit's held rows are admitted, so it ends on the newest; an exposure
+identity links its own advisory, and leaving one for a path identity takes back the link the
+finding had on its path. Intake takes no lock of its own on the findings it admits; until PR-C's
+transaction lock serialises recordings and settlements (traust-core#592), a settlement committing
+a move between a recording's lookup and its admission on PostgreSQL leaves that report's row
+binding none (an interim gap; SQLite has one writer). Admitting a recorded finding, and each settlement step (before it
+locks the finding), sleeps until the database clock has passed that finding's newest recorded
+move (SQLite's is millisecond-grained, and either may be set back); a move further ahead than
+the bound is refused at once, to retry. A replay admits nothing new and never waits, and another
+finding's move never holds a recording. A recording whose finding would be dated at or before a
+move settled for it, a move dated before a report that already admitted its finding, and a step
+dated before the finding's earlier move, are refused, to retry. A row two admitted findings name
+still binds none: which one recording bound is computed from stored rows later (D31).
+
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact
 and shares the recording path's exact fingerprint join against findings reported by

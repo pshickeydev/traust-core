@@ -11,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, Engine, ExecutionContext
 
+from tests.v1.conftest import lift_append_only_guards
 from tests.v1.repositories.tables.conftest import T0, Seed, apart, same_rows
 from traust_core.v1.errors import ConflictError, RepositoryError, ValidationError
 from traust_core.v1.models.findings import Finding
@@ -595,6 +596,90 @@ def test_claim_candidate_query_is_distinct_and_requires_retained_artifact(seed: 
     seed.decision(second, reason="baseline_rewrite")
     seed.decision(second, artifact_id=artifact.id)
     assert seed.uow.decisions.list_finding_ids_with_claims() == [first.id]
+
+
+def test_rebaseline_moves_are_the_baseline_rewrites_recording_from_and_to(seed: Seed) -> None:
+    """Contracts 0013: Core's own `baseline_rewrite` of a settled move, oldest first; a
+    person's `baseline_rewrite` and a claim's carry no move."""
+    finding, other = seed.finding(), seed.finding()
+    audit = seed.assessment()
+    move = {
+        "from_fingerprint_algo": "v3",
+        "to_fingerprint_algo": "v3",
+        "move_assessment_id": audit.id,
+    }
+    seed.decision(finding, reason="baseline_rewrite", validity=None)
+    seed.decision(finding, reason="baseline_rewrite", artifact_id=seed.artifact().id)
+    first = seed.decision(
+        finding,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint="fp-a",
+        to_fingerprint="fp-b",
+        **move,
+    )
+    apart()
+    second = seed.decision(
+        other,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint="fp-c",
+        to_fingerprint="fp-d",
+        **move,
+    )
+    found = seed.uow.decisions.list_moves([finding.id, other.id])
+    assert [d.id for d in found] == [first.id, second.id]
+    assert [d.id for d in seed.uow.decisions.list_moves([other.id])] == [second.id]
+    assert seed.uow.decisions.list_moves([]) == []
+    assert (found[0].from_fingerprint, found[0].to_fingerprint) == ("fp-a", "fp-b")
+    assert seed.uow.decisions.get(second.id) == second
+
+
+def test_a_findings_newest_move_lead_is_how_far_it_is_ahead_of_the_clock(seed: Seed) -> None:
+    """None with no move recorded for the findings; negative once the database clock has passed
+    the newest; positive while it is dated ahead (the clock set back since), for its own finding
+    only: another finding's move never counts."""
+    u = seed.uow
+    finding, other = seed.finding(), seed.finding()
+    assert u.decisions.newest_move_lead([finding.id]) is None
+    assert u.decisions.newest_move_lead([]) is None
+    moved = seed.decision(
+        finding,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint_algo="v3",
+        from_fingerprint="fp-a",
+        to_fingerprint_algo="v3",
+        to_fingerprint="fp-b",
+        move_assessment_id=seed.assessment().id,
+    )
+    apart()
+    passed = u.decisions.newest_move_lead([finding.id])
+    assert passed is not None and passed < timedelta(0)
+    lift_append_only_guards(u.connection, "decision")
+    table = u.decisions.table
+    ahead = moved.created_at + timedelta(days=1)
+    u.connection.execute(table.update().where(table.c.id == moved.id).values(created_at=ahead))
+    lead = u.decisions.newest_move_lead([other.id, finding.id])
+    assert lead is not None and timedelta(hours=23) < lead <= timedelta(days=1)
+    assert u.decisions.newest_move_lead([other.id]) is None
+
+
+def test_a_report_admitted_in_the_moves_own_instant_never_refuses_the_move(seed: Seed) -> None:
+    """A report that admitted the finding in a move's own instant reads the move's `from`, the
+    safe side: only one admitted strictly after it counts, and never the move's own audit."""
+    finding = seed.finding()
+    audit = seed.assessment()
+    occurrence = seed.occurrence(finding, audit)
+    at = occurrence.created_at
+    u = seed.uow
+    assert not u.occurrences.admitted_after(finding.id, at, uuid4())  # a tie is not after
+    assert u.occurrences.admitted_after(finding.id, at - timedelta(milliseconds=1), uuid4())
+    assert not u.occurrences.admitted_after(finding.id, at - timedelta(milliseconds=1), audit.id)
+    assert not u.occurrences.admitted_after(seed.finding().id, at - timedelta(days=1), uuid4())
 
 
 def test_external_refs_of_many_findings_read_in_bounded_batches(seed: Seed) -> None:
