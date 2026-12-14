@@ -1038,6 +1038,30 @@ them through the finding-intake identity owner. Only matches with an occurrence
 on this assessment are returned; a row held for rebaseline has no binding until
 admitted. An occurrence that no report row identifies is an integrity error.
 
+**A row's finding after a move (D31).** A settled rebaseline move is recorded by Core's own
+`baseline_rewrite` decision (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`,
+`from_fingerprint`, `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held
+audit the step is settled from), beside the person's decision and proved in the ledger in the
+move's transaction; its `statement_key` covers the five and its time. A move's audit is an
+assessment of the finding's own repository; another repository's is refused. Each identity a
+row is tried by, under every URL the repository has had, is looked up exactly among the
+identities the findings its assessment admitted held when it was admitted, and retained
+claims'. A move applies to its own audit's report and to a report that admitted the finding
+after the move's decision, its settlement (the occurrence's time); any other report reads the
+move's `from`, and one admitted in the same millisecond reads its `from` too. So the first
+report's rows still bind a moved finding, a report admitted while the review was pending reads
+the identity the finding held then, and two findings swapping identities through a third leave
+each report one reading. Intake never files under a recorded `from`: a new filing there is a
+new finding. Settling goes audit by audit, oldest first: the finding takes each audit's
+identity, then that audit's held rows are admitted, so it ends on the newest; an exposure
+identity links its own advisory, and leaving one for a path identity takes back the link the
+finding had on its path. A recording or a settlement step waits (a bounded time, else it is
+refused to retry) for the database clock to pass the newest recorded move (SQLite's is
+millisecond-grained, and either may be set back); a replay never waits. A recording whose
+finding would be dated at or before a move settled for it, and a move dated before a report
+that already admitted its finding, are refused, to retry. A row two admitted findings name
+still binds none: which one recording bound is computed from stored rows later (D31).
+
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact
 and shares the recording path's exact fingerprint join against findings reported by

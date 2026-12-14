@@ -1,0 +1,714 @@
+"""A settled rebaseline move is recorded (contracts 0013, Core's own `baseline_rewrite`: from,
+to and the move's audit), so a stored report's rows still bind the finding under every
+fingerprint it has had. A move applies to its own audit's report and to a report that admitted
+the finding after its settlement; any other report, one admitted in the move's own millisecond
+too, reads its `from`. The move's audit is an assessment of the finding's own repository."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from tests.v1.conftest import lift_append_only_guards
+from tests.v1.repositories.tables.conftest import Seed
+from tests.v1.services import test_assessment_record as recording
+from tests.v1.services.findings.test_rebaseline import attest
+from tests.v1.services.test_assessment_reaudit_moves import PERSON
+from tests.v1.services.test_assessment_record import record
+from tests.v1.services.test_assessment_record_findings import (
+    _link_packages,
+    _store_advisory,
+    finding,
+    report,
+)
+from traust_core.v1.context import Context
+from traust_core.v1.errors import ConflictError, ValidationError
+from traust_core.v1.models.assessment import AssessmentKind
+from traust_core.v1.models.attestation import AttestationDecision
+from traust_core.v1.models.findings import REBASELINER, IdentityMove, RecordDecision
+from traust_core.v1.models.inventory import GoneReason, Repository, RepositoryDisposition
+from traust_core.v1.models.vocabulary import Severity
+from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services import assessment as assessment_service
+
+engine, context, ref = recording.engine, recording.context, recording.ref
+
+ADVISORY = "CVE-2099-0101"
+OTHER = "GHSA-2099-wdgt-0202"
+
+
+def _widget(label: str, path: str) -> dict[str, Any]:
+    """A dependency row with no ecosystem: filed by its path until its advisory is kept."""
+    return finding(
+        label,
+        path,
+        title=f"{ADVISORY} in example-widget",
+        category="supply-chain",
+        cwes=["CWE-1395"],
+        dependency={
+            "advisory": ADVISORY,
+            "module": "example-widget",
+            "installed_version": "1.0.0",
+        },
+    )
+
+
+def _rows(context: Any, assessment: Any) -> list[UUID | None]:
+    """The rows as every production read binds them (`row_findings` over the stored report)."""
+    services = context.services()
+    doc = services.assessment.report(assessment.id)
+    return services.findings.intake.row_findings(
+        assessment, doc, advisories=services.findings._advisories
+    )
+
+
+def _occurrences(context: Any, assessment_id: UUID) -> set[UUID]:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        return {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
+
+
+def _review_of(context: Any, finding_id: UUID) -> UUID:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [item] = [
+            i
+            for i in uow.review_items.list_for_finding(finding_id)
+            if i.reason == "rebaseline_mapping"
+        ]
+    assert item.id is not None
+    return item.id
+
+
+def _answer(context: Any, item_id: UUID, finding_id: UUID, decision: AttestationDecision) -> None:
+    context.services().attestation.attest(
+        item_id,
+        PERSON,
+        decision,
+        RecordDecision(
+            finding_id=finding_id,
+            rationale="the same dependency finding at another manifest",
+            severity=Severity.HIGH,
+            reason="baseline_rewrite",
+            occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
+        ),
+    )
+
+
+def test_the_first_reports_row_keeps_its_finding_after_a_confirmed_rebaseline(
+    context: Any, ref: UUID
+) -> None:
+    """H is filed at package.json, then re-audited at web/package.json too and held. Accepting
+    the move gives the finding the re-audit's identity; core's own `baseline_rewrite` records
+    the identity it left, so the first report's row still binds it, as the re-audit's does,
+    and the person's own decision is unchanged."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    moved = held | {"locations": [*held["locations"], {"path": "web/package.json"}]}
+    again = record(context, report(moved), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        before = uow.findings.get(old)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        after = uow.findings.get(old)
+        decisions = uow.decisions.list_for_finding(old)
+    [move] = [d for d in decisions if d.from_fingerprint is not None]
+    [person] = [d for d in decisions if d.actor == PERSON.ref]
+    assert after.fingerprint != before.fingerprint
+    assert (move.from_fingerprint_algo, move.from_fingerprint) == ("v3", before.fingerprint)
+    assert (move.to_fingerprint_algo, move.to_fingerprint) == ("v3", after.fingerprint)
+    assert (move.reason, move.actor) == ("baseline_rewrite", REBASELINER)
+    assert person.from_fingerprint is None and person.reason == "baseline_rewrite"
+    assert _rows(context, again) == [old]
+    assert _rows(context, first) == [old]
+
+
+def test_two_held_audits_moving_one_finding_each_keep_their_rows(context: Any, ref: UUID) -> None:
+    """Two re-audits hold one finding under one review, each at another identity. Confirming
+    moves the finding through each in turn, so both audits' rows still bind it, and the newest
+    identity is the one it ends on."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    paths = [{"path": "package.json"}, {"path": "web/package.json"}]
+    one = record(context, report(held | {"locations": paths}), ref, container)
+    other = [{"path": "package.json"}, {"path": "api/package.json"}]
+    two = record(context, report(held | {"locations": other}), ref, container)
+    assert _rows(context, one) == [None] and _rows(context, two) == [None]
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    assert _rows(context, first) == _rows(context, one) == _rows(context, two) == [old]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moved = uow.findings.get(old)
+        steps = {m.move_assessment_id: m for m in uow.decisions.list_moves([old])}
+    assert set(steps) == {one.id, two.id}  # oldest audit first, each step from the last
+    assert steps[two.id].from_fingerprint == steps[one.id].to_fingerprint
+    assert steps[two.id].to_fingerprint == moved.fingerprint
+
+
+def test_held_audits_moving_a_finding_away_and_back_leave_it_on_the_newest(
+    context: Context, ref: UUID
+) -> None:
+    """Three re-audits hold one finding under one review, at identities A, B, then A again.
+    Confirming moves it through each in turn, so it ends on A, the newest audit's, with three
+    recorded moves; every audit's row still binds it."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    at_a = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    at_b = held | {"locations": [{"path": "package.json"}, {"path": "api/package.json"}]}
+    audits = [
+        record(context, report(row), ref, container)
+        for row in (at_a, at_b, at_a | {"title": "re-audited at the web manifest again"})
+    ]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moved = uow.findings.get(old)
+        by_audit = {m.move_assessment_id: m for m in uow.decisions.list_moves([old])}
+    steps = [(by_audit[a.id].from_fingerprint, by_audit[a.id].to_fingerprint) for a in audits]
+    a, b = steps[0][1], steps[1][1]
+    assert moved.fingerprint == a
+    assert steps == [(original, a), (a, b), (b, a)]  # in audit order
+    assert all(_rows(context, audit) == [old] for audit in (first, *audits))
+
+
+def test_held_audits_crossing_one_pair_of_identities_twice_record_every_step(
+    context: Context, ref: UUID
+) -> None:
+    """Four re-audits hold one finding at A, B, A, then B. Each step's record names its own
+    audit (`move_assessment_id`), so the second A-to-B step is a move of its own and the
+    history ends where the finding does."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    at_a = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    at_b = held | {"locations": [{"path": "package.json"}, {"path": "api/package.json"}]}
+    audits = [
+        record(context, report(row | {"title": f"re-audit {n}"}), ref, container)
+        for n, row in enumerate((at_a, at_b, at_a, at_b))
+    ]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moved = uow.findings.get(old)
+        by_audit = {m.move_assessment_id: m for m in uow.decisions.list_moves([old])}
+    steps = [(by_audit[a.id].from_fingerprint, by_audit[a.id].to_fingerprint) for a in audits]
+    a, b = steps[0][1], moved.fingerprint
+    assert a != b and steps == [(original, a), (a, b), (b, a), (a, b)]  # in audit order
+
+
+def test_settled_moves_through_two_advisories_link_the_newest(context: Context, ref: UUID) -> None:
+    """A path finding (its advisory not kept yet) is held by two re-audits, each its package's
+    exposure under another kept advisory. Confirming ends it on the newer exposure, linked to
+    that exposure's advisory, never the one the older step linked."""
+    container = AssessmentKind.CONTAINER
+    row = _widget("H-1", "package.json")
+    first = record(context, report(row), ref, container)
+    (old,) = _occurrences(context, first.id)
+    older = _store_advisory(context, ADVISORY)
+    _link_packages(context, older, ("npm", "example-widget"))
+    older_audit = record(context, report(row | {"title": "re-audited"}), ref, container)
+    newer = _store_advisory(context, OTHER)
+    _link_packages(context, newer, ("npm", "example-widget"))
+    again = row | {
+        "title": "re-audited again",
+        "dependency": row["dependency"] | {"advisory": OTHER},
+    }
+    newer_audit = record(context, report(again), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = uow.findings.get(old)
+        by_audit = {m.move_assessment_id: m for m in uow.decisions.list_moves([old])}
+    first_step, last = by_audit[older_audit.id], by_audit[newer_audit.id]
+    assert first_step.from_fingerprint == original
+    assert last.from_fingerprint == first_step.to_fingerprint
+    assert (found.fingerprint, found.advisory_id) == (last.to_fingerprint, newer)
+
+
+def test_a_finding_moved_onto_an_identity_another_left_after_a_report_never_takes_its_row(
+    context: Context, ref: UUID
+) -> None:
+    """A report admits F1 (path P, CWE-79) and F2 (path P, CWE-89). F1 then moves to a wider
+    path set, and F2 onto the identity F1 left. The report's rows still bind F1 and F2: F2
+    held one identity when the report admitted it, its recorded `from`."""
+    container = AssessmentKind.CONTAINER
+    one = finding("A-1", "src/app.py", cwes=["CWE-79"])
+    two = finding("B-1", "src/app.py", cwes=["CWE-89"])
+    first = record(context, report(one, two), ref, container)
+    f1, f2 = _rows(context, first)
+    assert f1 is not None and f2 is not None and f1 != f2
+    wider = one | {"locations": [{"path": "src/app.py"}, {"path": "src/worker.py"}]}
+    record(context, report(wider, two), ref, container)
+    _answer(context, _review_of(context, f1), f1, AttestationDecision.CONFIRM)
+    third = record(context, report(wider, one | {"id": "X-1"}), ref, container)
+    assert f2 not in _occurrences(context, third.id)  # X-1 held as F2's move
+    # held, X-1 binds nothing: F1 held its wider identity when the third report was admitted,
+    # never the one it left (its recorded `from`) beside it
+    assert _rows(context, third) == [f1, None]
+    _answer(context, _review_of(context, f2), f2, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert (
+            uow.findings.get(f2).fingerprint == uow.decisions.list_moves([f1])[0].from_fingerprint
+        )
+    assert _rows(context, first) == [f1, f2]
+    services = context.services()  # the strict read too: the rows cover what it admitted
+    doc = services.assessment.report(first.id)
+    strict = services.findings.intake.row_findings(
+        first, doc, strict=True, advisories=services.findings._advisories
+    )
+    assert strict == [f1, f2]
+    assert _rows(context, third) == [f1, f2]
+
+
+def test_a_row_moved_from_after_its_repositorys_url_changed_still_binds(
+    context: Any, ref: UUID
+) -> None:
+    """A finding stamped under the repository's vacated URL is moved by a rebaseline at the new
+    one: the first report's row names the old URL's identity, the recorded `from`."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repo = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+        uow.repositories.update(repo.model_copy(update={"url": f"{repo.url}-relocated"}))
+        uow.repositories.get_or_add(
+            Repository(
+                url=repo.url,
+                public=True,
+                upstream_id=repo.id,
+                disposition=RepositoryDisposition.REPO_UNREACHABLE,
+                disposition_reason=GoneReason.GONE,
+                disposition_evidence="url corrected",
+            )
+        )
+        uow.commit()
+    moved = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    again = record(context, report(moved), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    assert _rows(context, again) == [old]
+    assert _rows(context, first) == [old]
+
+
+def test_a_finding_leaving_an_exposure_for_a_path_identity_drops_its_advisory(
+    context: Context, ref: UUID
+) -> None:
+    """A path finding is held by two re-audits: the older names a kept advisory (its package's
+    exposure), the newer one an advisory not kept (a path identity at a second manifest).
+    Confirming ends it on the newer path identity, with no advisory: never the older step's."""
+    container = AssessmentKind.CONTAINER
+    row = _widget("H-1", "package.json")
+    first = record(context, report(row), ref, container)
+    (old,) = _occurrences(context, first.id)
+    kept = _store_advisory(context, ADVISORY)
+    _link_packages(context, kept, ("npm", "example-widget"))
+    record(context, report(row | {"title": "re-audited"}), ref, container)
+    wider = row | {
+        "title": "re-audited at a second manifest",
+        "locations": [{"path": "package.json"}, {"path": "web/package.json"}],
+        "dependency": row["dependency"] | {"advisory": OTHER},
+    }
+    record(context, report(wider), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = uow.findings.get(old)
+        moves = uow.decisions.list_moves([old])
+    assert len(moves) == 2
+    assert found.fingerprint_algo == "v3"
+    assert (found.advisory_id, found.advisory_match) == (None, None)
+
+
+def test_two_findings_swapping_identities_through_a_third_keep_each_reports_rows(
+    context: Context, ref: UUID
+) -> None:
+    """A report admits F1 at X and F2 at Y. Then F1 moves X to T, F2 moves Y to X and F1 moves
+    T to Y, each settled from its own audit. The first report still reads F1 at X and F2 at Y,
+    a report after the moves reads F1 at Y and F2 at X: a move applies to reports of its audit
+    and after it, an earlier report reads its `from` (contracts 0013)."""
+    container = AssessmentKind.CONTAINER
+    at_x = finding("X-1", "src/x.py", cwes=["CWE-79"])
+    at_y = finding("Y-1", "src/y.py", cwes=["CWE-79"])
+    first = record(context, report(at_x, at_y), ref, container)
+    f1, f2 = _rows(context, first)
+    assert f1 is not None and f2 is not None and f1 != f2
+    services = context.services()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        x, y = (uow.findings.get(f).fingerprint for f in (f1, f2))
+        repository_ref = uow.repository_refs.get(ref)
+    t = hashlib.sha256(b"a third identity").hexdigest()
+    for finding_id, to in ((f1, t), (f2, x), (f1, y)):
+        with SqlTraustUnitOfWork(context.database) as uow:
+            audit = Seed(uow).assessment(repository_ref, kind="container")
+            uow.commit()
+        assert audit.id is not None
+        move = IdentityMove(
+            finding_id=finding_id,
+            label="X-1",
+            fingerprint_algo="v3",
+            fingerprint=to,
+            matched_by="path_set",
+        )
+        services.findings.intake.rebaseline(
+            [move], attest(services, finding_id), assessment_id=audit.id
+        )
+    later = record(context, report(at_y | {"id": "Y-2"}, at_x | {"id": "X-2"}), ref, container)
+    assert _rows(context, first) == [f1, f2]
+    assert _rows(context, later) == [f1, f2]  # Y-2 names F1 now, X-2 F2
+
+
+def test_a_report_of_the_finding_while_its_move_is_held_keeps_its_row(
+    context: Context, ref: UUID
+) -> None:
+    """A re-audit holds the finding's move to a second manifest; before anyone answers, a later
+    audit reports it at the identity it still holds and is admitted. Confirming moves it to the
+    held audit's identity: the later report, admitted while the review was pending, still reads
+    the identity the finding held then (a move applies to its own audit's report and to reports
+    recorded after its settlement, traust-contracts#221), and every report's row binds it."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
+    wider = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    moved = record(context, report(wider), ref, container)
+    assert _rows(context, moved) == [None]
+    later = record(context, report(held | {"title": "reported again as it was"}), ref, container)
+    assert _rows(context, later) == [old]
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [move] = uow.decisions.list_moves([old])
+        assert uow.findings.get(old).fingerprint == move.to_fingerprint != original
+    assert _rows(context, first) == _rows(context, moved) == _rows(context, later) == [old]
+    after = record(context, report(wider | {"title": "after the settlement"}), ref, container)
+    assert _rows(context, after) == [old]
+
+
+def test_a_move_settled_from_another_repositorys_assessment_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """A move's audit is an assessment of the finding's own repository (owner decision on
+    traust-contracts#221): one naming another repository's is refused and records nothing."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(finding("X-1", "src/x.py")), ref, container)
+    (found,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        elsewhere = seed.repository_ref(seed.repository(url="https://forge.example/org/other"))
+        foreign = seed.assessment(elsewhere, kind="container")
+        uow.commit()
+    assert foreign.id is not None
+    services = context.services()
+    move = IdentityMove(
+        finding_id=found,
+        label="X-1",
+        fingerprint_algo="v3",
+        fingerprint="0" * 64,
+        matched_by="path_set",
+    )
+    with pytest.raises(ValidationError, match="another repository's assessment"):
+        services.findings.intake.rebaseline(
+            [move], attest(services, found), assessment_id=foreign.id
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.decisions.list_moves([found]) == []
+
+
+def test_a_report_admitted_in_the_moves_own_millisecond_reads_its_from(
+    context: Context, ref: UUID
+) -> None:
+    """SQLite's clock is millisecond-grained: a report admitted in the same millisecond as a
+    move's decision reads the move's `from` side, the safe side (owner decision 2026-12-11;
+    the tie never counts as after the move), so the report that held the finding at its old
+    identity still binds it."""
+    if context.database.dialect.name != "sqlite":
+        pytest.skip("the tie is SQLite's millisecond clock")
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    wider = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(wider), ref, container)
+    tied = record(context, report(held | {"title": "reported at its old identity"}), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:  # admitted in the move's millisecond
+        [move] = uow.decisions.list_moves([old])
+        lift_append_only_guards(uow.connection, "assessment", "occurrence")
+        for table, key in ((uow.assessments.table, "id"), (uow.occurrences.table, "assessment_id")):
+            uow.connection.execute(
+                table.update().where(table.c[key] == tied.id).values(created_at=move.created_at)
+            )
+        uow.commit()
+        tied = uow.assessments.get(tied.id)
+        [occurrence] = uow.occurrences.list_for_assessment(tied.id)
+    assert tied.created_at == occurrence.created_at == move.created_at
+    assert _rows(context, tied) == [old]
+
+
+def test_two_held_audits_proposing_one_identity_both_keep_their_rows(
+    context: Context, ref: UUID
+) -> None:
+    """Two re-audits hold one finding at the same new identity. Confirming moves it once (the
+    second step moves nothing), and both audits, admitted after the move, bind it."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    one = record(context, report(web), ref, container)
+    two = record(context, report(web | {"title": "the same, re-audited again"}), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert len(uow.decisions.list_moves([old])) == 1
+    assert _rows(context, first) == _rows(context, one) == _rows(context, two) == [old]
+
+
+def test_a_clock_set_back_past_a_move_after_the_check_refuses_the_recording(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording checked the clock, then it was set back past a finding's recorded move: the
+    finding's occurrence would be dated before the move and read its old identity, so the
+    recording is refused, to retry, and stores nothing."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:  # the move, ahead of the clock now
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+        )
+        uow.commit()
+    # the check passed before the clock went back
+    monkeypatch.setattr(assessment_service, "wait_past_moves", lambda uow: None)
+    again = web | {"title": "reported at its new identity"}
+    with pytest.raises(ConflictError, match="clock is behind"):
+        record(context, report(again), ref, container)
+
+
+def test_a_move_dated_before_a_report_that_admitted_its_finding_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """Settling a confirmed move while the clock is behind a report that already admitted the
+    finding (the clock set back since): the move would be dated before that report, which
+    would then read the move's destination, so the settlement is refused, to retry."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:  # the report, ahead of the clock now
+        lift_append_only_guards(uow.connection, "occurrence")
+        table = uow.occurrences.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.assessment_id == first.id).values(created_at=later)
+        )
+        uow.commit()
+    with pytest.raises(ConflictError, match="behind a report that admitted it"):
+        _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.decisions.list_moves([old]) == []
+
+
+def test_a_path_finding_moved_through_an_exposure_to_another_path_keeps_its_own_link(
+    context: Context, ref: UUID
+) -> None:
+    """A path finding carries a probable advisory link (provenance). Two re-audits hold its
+    moves: to a kept advisory's exposure, then to a path identity at a second manifest (an
+    advisory not kept). Confirming ends it on that path identity, linked as it was on its path
+    before, never left unlinked by the exposure step."""
+    container = AssessmentKind.CONTAINER
+    row = _widget("H-1", "package.json")
+    first = record(context, report(row), ref, container)
+    (old,) = _occurrences(context, first.id)
+    provenance = _store_advisory(context, "CVE-2099-0303")
+    with SqlTraustUnitOfWork(context.database) as uow:
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update()
+            .where(table.c.id == old)
+            .values(advisory_id=provenance, advisory_match="probable")
+        )
+        uow.commit()
+    kept = _store_advisory(context, ADVISORY)
+    _link_packages(context, kept, ("npm", "example-widget"))
+    record(context, report(row | {"title": "re-audited"}), ref, container)  # held: exposure
+    wider = row | {
+        "title": "re-audited at a second manifest",
+        "locations": [{"path": "package.json"}, {"path": "web/package.json"}],
+        "dependency": row["dependency"] | {"advisory": OTHER},
+    }
+    record(context, report(wider), ref, container)  # held: a path identity
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = uow.findings.get(old)
+        moves = uow.decisions.list_moves([old])
+    assert len(moves) == 2 and found.fingerprint_algo == "v3"
+    assert (found.advisory_id, found.advisory_match) == (provenance, "probable")
+
+
+def test_a_move_settled_from_another_branchs_assessment_of_its_repository_is_recorded(
+    context: Context, ref: UUID
+) -> None:
+    """The twin of the foreign-audit refusal: an assessment on another ref (a release branch)
+    of the finding's own repository is a move's audit like any other."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(finding("X-1", "src/x.py")), ref, container)
+    (found,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+        branch = seed.repository_ref(repository, name="release-1.0", is_default=False)
+        audit = seed.assessment(branch, kind="container")
+        uow.commit()
+    assert audit.id is not None
+    services = context.services()
+    move = IdentityMove(
+        finding_id=found,
+        label="X-1",
+        fingerprint_algo="v3",
+        fingerprint="0" * 64,
+        matched_by="path_set",
+    )
+    services.findings.intake.rebaseline([move], attest(services, found), assessment_id=audit.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [recorded] = uow.decisions.list_moves([found])
+    assert (recorded.move_assessment_id, recorded.to_fingerprint) == (audit.id, "0" * 64)
+
+
+def test_replaying_a_recording_while_the_clock_is_behind_a_move_returns_its_receipt(
+    context: Context, ref: UUID
+) -> None:
+    """The twin of the clock refusal: a replay of a committed recording admits nothing new,
+    so a move dated ahead of the clock neither delays nor refuses it."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:  # the move, ahead of the clock now
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+        )
+        uow.commit()
+    again = record(context, report(held), ref, container)
+    assert again.id == first.id
+    assert _rows(context, first) == [old]
+
+
+def test_a_recording_waits_a_bounded_time_for_the_clock_to_pass_a_move_then_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """A move dated ahead of the database clock (set back since): a new recording waits for the
+    clock to pass it, a bounded time, then is refused, to retry, storing nothing."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+        )
+        uow.commit()
+        before = len(uow.assessments.list_for_ref(ref))
+    with pytest.raises(ConflictError, match="behind the newest recorded move"):
+        record(context, report(web | {"title": "reported at its new identity"}), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert len(uow.assessments.list_for_ref(ref)) == before
+
+
+def _clock(uow: SqlTraustUnitOfWork) -> datetime:
+    """The database clock now."""
+    if uow.connection.dialect.name == "sqlite":
+        now = "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        return datetime.fromisoformat(uow.connection.exec_driver_sql(now).scalar_one())
+    return uow.connection.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+
+
+def test_a_recording_waits_for_the_clock_to_pass_a_move_just_ahead_of_it(
+    context: Context, ref: UUID
+) -> None:
+    """A move dated just ahead of the database clock: a new recording waits for the clock to
+    pass it, then admits the finding after the move, so its report reads the move's `to`."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        ahead = _clock(uow) + timedelta(milliseconds=100)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=ahead)
+        )
+        uow.commit()
+    later = record(context, report(web | {"title": "reported at its new identity"}), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [occurrence] = uow.occurrences.list_for_assessment(later.id)
+        [move] = uow.decisions.list_moves([old])
+    assert occurrence.finding_id == old and occurrence.created_at > move.created_at
+    assert _rows(context, later) == [old]
+
+
+def test_two_moves_of_one_finding_settled_from_one_audit_are_dated_apart(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Should one audit hold two steps of one finding, each step is dated after the one before
+    it (on SQLite, past its millisecond), so a read orders them as they were taken and the
+    audit's report reads the identity the finding ends on."""
+    from traust_core.v1.services.findings.service import FindingService
+
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    again = record(context, report(web), ref, container)
+    unheld = FindingService._held
+
+    def twice(self: FindingService, item: Any) -> list[Any]:
+        [(audit, candidate, move)] = unheld(self, item)
+        onward = move.model_copy(update={"fingerprint": "0" * 64})
+        return [(audit, candidate, move), (audit, candidate, onward)]
+
+    monkeypatch.setattr(FindingService, "_held", twice)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        first, second = uow.decisions.list_moves([old])
+        moved = uow.findings.get(old)
+    assert first.created_at < second.created_at
+    assert first.to_fingerprint == second.from_fingerprint
+    assert second.to_fingerprint == moved.fingerprint == "0" * 64
+    with SqlTraustUnitOfWork(context.database) as uow:
+        intake = context.services().findings.intake
+        admitted_at = intake._admitted_at(again)
+        assert intake._identities_at(uow, again, admitted_at) == {("v3", "0" * 64): {old}}

@@ -635,6 +635,27 @@ def test_retained_claim_candidate_query_at_volume(explained: Profile) -> None:
     assert statement.execution_ms < 100, statement.plan
 
 
+def test_rebaseline_moves_query_at_volume(explained: Profile) -> None:
+    """A document read takes its admitted findings' recorded moves once (`row_candidates`)."""
+
+    def lookup(unit: SqlTraustUnitOfWork) -> None:
+        finding_id = _decision(unit).finding_id
+        assert unit.decisions.list_moves([finding_id]) == []
+
+    *_, moves = explained(lookup)  # the finding's lookups first, then the moves
+    fast(moves, "idx_decision_finding_occurred", 5)
+
+
+def test_the_moves_clock_check_at_volume(explained: Profile) -> None:
+    """A recording and a settlement check the clock against the newest recorded move once."""
+
+    def check(unit: SqlTraustUnitOfWork) -> None:
+        assert unit.decisions.clock_past_moves()
+
+    (statement,) = explained(check)
+    assert statement.execution_ms < 100, statement.plan
+
+
 def test_the_cross_repository_page_uses_the_repository_index_at_volume(
     engine: sa.Engine, explained: Profile
 ) -> None:

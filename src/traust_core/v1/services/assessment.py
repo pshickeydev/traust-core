@@ -117,7 +117,7 @@ from traust_core.v1.services.artifact_publishing import (
 )
 from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.exposures import wait_past_moves, with_exposures
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.service import FindingService
@@ -832,7 +832,12 @@ class AssessmentService:
                 assert self._findings is not None
                 held = {m.label for m in self._findings.hold_moves(repository_id, candidates)}
                 candidates = [c for c in candidates if c.label not in held]
-            recorded, report = self._record(doc, assessment, artifact)
+            replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
+            if replayed is None:
+                # what this admits is dated after every move settled before it, so it reads
+                # each move's destination (a replay admits nothing new, so it never waits)
+                wait_past_moves(uow)
+            recorded, report = replayed or self._record(doc, assessment, artifact)
             assert recorded.id is not None
             taken = self._intake.accept(recorded.id, candidates)
             uow.commit()
