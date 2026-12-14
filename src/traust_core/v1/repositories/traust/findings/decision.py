@@ -98,9 +98,9 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
         first, in bounded batches."""
         ...
 
-    def clock_past_moves(self) -> bool:
-        """Whether the database clock has passed the newest recorded move: SQLite's is
-        millisecond-grained, and either may be set back."""
+    def clock_past_moves(self, finding_ids: Collection[UUID]) -> bool:
+        """Whether the database clock has passed the newest move recorded for these findings:
+        SQLite's is millisecond-grained, and either may be set back."""
         ...
 
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
@@ -282,17 +282,20 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
         )
         return list(self._execute("findings with retained claims", stmt).scalars())
 
-    def clock_past_moves(self) -> bool:
-        if self._connection.dialect.name == "postgresql":
-            past = (
-                "SELECT coalesce(max(created_at) < clock_timestamp(), true) FROM traust.decision "
-                "WHERE from_fingerprint IS NOT NULL"
+    def clock_past_moves(self, finding_ids: Collection[UUID]) -> bool:
+        c = self.table.c
+        now = sa.literal_column(
+            "clock_timestamp()"
+            if self._connection.dialect.name == "postgresql"
+            else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        )
+        for batch in self._batches(finding_ids):
+            stmt = sa.select(sa.func.coalesce(sa.func.max(c.created_at) < now, True)).where(
+                c.finding_id.in_(batch), c.from_fingerprint.is_not(None)
             )
-            return bool(self._execute("clock past moves", past).scalar())
-        newest = "SELECT max(created_at) FROM decision WHERE from_fingerprint IS NOT NULL"
-        latest = self._execute("newest move", newest).scalar()
-        now = self._execute("now", "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").scalar()
-        return latest is None or str(latest) < str(now)
+            if not self._execute("clock past moves", stmt).scalar():
+                return False
+        return True
 
     def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
         c = self.table.c

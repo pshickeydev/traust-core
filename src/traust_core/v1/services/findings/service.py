@@ -103,7 +103,7 @@ from traust_core.v1.services.findings.census import (
 )
 from traust_core.v1.services.findings.claims import FindingClaims, retained_claim_artifact
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import wait_past_moves, with_exposures
+from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts
 from traust_core.v1.services.findings.identity import primary_cwe
 from traust_core.v1.services.findings.intake import (
@@ -539,8 +539,6 @@ class FindingService:
         (same id, so its decisions follow); rejected, each held candidate is admitted as the
         finding it is. Settling again admits nothing more."""
         with self._uow.write() as uow:
-            # each step is dated after every move settled before it
-            wait_past_moves(uow)
             item = uow.review_items.get(review_item_id)
             if item.reason != REBASELINE_MAPPING:
                 raise ValidationError(f"review item {review_item_id} is not a rebaseline review")
@@ -563,7 +561,7 @@ class FindingService:
             created: list[UUID] = []
             # audit by audit, oldest first: accepted, the finding takes the audit's identity (a
             # step onto the one it holds moves none), then that audit's rows are admitted after
-            # its move (on SQLite, past the move's millisecond) and before the next: a move
+            # its move (`accept` waits out the move's millisecond) and before the next: a move
             # applies to a report that admitted the finding after it, so each audit reads its
             # own step and the finding ends on the newest. A step leaving an exposure for a
             # path identity takes back the link the finding had on its path before any step.
@@ -575,7 +573,6 @@ class FindingService:
                         self.intake.rebaseline(
                             [move], review_item_id, assessment_id=assessment_id, path_link=path_link
                         )
-                        wait_past_moves(uow)  # the next step, or this audit's rows, after it
                 taken = self.intake.accept(assessment_id, [c for c, _ in rows])
                 findings |= taken.findings
                 created += taken.created

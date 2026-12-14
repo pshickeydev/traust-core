@@ -1055,9 +1055,10 @@ each report one reading. Intake never files under a recorded `from`: a new filin
 new finding. Settling goes audit by audit, oldest first: the finding takes each audit's
 identity, then that audit's held rows are admitted, so it ends on the newest; an exposure
 identity links its own advisory, and leaving one for a path identity takes back the link the
-finding had on its path. A recording or a settlement step waits (a bounded time, else it is
-refused to retry) for the database clock to pass the newest recorded move (SQLite's is
-millisecond-grained, and either may be set back); a replay never waits. A recording whose
+finding had on its path. Admitting a recorded finding, and each settlement step, waits (a
+bounded time, else it is refused to retry) for the database clock to pass that finding's newest
+recorded move (SQLite's is millisecond-grained, and either may be set back); a replay admits
+nothing new and never waits, and another finding's move never holds a recording. A recording whose
 finding would be dated at or before a move settled for it, and a move dated before a report
 that already admitted its finding, are refused, to retry. A row two admitted findings name
 still binds none: which one recording bound is computed from stored rows later (D31).

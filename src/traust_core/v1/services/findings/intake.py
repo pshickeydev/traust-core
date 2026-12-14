@@ -55,7 +55,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
-from traust_core.v1.services.findings.exposures import recorded_identities
+from traust_core.v1.services.findings.exposures import recorded_identities, wait_past_moves
 from traust_core.v1.services.findings.identity import EXPOSURE_ALGO, IdentityPolicy
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import request
@@ -155,6 +155,10 @@ class FindingIntake:
             keys, kinds = self._fingerprints(repo, candidates, f"assessment {assessment_id}")
             candidates = _scored_per_fingerprint(candidates, keys)
             identities, immutable_occurrences = self._claimed_identities(uow, repo.id)
+            # a recorded finding this admits is dated after its every move, so its report reads
+            # each move's destination (a replay admits nothing new, so it never waits)
+            known = (self._match(uow, repo.id, (k.algo, k.value), identities) for k in keys)
+            wait_past_moves(uow, {f.id for f in known if f is not None and f.id} - already)
             took = [
                 (
                     c,
@@ -882,6 +886,8 @@ class FindingIntake:
                 # the finding takes back the link it had on its path (`path_link`: a provenance
                 # match, say), never one an exposure step left
                 update |= {"advisory_id": path_link[0], "advisory_match": path_link[1]}
+            # each step is dated after the finding's every move settled before it
+            wait_past_moves(uow, [move.finding_id])
             moved = uow.findings.update(finding.model_copy(update=update))
             answer = uow.decisions.get(item.resolved_by_decision_id)
             recorded = self._record_move(

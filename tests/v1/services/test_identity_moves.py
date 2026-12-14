@@ -33,7 +33,7 @@ from traust_core.v1.models.findings import REBASELINER, IdentityMove, RecordDeci
 from traust_core.v1.models.inventory import GoneReason, Repository, RepositoryDisposition
 from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
-from traust_core.v1.services import assessment as assessment_service
+from traust_core.v1.services.findings import intake as intake_service
 
 engine, context, ref = recording.engine, recording.context, recording.ref
 
@@ -496,7 +496,7 @@ def test_a_clock_set_back_past_a_move_after_the_check_refuses_the_recording(
         )
         uow.commit()
     # the check passed before the clock went back
-    monkeypatch.setattr(assessment_service, "wait_past_moves", lambda uow: None)
+    monkeypatch.setattr(intake_service, "wait_past_moves", lambda uow, finding_ids: None)
     again = web | {"title": "reported at its new identity"}
     with pytest.raises(ConflictError, match="clock is behind"):
         record(context, report(again), ref, container)
@@ -712,3 +712,27 @@ def test_two_moves_of_one_finding_settled_from_one_audit_are_dated_apart(
         intake = context.services().findings.intake
         admitted_at = intake._admitted_at(again)
         assert intake._identities_at(uow, again, admitted_at) == {("v3", "0" * 64): {old}}
+
+
+def test_another_findings_move_ahead_of_the_clock_never_holds_a_recording(
+    context: Context, ref: UUID
+) -> None:
+    """The twin of the bounded wait: a recording waits only for the moves of findings it admits,
+    so a move of another finding dated ahead of the clock neither delays nor refuses it."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+        )
+        uow.commit()
+    elsewhere = record(context, report(finding("X-1", "src/x.py")), ref, container)
+    (found,) = _occurrences(context, elsewhere.id)
+    assert found != old and _rows(context, elsewhere) == [found]

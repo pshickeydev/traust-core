@@ -647,13 +647,14 @@ def test_rebaseline_moves_query_at_volume(explained: Profile) -> None:
 
 
 def test_the_moves_clock_check_at_volume(explained: Profile) -> None:
-    """A recording and a settlement check the clock against the newest recorded move once."""
+    """Admitting a finding checks the clock against its newest recorded move (`accept`)."""
 
     def check(unit: SqlTraustUnitOfWork) -> None:
-        assert unit.decisions.clock_past_moves()
+        finding_id = _decision(unit).finding_id
+        assert unit.decisions.clock_past_moves([finding_id])
 
-    (statement,) = explained(check)
-    assert statement.execution_ms < 100, statement.plan
+    *_, clock = explained(check)  # the finding's lookups first, then the clock
+    fast(clock, "idx_decision_finding_occurred", 5)
 
 
 def test_the_cross_repository_page_uses_the_repository_index_at_volume(

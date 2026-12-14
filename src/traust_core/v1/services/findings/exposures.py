@@ -5,8 +5,9 @@ repository is one finding, whichever records first."""
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from traust_core.v1.errors import ConflictError
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
@@ -115,17 +116,17 @@ def recorded_identities(
     return out
 
 
-# how long a SQLite recording or settlement waits for its millisecond clock to pass the newest
-# recorded move
+# how long an admission or a move waits for the database clock to pass a finding's newest move
 _CLOCK_WAIT_S = 0.25
 
 
-def wait_past_moves(uow: TraustUnitOfWork) -> None:
-    """Until the database clock has passed the newest recorded move (SQLite's is
-    millisecond-grained, and either may be set back): what this transaction writes next is
-    dated strictly after every move settled before it. A clock set back is refused, to retry."""
+def wait_past_moves(uow: TraustUnitOfWork, finding_ids: Collection[UUID]) -> None:
+    """Until the database clock has passed the newest move recorded for these findings (SQLite's
+    is millisecond-grained, and either may be set back): what this transaction writes next for
+    them is dated strictly after every move settled before it. A clock set back is refused, to
+    retry."""
     deadline = time.monotonic() + _CLOCK_WAIT_S
-    while not uow.decisions.clock_past_moves():
+    while not uow.decisions.clock_past_moves(finding_ids):
         if time.monotonic() > deadline:
             raise ConflictError(
                 "the database clock is behind the newest recorded move; retry once it has passed it"

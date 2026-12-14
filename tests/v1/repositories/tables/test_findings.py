@@ -637,12 +637,13 @@ def test_rebaseline_moves_are_the_baseline_rewrites_recording_from_and_to(seed: 
     assert seed.uow.decisions.get(second.id) == second
 
 
-def test_the_clock_is_past_the_moves_once_the_newest_move_is_behind_it(seed: Seed) -> None:
-    """No move recorded, or the newest one dated before now: past. A move dated ahead of the
-    database clock (the clock set back since): not past."""
+def test_the_clock_is_past_a_findings_moves_once_its_newest_move_is_behind_it(seed: Seed) -> None:
+    """No move recorded for the findings, or the newest one dated before now: past. A move dated
+    ahead of the database clock (the clock set back since): not past, for its own finding only;
+    another finding's move never holds these."""
     u = seed.uow
-    assert u.decisions.clock_past_moves()
-    finding = seed.finding()
+    finding, other = seed.finding(), seed.finding()
+    assert u.decisions.clock_past_moves([finding.id]) and u.decisions.clock_past_moves([])
     moved = seed.decision(
         finding,
         reason="baseline_rewrite",
@@ -655,12 +656,14 @@ def test_the_clock_is_past_the_moves_once_the_newest_move_is_behind_it(seed: See
         move_assessment_id=seed.assessment().id,
     )
     apart()
-    assert u.decisions.clock_past_moves()
+    assert u.decisions.clock_past_moves([finding.id])
     lift_append_only_guards(u.connection, "decision")
     table = u.decisions.table
     ahead = moved.created_at + timedelta(days=1)
     u.connection.execute(table.update().where(table.c.id == moved.id).values(created_at=ahead))
-    assert not u.decisions.clock_past_moves()
+    assert not u.decisions.clock_past_moves([finding.id])
+    assert not u.decisions.clock_past_moves([other.id, finding.id])
+    assert u.decisions.clock_past_moves([other.id])
 
 
 def test_a_report_admitted_in_the_moves_own_instant_never_refuses_the_move(seed: Seed) -> None:
