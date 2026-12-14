@@ -1451,7 +1451,7 @@ class AssessmentService:
             doc = self.report(assessment_id)
             if doc is None:
                 raise NotFoundError(f"assessment {assessment_id} has no report artifact")
-            return self._intake.bindings(assessment, doc, strict=True)
+            return self._intake.bindings(assessment, doc, strict=True, advisories=self._advisories)
 
     def observation_target(
         self, *, repository_id: UUID | None = None, repo_url: str | None = None

@@ -664,3 +664,38 @@ def test_an_import_s_recorded_elimination_never_clears_a_fork(
         assert result.dependency.classification is None  # a fork is never not_imported
     else:
         assert result.outcome is MatchOutcome.NOT_AFFECTED
+
+
+@pytest.mark.parametrize("fork", [True, False])
+def test_a_forks_match_never_cites_the_imports_impact_analysis(
+    engine: Engine, tmp_path: Path, fork: bool
+) -> None:
+    """An affected impact analysis reads the imported package: a fork's match of the same
+    version is never verified by it, nor linked to the import's finding or evidence; the
+    import's own match still is (its twin)."""
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    record(
+        service,
+        head,
+        "4.17.20",
+        govulncheck=ImpactGovulncheck.SYMBOL_REACHABLE,
+        govulncheck_trace=("app.main", "lodash.template"),
+    )
+    [result] = service.adjudicate(head, [match().model_copy(update={"fork": fork})]).results
+    assert result.outcome is MatchOutcome.FINDING
+    if fork:
+        assert (result.unverified, result.finding_id, result.gap) == (
+            True,
+            None,
+            ImpactState.UNDETERMINED,
+        )
+        assert result.dependency.impact_artifact is None and result.govulncheck_trace == ()
+    else:
+        assert result.unverified is False and result.finding_id is not None
+
+
+def test_a_distributions_match_never_cites_the_imports_impact_analysis() -> None:
+    """The adjudicator treats a match stating a distro package URL as that distribution's
+    build: the rule `test_a_forks_match_never_cites_the_imports_impact_analysis` checks for a
+    fork applies (an rpm impact row names no distribution)."""
+    assert _rpm("vendor-a").distribution == "vendor-a" and _rpm(None).distribution is None

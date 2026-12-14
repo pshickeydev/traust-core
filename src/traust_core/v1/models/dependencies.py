@@ -1176,13 +1176,16 @@ def scanner_candidate(
     )
     if reason is None:
         assert found is not None and ecosystem is not None and module and version
+        from traust_core.v1.models.purl import stated_purl  # models.purl imports this module
+
         return ScannerMatch(
             advisory=found,
             ecosystem=ecosystem,
             module=module,
             installed_version=Version(version),
             scanner=scanner,
-            purl=purl,
+            # carried only as the matched package's own: report intake refuses any other
+            purl=purl if stated_purl(purl, module, ecosystem.value) is not None else None,
             fork=fork,
             locations=tuple(sorted(set(locations))),
         )

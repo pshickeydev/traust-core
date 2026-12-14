@@ -45,7 +45,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput, FingerprintLocation
 from traust_core.v1.models.inventory import Repository
-from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.purl import Purl, stated_purl
 from traust_core.v1.models.vocabulary import (
     ActorKind,
     DecisionReason,
@@ -307,7 +307,10 @@ class FindingIntake:
         records the assessment the candidates belong to."""
         candidates = tuple(_with_package(self._validate(c)) for c in candidates)
         self._fingerprints(
-            self._inventory.get_repository(repository_id), candidates, "the assessment"
+            self._inventory.get_repository(repository_id),
+            candidates,
+            "the assessment",
+            claimed={},  # as `accept` keys a first claim: its distribution's identity
         )
 
     def match(
@@ -430,7 +433,7 @@ class FindingIntake:
             held = self._identities_at(uow, assessment, admitted_at)
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
-            rows: list[frozenset[UUID]] = []
+            named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
             stated = (
                 FindingCandidate.of_report(doc.findings, repository_id)
                 if isinstance(doc, ReportArtifact)
@@ -452,28 +455,34 @@ class FindingIntake:
                     older |= {(k.algo, k.value) for v in variants for k in v[1:]}
                 if not own:
                     raise UnboundRowError(
-                        f"assessment {assessment.id}: row {len(rows)} has no identity"
+                        f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
                 claimed = {identities[k].id for k in own if k in identities} & admitted
-                found = {f for k in own for f in held.get(k, ())} | claimed
-                # a distro row its own identity names none for, as an older Core keyed it (no
-                # distribution); two findings there bind none, until D31's exact read (PR-C)
-                rows.append(frozenset(found or {f for k in older for f in held.get(k, ())}))
-        return rows
+                found = frozenset({f for k in own for f in held.get(k, ())} | claimed)
+                named.append((found, frozenset({f for k in older for f in held.get(k, ())})))
+        # A row its own identity names none for falls back to its key as a Core before package
+        # identity keyed it (no distribution, no fork marker): only onto a finding no row names
+        # by its own, so a row held for review never binds a sibling admitted beside it. Two
+        # findings there bind none, until D31's exact read (PR-C).
+        own_findings = {f for found, _ in named for f in found}
+        return [found or legacy - own_findings for found, legacy in named]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
-        """The candidate's identity under one URL, and for a distro package as keyed before its
-        distribution was part of it."""
+        """The candidate's identity under one URL, then as a Core before package identity keyed
+        it: no distribution, no fork marker (the same as its own for an import of no
+        distribution, so then it has none)."""
         own = self._identity_key(url, candidate)
-        exposure = candidate.exposure
-        if exposure is not None and exposure.distribution is not None:
-            bare = candidate.model_copy(
-                update={"exposure": exposure.model_copy(update={"distribution": None})}
+        older = candidate
+        if candidate.package is not None and candidate.package.fork:
+            older = older.model_copy(
+                update={"package": candidate.package.model_copy(update={"fork": None})}
             )
-            return own, self._identity_key(url, bare)
-        if exposure is None and _path_distribution(candidate) is not None:
-            return own, self._identity_key(url, candidate, undistributed=True)
-        return (own,)
+        if (exposure := candidate.exposure) is not None:
+            bare = exposure.model_copy(update={"distribution": None, "fork": False})
+            legacy = self._identity_key(url, older.model_copy(update={"exposure": bare}))
+        else:
+            legacy = self._identity_key(url, older, undistributed=True)
+        return (own,) if legacy == own else (own, legacy)
 
     def _identities_at(
         self, uow: TraustUnitOfWork, assessment: Assessment, admitted_at: Mapping[UUID, datetime]
@@ -581,6 +590,12 @@ class FindingIntake:
             self._validate(candidate),
             "claim correction",
         )
+
+    def distribution(self, candidate: FindingCandidate) -> str | None:
+        """The distribution a candidate is a distro package of, as its identity names it."""
+        if candidate.exposure is not None:
+            return candidate.exposure.distribution
+        return _path_distribution(candidate)
 
     def stamps(self, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
         """The fingerprints a producer's stamp on the candidate may carry: its own, and the
@@ -754,7 +769,7 @@ class FindingIntake:
                 repo, bare, self._identity_key(repo.url, bare), prior=prior
             )
             found = uow.findings.find_by_fingerprint(repo.id, legacy.algo, legacy.value)
-        if found is None or found.package_id is not None:
+        if found is None or found.package_id is not None or found.distribution is not None:
             return key
         if claimed is None:  # read before intake: the legacy finding it claims is its identity
             return legacy
@@ -872,21 +887,29 @@ class FindingIntake:
                     fork=candidate.fork,
                 )
             )
-        elif package is not None and package.id is not None and finding.package_id is None:
-            # a later filing states what the first didn't: its package (no backfill)
+        elif (
+            package is not None
+            and package.id is not None
+            and _fills(finding, package, distribution)
+        ):
+            # a later filing states what the first didn't: its package, or the distribution of
+            # the identity a move gave it (no backfill)
             assert finding.id is not None
             if uow.findings.record_package(finding.id, package.id, distribution):
                 finding = finding.model_copy(
                     update={"package_id": package.id, "distribution": distribution}
                 )
             else:
-                finding = uow.findings.get(finding.id)  # another filing recorded it first
+                # another filing recorded it first, or a claim re-keyed it since the lookup:
+                # filed on the identity it holds now, never the one this read
+                finding = uow.findings.get(finding.id)
+                if (finding.fingerprint_algo, finding.fingerprint) != (fp.algo, fp.value):
+                    raise ConflictError(
+                        f"{candidate.label}: finding {finding.id} was re-keyed by another "
+                        "filing; retry"
+                    )
         known[(fp.algo, fp.value)] = finding  # another candidate of the identity takes it
-        if (
-            exposure is not None
-            and exposure.distribution is not None
-            and finding.distribution not in (None, exposure.distribution)
-        ):
+        if distribution is not None and finding.distribution not in (None, distribution):
             # one distribution's package is never another's (contracts#214), however two
             # concurrent filings of a package-less finding raced to record theirs
             raise ConflictError(
@@ -1180,6 +1203,14 @@ class Claim:
     key: Fingerprint
 
 
+def _fills(finding: Finding, package: Package, distribution: str | None) -> bool:
+    """Whether a filing states package facts the finding lacks: its package, or (for the package
+    it has) the distribution of the identity it now holds."""
+    if finding.package_id is None:
+        return True
+    return finding.package_id == package.id and finding.distribution is None and bool(distribution)
+
+
 def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:
     """The (ecosystem, stored name) a finding is filed against: its exposure's, else the
     dependency block's when it names its ecosystem; None when neither says."""
@@ -1197,8 +1228,8 @@ def _path_distribution(candidate: FindingCandidate) -> str | None:
     stated = candidate.package
     if candidate.exposure is not None or stated is None:
         return None
-    ecosystem = stated.ecosystem or exposures.purl_ecosystem(candidate)
-    return exposures.stated_distribution(candidate, ecosystem) if ecosystem else None
+    purl = stated_purl(stated.purl, stated.module, stated.ecosystem)
+    return purl.distribution if purl is not None else None
 
 
 def _filed_distribution(candidate: FindingCandidate) -> str | None:

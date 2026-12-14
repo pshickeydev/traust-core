@@ -414,7 +414,7 @@ class FindingService:
         for assessment, artifact in self._reports.held(assessments):
             try:
                 report = self._reports.read(artifact)
-                rows = self.intake.row_findings(assessment, report)
+                rows = self.intake.row_findings(assessment, report, advisories=self._advisories)
             except (ConflictError, IntegrityError):
                 # the stored report contradicts what intake admitted: someone must act
                 log.error(
@@ -554,8 +554,6 @@ class FindingService:
             # each audit's held rows settle in one intake, as recording admits rows
             by_audit: dict[UUID, list[tuple[FindingCandidate, IdentityMove]]] = {}
             for assessment_id, candidate, move in held:
-                if accepted:
-                    candidate = candidate.model_copy(update={"finding_id": item.finding_id})
                 by_audit.setdefault(assessment_id, []).append((candidate, move))
             findings: dict[Label, UUID] = {}
             created: list[UUID] = []
@@ -568,18 +566,31 @@ class FindingService:
             before = self.intake.get(item.finding_id)
             path_link = (before.advisory_id, before.advisory_match)
             for assessment_id, rows in by_audit.items():
-                if accepted:  # an audit gives the finding one identity: its last held move
+                # an earlier step may have given the finding a distribution: another's package
+                # never takes it (D33), so that audit's rows are their own findings
+                step = accepted and self._same_distribution(item.finding_id, rows)
+                if step:  # an audit gives the finding one identity: its last held move
                     self.intake.rebaseline(
                         [rows[-1][1]],
                         review_item_id,
                         assessment_id=assessment_id,
                         path_link=path_link,
                     )
-                taken = self.intake.accept(assessment_id, [c for c, _ in rows])
+                candidates = [
+                    c.model_copy(update={"finding_id": item.finding_id}) if step else c
+                    for c, _ in rows
+                ]
+                taken = self.intake.accept(assessment_id, candidates)
                 findings |= taken.findings
                 created += taken.created
             uow.commit()
         return IntakeResult(findings=findings, created=tuple(dict.fromkeys(created)))
+
+    def _same_distribution(
+        self, finding_id: UUID, rows: Sequence[tuple[FindingCandidate, IdentityMove]]
+    ) -> bool:
+        held = self.intake.get(finding_id).distribution
+        return held is None or all(self.intake.distribution(c) == held for c, _ in rows)
 
     def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
         """Every candidate still held under this review, oldest audit first. Holding opens the

@@ -14,7 +14,7 @@ from traust_core.v1.errors import ConflictError
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
 from traust_core.v1.models.findings import ExposureKey, FindingCandidate
-from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.purl import stated_purl
 
 if TYPE_CHECKING:
     from traust_core.v1.repositories.contract import TraustUnitOfWork
@@ -57,21 +57,15 @@ def stated_distribution(candidate: FindingCandidate, ecosystem: str) -> str | No
     (`pkg:rpm/vendor-a/x`: `vendor-a`); None when it states none, or names another package,
     which intake refuses."""
     stated = candidate.package
-    purl = Purl.try_parse(stated.purl) if stated is not None and stated.purl else None
-    if stated is None or purl is None or purl.ecosystem is None:
-        return None
-    if purl.ecosystem.value != ecosystem or not purl.names(stored_name(ecosystem, stated.module)):
-        return None
-    return purl.distribution
+    purl = stated_purl(stated.purl, stated.module, ecosystem) if stated is not None else None
+    return purl.distribution if purl is not None else None
 
 
 def purl_ecosystem(candidate: FindingCandidate) -> str | None:
     """The ecosystem the candidate's stated purl names, when its package is the stated module."""
     stated = candidate.package
-    purl = Purl.try_parse(stated.purl) if stated is not None and stated.purl else None
-    if stated is None or purl is None or (ecosystem := purl.ecosystem) is None:
-        return None
-    return ecosystem.value if purl.names(stored_name(ecosystem.value, stated.module)) else None
+    purl = stated_purl(stated.purl, stated.module, None) if stated is not None else None
+    return purl.ecosystem.value if purl is not None and purl.ecosystem is not None else None
 
 
 def _keyed(

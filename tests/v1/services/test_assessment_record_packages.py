@@ -498,7 +498,7 @@ def test_a_purl_names_the_ecosystem_an_advisory_leaves_ambiguous(
 ) -> None:
     """The advisory names the module in two ecosystems, so it can't settle the one a block
     leaves out; the purl's own names it, and the finding is the advisory's exposure. The
-    saved row binds to it."""
+    saved row binds to it, so its page has the report's evidence."""
     advisory_id = _store_advisory(context, ADVISORY)
     _link_packages(context, advisory_id, ("npm", "example-widget"), ("pypi", "example-widget"))
     entry = _widget("W-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
@@ -510,9 +510,13 @@ def test_a_purl_names_the_ecosystem_an_advisory_leaves_ambiguous(
         found = uow.findings.get(occurrence.finding_id)
     assert (found.fingerprint_algo, found.advisory_id) == ("exposure-v1", advisory_id)
     assert _package(context, found.package_id) == ("npm", "example-widget")
-    # the doors (a finding's page row, `intake_bindings`) read with the advisories once D31's
-    # as-of read lands (PR-C); a read through them binds the row now
     assert _row_ids(context, assessment) == [found.id]
+    services = context.services()
+    row = services.findings.report_row(found.id)
+    assert row is not None and row.id == "W-1"
+    if kind is AssessmentKind.SECURE_CODE_CANONICAL:
+        bound = services.assessment.intake_bindings(assessment.id).findings
+        assert bound == {"W-1": found.id}
 
 
 def _row_ids(context: Any, assessment: Any) -> list[UUID | None]:
@@ -982,7 +986,9 @@ def test_a_report_from_before_distributions_binds_both_rows_it_admitted_to_one_f
 ) -> None:
     """A pre-upgrade report filed two rows at one path and weakness as one finding, one stating
     vendor-a's purl and one stating none: the Core before keyed no distribution, so the bare
-    key named both. Read back, each row names that finding."""
+    key named both. Read back, the bare row names that finding; the distro row's fallback onto
+    a finding another row names by its own identity binds none, as a row held for review beside
+    it must (D31's exact read, PR-C, tells the two apart). The finding stays covered."""
     from tests.v1.services.test_identity_moves import _rows
     from traust_core.v1.services.findings import intake
 
@@ -995,7 +1001,15 @@ def test_a_report_from_before_distributions_binds_both_rows_it_admitted_to_one_f
     with SqlTraustUnitOfWork(context.database) as uow:
         (found,) = {o.finding_id for o in uow.occurrences.list_for_assessment(both.id)}
         uow.commit()
-    assert _rows(context, both) == [found, found]
+    assert _rows(context, both) == [None, found]
+    services = context.services()
+    strict = services.findings.intake.row_findings(
+        both,
+        services.assessment.report(both.id),
+        strict=True,
+        advisories=services.findings._advisories,
+    )
+    assert strict == [None, found]
 
 
 def _claimed_legacy(context: Any, ref: UUID) -> tuple[Any, Any, Any]:
@@ -1087,3 +1101,282 @@ def test_one_report_claiming_a_legacy_finding_and_filing_a_bare_row_binds_each(
     claimed, bare = _bound(context, both)
     assert claimed == legacy.id and bare is not None and bare != legacy.id
     assert _bound(context, first) == [legacy.id]
+
+
+def _at(entry: dict[str, Any], *paths: str, title: str | None = None) -> dict[str, Any]:
+    moved = entry | {"locations": [{"path": p} for p in paths]}
+    return moved | ({"title": title} if title else {})
+
+
+def _held_for(context: Any, finding_id: UUID) -> list[Any]:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        return [
+            i
+            for i in uow.review_items.list_for_finding(finding_id)
+            if i.reason == "rebaseline_mapping"
+        ]
+
+
+def _confirm(context: Any, finding_id: UUID) -> None:
+    from tests.v1.services.test_identity_moves import _answer, _review_of
+    from traust_core.v1.models.attestation import AttestationDecision
+
+    _answer(context, _review_of(context, finding_id), finding_id, AttestationDecision.CONFIRM)
+
+
+VENDOR_A = "pkg:rpm/vendor-a/example-lib@1.0-1"
+VENDOR_B = "pkg:rpm/vendor-b/example-lib@1.0-1"
+LIB = "usr/lib/libexample.so"
+
+
+def test_a_distributions_finding_never_moves_onto_a_bare_identity(context: Any, ref: UUID) -> None:
+    """P is vendor-a's package at one path; a re-audit at that path and another states no purl.
+    Moving P there would leave vendor-a's distribution on a bare identity, so the ladder
+    proposes nothing: the row is its own finding."""
+    (old,) = _filed(context, ref, _distro("R-1", LIB, purl=VENDOR_A))
+    (bare,) = _filed(context, ref, _at(_distro("R-1", LIB), LIB, "usr/lib64/libexample.so"))
+    assert bare.id != old.id and bare.distribution is None
+    assert _held_for(context, old.id) == []
+
+
+def test_an_accepted_move_onto_a_distributions_identity_records_its_distribution(
+    context: Any, ref: UUID
+) -> None:
+    """P was filed stating no purl (its package recorded, no distribution); a re-audit at its
+    path and another states vendor-a's purl and is held as P's move. Confirmed, P takes the
+    identity and the distribution with it, so a later re-audit of vendor-b's build is never
+    proposed as P's move."""
+    (old,) = _filed(context, ref, _distro("R-1", LIB))
+    assert old.package_id is not None and old.distribution is None
+    record(
+        context,
+        report(_at(_distro("R-1", LIB, purl=VENDOR_A), LIB, "usr/lib64/libexample.so")),
+        ref,
+        AssessmentKind.CONTAINER,
+    )
+    assert len(_held_for(context, old.id)) == 1
+    _confirm(context, old.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moved = uow.findings.get(old.id)
+    assert moved.fingerprint != old.fingerprint and moved.distribution == "vendor-a"
+
+
+def test_one_review_never_moves_a_finding_onto_two_distributions(context: Any, ref: UUID) -> None:
+    """Two re-audits are held under one review of P (no distribution): one at vendor-a's
+    build, then one at vendor-b's. Confirming moves P onto vendor-a's identity first; vendor-b's
+    row is then another distribution's package, admitted as its own finding."""
+    (old,) = _filed(context, ref, _distro("R-1", LIB))
+    container = AssessmentKind.CONTAINER
+    first = record(
+        context, report(_at(_distro("R-1", LIB, purl=VENDOR_A), LIB, "a/lib.so")), ref, container
+    )
+    second = record(
+        context, report(_at(_distro("R-1", LIB, purl=VENDOR_B), LIB, "b/lib.so")), ref, container
+    )
+    assert len(_held_for(context, old.id)) == 1
+    _confirm(context, old.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moved = uow.findings.get(old.id)
+        [own] = [
+            uow.findings.get(o.finding_id) for o in uow.occurrences.list_for_assessment(second.id)
+        ]
+        firsts = {o.finding_id for o in uow.occurrences.list_for_assessment(first.id)}
+    assert firsts == {old.id} and moved.distribution == "vendor-a"
+    assert own.id != old.id and own.distribution == "vendor-b"
+
+
+def test_a_held_distro_row_never_binds_the_bare_row_admitted_beside_it(
+    context: Any, ref: UUID
+) -> None:
+    """A re-audit holds vendor-a's row as P's move and admits a row stating no purl at the same
+    paths as its own finding. The held row binds nothing until it is settled: its key with no
+    distribution is the bare row's own finding, never a legacy admission of it."""
+    (old,) = _filed(context, ref, _distro("R-1", LIB, purl=VENDOR_A))
+    paths = (LIB, "usr/lib64/libexample.so")
+    again = record(
+        context,
+        report(
+            _at(_distro("R-1", LIB, purl=VENDOR_A), *paths),
+            _at(_distro("B-1", LIB), *paths, title="no package URL at both paths"),
+        ),
+        ref,
+        AssessmentKind.CONTAINER,
+    )
+    assert len(_held_for(context, old.id)) == 1
+    with SqlTraustUnitOfWork(context.database) as uow:
+        (bare,) = {o.finding_id for o in uow.occurrences.list_for_assessment(again.id)}
+    assert _row_ids(context, again) == [None, bare]
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["exposure", "path"])
+def test_a_report_from_before_forks_still_binds_its_fork_row(
+    context: Any, ref: UUID, kept: bool
+) -> None:
+    """A fork row a Core before fork identity admitted under the recipe with no marker (the
+    import's) still names that finding, on every read and on the strict door."""
+    from traust_core.v1.models.integrity import FingerprintInput, FingerprintLocation
+
+    if kept:
+        _store_advisory(context, ADVISORY)
+    entry = _widget("F-1", "third_party/widget/index.js", fork=True)
+    assessment = record(context, report(entry), ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    (found,) = _filed(context, ref, entry)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+        advisory = uow.advisories.find_by_identifier(ADVISORY)
+    policy = IdentityPolicy()
+    if kept:
+        assert advisory is not None and advisory.id is not None
+        unmarked = policy.exposure_key(
+            repository.url,
+            ExposureKey(
+                advisory_id=advisory.id,
+                advisory=ADVISORY,
+                ecosystem="npm",
+                package="example-widget",
+            ),
+        )
+    else:
+        unmarked = policy.match_key(
+            FingerprintInput(
+                repo=repository.url,
+                cwes=("CWE-1395",),
+                locations=(FingerprintLocation(path="third_party/widget/index.js"),),
+            )
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:  # as the store held it then
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update()
+            .where(table.c.id == found.id)
+            .values(fingerprint=unmarked.value, package_id=None, fork=False)
+        )
+        uow.commit()
+    assert _row_ids(context, assessment) == [found.id]
+    assert context.services().assessment.intake_bindings(assessment.id).findings == {
+        "F-1": found.id
+    }
+
+
+def test_a_canonical_audits_exposure_row_binds_on_the_strict_door(context: Any, ref: UUID) -> None:
+    """The doors read a report's rows with the advisories, as recording filed them: an exposure
+    row binds on `intake_bindings` and on its finding's page, never refused as uncovered."""
+    _store_advisory(context, ADVISORY)
+    assessment = record(
+        context, report(_widget("W-1", "package.json")), ref, AssessmentKind.SECURE_CODE_CANONICAL
+    )
+    services = context.services()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        (occurrence,) = uow.occurrences.list_for_assessment(assessment.id)
+    assert services.assessment.intake_bindings(assessment.id).findings == {
+        "W-1": occurrence.finding_id
+    }
+    row = services.findings.report_row(occurrence.finding_id)
+    assert row is not None and row.id == "W-1"
+
+
+def test_a_claim_and_a_bare_row_at_one_place_are_checked_as_the_two_findings_they_are(
+    context: Any, ref: UUID
+) -> None:
+    """A report claims a legacy finding for vendor-a and files a row stating no purl, at one
+    place with two symbols: the check before recording reads them as intake files them (the
+    claimed finding and a new bare one), never as one finding stating two symbols."""
+    from traust_core.v1.models.common import CodeSpan, RepoPath
+    from traust_core.v1.models.findings import FindingCandidate, Label, StatedPackage
+    from traust_core.v1.models.vocabulary import ScannerSeverity
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    first = record(context, report(_distro("R-1", "Containerfile")), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
+        [occurrence] = uow.occurrences.list_for_assessment(first.id)
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == occurrence.finding_id).values(package_id=None)
+        )
+        repository_id = uow.repository_refs.get(ref).repository_id
+        uow.commit()
+    key = ExposureKey(
+        advisory_id=advisory_id, advisory=ADVISORY, ecosystem="rpm", package="example-lib"
+    )
+
+    def row(label: str, symbol: str, distribution: str | None) -> FindingCandidate:
+        purl = f"pkg:rpm/{distribution}/example-lib" if distribution else None
+        return FindingCandidate(
+            label=Label(label),
+            repository_id=repository_id,
+            title=f"{ADVISORY} in example-lib",
+            cwes=("CWE-1395",),
+            locations=(CodeSpan(path=RepoPath("Containerfile"), line=3, symbol=symbol),),
+            reported_severity=ScannerSeverity("medium"),
+            exposure=key.model_copy(update={"distribution": distribution}),
+            package=StatedPackage(module="example-lib", ecosystem="rpm", purl=purl),
+        )
+
+    rows = [row("C-1", "install_claimed", "vendor-a"), row("B-1", "install_bare", None)]
+    intake = context.services().findings.intake
+    intake.check(repository_id, rows)
+    second = record(context, report(finding("ROOT-1", "Dockerfile")), ref, AssessmentKind.CONTAINER)
+    taken = intake.accept(second.id, rows)
+    assert taken.findings[Label("C-1")] == occurrence.finding_id
+    assert taken.findings[Label("B-1")] != occurrence.finding_id
+
+
+def test_a_bare_filing_overtaken_by_a_claim_never_lands_on_the_claimed_finding(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL: a bare filing looks up the legacy finding, then a distribution's claim
+    commits on another connection and re-keys it. The bare filing is refused, to retry (it
+    would file its occurrence on vendor-a's finding); retried, it is its own finding."""
+    from traust_core.v1.context import Context
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.models.common import CodeSpan, RepoPath
+    from traust_core.v1.models.findings import FindingCandidate, Label, StatedPackage
+    from traust_core.v1.models.vocabulary import ScannerSeverity
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    if context.database.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer: a claim can't commit inside a bare filing")
+    advisory_id = _store_advisory(context, ADVISORY)
+    first = record(context, report(_distro("R-1", "Containerfile")), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
+        [occurrence] = uow.occurrences.list_for_assessment(first.id)
+        legacy = occurrence.finding_id
+        table = uow.findings.table
+        uow.connection.execute(table.update().where(table.c.id == legacy).values(package_id=None))
+        repository_id = uow.repository_refs.get(ref).repository_id
+        uow.commit()
+    audit = record(context, report(finding("ROOT-1", "Dockerfile")), ref, AssessmentKind.CONTAINER)
+    bare = FindingCandidate(
+        label=Label("B-1"),
+        repository_id=repository_id,
+        title=f"{ADVISORY} in example-lib",
+        cwes=("CWE-1395",),
+        locations=(CodeSpan(path=RepoPath("Containerfile")),),
+        reported_severity=ScannerSeverity("medium"),
+        exposure=ExposureKey(
+            advisory_id=advisory_id, advisory=ADVISORY, ecosystem="rpm", package="example-lib"
+        ),
+        package=StatedPackage(module="example-lib", ecosystem="rpm"),
+    )
+    looked_up = FindingIntake._known
+    claims: list[Any] = []
+
+    def then_claimed(self: Any, *args: Any) -> Any:
+        known = looked_up(self, *args)
+        if not claims:  # the claim commits on its own connection, once
+            claims.append(None)
+            other = Context(context.config)
+            other.__dict__["database"] = context.database
+            claim = _distro("C-1", "Containerfile", purl=VENDOR_A)
+            claims[0] = record(other, report(claim), ref, AssessmentKind.CONTAINER)
+        return known
+
+    intake = context.services().findings.intake
+    with monkeypatch.context() as racing:
+        racing.setattr(FindingIntake, "_known", then_claimed)
+        with pytest.raises(ConflictError, match="retry"):
+            intake.accept(audit.id, [bare])
+    own = intake.accept(audit.id, [bare]).findings[Label("B-1")]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        on_legacy = {o.assessment_id for o in uow.occurrences.list_for_finding(legacy)}
+    assert own != legacy and on_legacy == {first.id, claims[0].id}

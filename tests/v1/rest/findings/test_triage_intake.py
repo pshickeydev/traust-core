@@ -99,6 +99,33 @@ def test_triage_row_binding_fails_closed_when_baseline_finding_identity_moved(
     assert rows(world.context) == before
 
 
+def test_triage_row_binding_follows_a_recorded_move_of_its_baseline_finding(
+    world: triage.TriageWorld,
+) -> None:
+    """A recorded move (Core's `baseline_rewrite`: a settled rebaseline, or a distribution's
+    first claim) keeps the identity the triage verdict named: its `from` still binds the row,
+    while an unrecorded change still fails closed (the test above)."""
+    result = record(world)
+    moved = world.findings[0]
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        Seed(uow).decision(
+            moved,
+            reason="baseline_rewrite",
+            validity=None,
+            actor="machine:traust-core-rebaseline",
+            from_fingerprint_algo=moved.fingerprint_algo,
+            from_fingerprint=moved.fingerprint,
+            to_fingerprint_algo=moved.fingerprint_algo,
+            to_fingerprint="f" * 64,
+            move_assessment_id=world.assessment_id,
+        )
+        uow.findings.update(moved.model_copy(update={"fingerprint": "f" * 64}))
+        uow.commit()
+    response = world.client.get(path(result.assessment_id), headers=bearer(world.context))
+    assert response.status_code == 200, response.text
+    assert response.json() == expected(world)
+
+
 @pytest.mark.parametrize(
     "fault", ["empty-baseline", "wrong-ref", "missing-baseline", "missing-artifact"]
 )

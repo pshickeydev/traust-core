@@ -797,9 +797,25 @@ class FindingDecisions:
             reported = uow.findings.list_by_ids(
                 {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
             )
+            moves = uow.decisions.list_moves([f.id for f in reported if f.id is not None])
         by_identity = {(f.fingerprint_algo, f.fingerprint): f for f in reported}
+        # a recorded move (contracts 0013: a settled rebaseline, a distribution's first claim)
+        # keeps every identity the finding had; one naming two findings binds neither
+        had: dict[tuple[str | None, str | None], set[UUID]] = {}
+        for move in moves:
+            for key in (
+                (move.from_fingerprint_algo, move.from_fingerprint),
+                (move.to_fingerprint_algo, move.to_fingerprint),
+            ):
+                had.setdefault(key, set()).add(move.finding_id)
+        by_id = {f.id: f for f in reported}
+
+        def named(key: tuple[str, str]) -> Finding | None:
+            owners = had.get(key, set())
+            return by_identity.get(key) or (by_id[min(owners)] if len(owners) == 1 else None)
+
         verdicts = [
-            (v, by_identity.get((v.fingerprint_algo, v.fingerprint)))
+            (v, named((v.fingerprint_algo, v.fingerprint)))
             for v in doc.findings
             if v.verdict != "duplicate"
         ]

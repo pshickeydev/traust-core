@@ -150,3 +150,15 @@ class Purl:
             return cls.parse(raw)
         except ValueError:
             return None
+
+
+def stated_purl(purl: object, module: str, ecosystem: str | None) -> Purl | None:
+    """A stated package URL when it parses and names `module` in `ecosystem` (in its own when
+    None): the one rule every reader of a dependency's or a scanner's purl applies (its
+    distribution, its ecosystem, whether it is carried); None for anything else."""
+    parsed = Purl.try_parse(purl) if isinstance(purl, str) else None
+    if parsed is None or (found := parsed.ecosystem) is None:
+        return None
+    if ecosystem is not None and found.value != ecosystem:
+        return None
+    return parsed if parsed.names(package_name(found, module)) else None

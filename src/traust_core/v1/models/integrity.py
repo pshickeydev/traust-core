@@ -78,15 +78,15 @@ class FingerprintInput(Model):
 
 def _stated_distribution(dependency: object) -> str | None:
     """The distribution a dependency block's purl names for its module (`pkg:rpm/vendor-a/x`:
-    `vendor-a`), as intake keys a distro package's path finding; None for any other."""
-    from traust_core.v1.models.purl import Purl
+    `vendor-a`), as intake keys a distro package's path finding (`stated_purl`); None else."""
+    from traust_core.v1.models.purl import stated_purl  # models.purl imports this module
 
-    if not isinstance(dependency, Mapping):
+    if not isinstance(dependency, Mapping) or not isinstance(
+        module := dependency.get("module"), str
+    ):
         return None
-    stated, module, ecosystem = (dependency.get(k) for k in ("purl", "module", "ecosystem"))
-    purl = Purl.try_parse(stated) if isinstance(stated, str) else None
-    if purl is None or purl.ecosystem is None or not isinstance(module, str):
+    ecosystem = dependency.get("ecosystem") or None
+    if ecosystem is not None and not isinstance(ecosystem, str):
         return None
-    if ecosystem not in (None, purl.ecosystem.value) or not purl.names(module):
-        return None
-    return purl.distribution
+    purl = stated_purl(dependency.get("purl"), module, ecosystem)
+    return purl.distribution if purl is not None else None

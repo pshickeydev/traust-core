@@ -347,3 +347,31 @@ def test_a_distribution_holding_the_separator_never_reads_as_a_forks_marker() ->
     tricky = exposure_key(advisory, "rpm", "example-lib", distribution="vendor-a|fork")
     forked = exposure_key(advisory, "rpm", "example-lib", distribution="vendor-a", fork=True)
     assert policy.exposure_key(url, tricky) != policy.exposure_key(url, forked)
+
+
+@pytest.mark.parametrize(
+    "marker", ["|fork", "|distribution:vendor-a", "|distribution:vendor-a|fork"]
+)
+def test_a_package_name_holding_the_separator_never_reads_as_a_marker(marker: str) -> None:
+    """A purl-less dependency names a module the scanner reported; one holding `|` is escaped
+    in the exposure recipe, so it never equals a fork's or a distribution's key."""
+    from uuid import uuid4
+
+    from traust_core.v1.models.dependencies import Advisory
+    from traust_core.v1.services.findings.exposures import exposure_key
+    from traust_core.v1.services.findings.identity import IdentityPolicy
+
+    policy, url = IdentityPolicy(), "https://forge.example/org/widget"
+    advisory = Advisory(id=uuid4(), identifier="CVE-2099-0101")
+    tricky = exposure_key(advisory, "rpm", "example-lib" + marker)
+    marked = exposure_key(
+        advisory,
+        "rpm",
+        "example-lib",
+        fork="fork" in marker,
+        distribution="vendor-a" if "distribution" in marker else None,
+    )
+    assert policy.exposure_key(url, tricky) != policy.exposure_key(url, marked)
+    plain = exposure_key(advisory, "rpm", "example-lib")
+    bare = "|".join([canon_repo(url), "CVE-2099-0101", "rpm", "example-lib"])
+    assert policy.exposure_key(url, plain).value == hashlib.sha256(bare.encode()).hexdigest()

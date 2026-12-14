@@ -2154,25 +2154,6 @@ class ExposureService:
                 rationale=rationale,
             )
 
-        def eliminated(
-            found: _Recorded, classification: ImpactClassification, rationale: str
-        ) -> MatchAdjudication:
-            # an impact analysis reads the imported package of no distribution: it never
-            # eliminates a fork's match or one distribution's build (D28, D33, D7)
-            if first.fork is True or first.distribution is not None:
-                whose = "fork" if first.fork is True else f"distribution {first.distribution}"
-                return finding(
-                    f"{rationale}; but that is the imported package's analysis, never this "
-                    f"{whose}'s: no elimination",
-                    gap=ImpactState.UNDETERMINED,
-                    found=found,
-                    classification=None if first.fork is True else classification,
-                    evidence=DependencyEvidenceLevel.MANIFEST,
-                )
-            return self._not_affected(
-                dependency, aliases, scanners, found, classification, rationale
-            )
-
         if record is None:
             return finding(
                 f"{first.advisory}: its source has no record of it; no impact analysis can "
@@ -2184,6 +2165,16 @@ class ExposureService:
             return finding(
                 f"{record.identifier} names no {eco} package the impact analysis models; "
                 f"{cited} matched {first.module} {version}",
+                gap=ImpactState.UNDETERMINED,
+            )
+        if first.fork is True or first.distribution is not None:
+            # an impact analysis reads the imported package of no distribution: it neither
+            # eliminates nor verifies a fork's match or one distribution's build, and its
+            # finding and evidence are the import's (D28, D33, D7)
+            whose = "fork" if first.fork is True else f"distribution {first.distribution}"
+            return finding(
+                f"an impact analysis reads the imported {first.module}, never this {whose}'s: "
+                f"the match {cited} reported is undecided",
                 gap=ImpactState.UNDETERMINED,
             )
         if record.identifier not in answered:
@@ -2241,7 +2232,10 @@ class ExposureService:
                 None,
             )
             if absent is not None and answer.state == ImpactState.NOT_IMPORTED:
-                return eliminated(
+                return self._not_affected(
+                    dependency,
+                    aliases,
+                    scanners,
                     absent,
                     ImpactClassification.NOT_IMPORTED,
                     f"impact analysis {absent.analysis.artifact_id}: {first.module} is not in "
@@ -2296,7 +2290,10 @@ class ExposureService:
                     evidence=DependencyEvidenceLevel.MANIFEST,
                     conflict=conflict,
                 )
-            return eliminated(
+            return self._not_affected(
+                dependency,
+                aliases,
+                scanners,
                 found,
                 ImpactClassification.VERSION_NOT_IN_RANGE,
                 f"impact analysis {found.analysis.artifact_id}: {first.module} {version} is "

@@ -109,13 +109,15 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         ...
 
     def rekey(self, finding_id: UUID, current: Fingerprint, to: Fingerprint) -> bool:
-        """Move the finding from `current` to `to` only if it still holds `current`, stamping
-        `updated_at`; whether it moved (False: another writer moved it first)."""
+        """Move a legacy finding (no package recorded) from `current` to `to` only if it still
+        holds `current` and no package, stamping `updated_at`; whether it moved (False: another
+        writer moved it or filed its package first)."""
         ...
 
     def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
-        """Fill in the package a later filing states (contracts 0011): only a row filed against
-        no package; `updated_at` stamped, as no trigger does. Whether it filled it in."""
+        """Fill in what a later filing states (contracts 0011): the package of a row filed
+        against none, or the distribution of a row filed against this package and none;
+        `updated_at` stamped, as no trigger does. Whether it filled anything in."""
         ...
 
 
@@ -131,6 +133,8 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
                 c.id == finding_id,
                 c.fingerprint_algo == current.algo,
                 c.fingerprint == current.value,
+                c.package_id.is_(None),
+                c.distribution.is_(None),
             )
             .values(fingerprint_algo=to.algo, fingerprint=to.value, updated_at=db_now())
         )
@@ -138,9 +142,12 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
 
     def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
         c = self.table.c
+        unfiled = c.package_id.is_(None)
+        if distribution is not None:
+            unfiled = sa.or_(unfiled, sa.and_(c.package_id == package_id, c.distribution.is_(None)))
         stmt = (
             sa.update(self.table)
-            .where(c.id == finding_id, c.package_id.is_(None))
+            .where(c.id == finding_id, unfiled)
             .values(package_id=package_id, distribution=distribution, updated_at=db_now())
         )
         return bool(self._execute(f"record package of finding {finding_id}", stmt).rowcount)

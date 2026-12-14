@@ -18,7 +18,7 @@ from traust_core.v1.models.findings import (
     Label,
 )
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput, FingerprintLocation
-from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.purl import stated_purl
 from traust_core.v1.models.vocabulary import AliasMatchedBy
 
 ALGO_VERSION = "v3"
@@ -169,7 +169,9 @@ class IdentityPolicy:
         """A dependency finding: the same advisory reaching the same package is one finding,
         whatever the manifest or line it was seen at; a fork of the package is another one, and
         so is another distribution's package of the same name."""
-        parts = [canon_repo(repo), key.advisory, key.ecosystem, key.package]
+        # a `|` in the package (a name no ecosystem allows, as a purl-less report states it)
+        # is escaped, so it never reads as a distribution's or a fork's part
+        parts = [canon_repo(repo), key.advisory, key.ecosystem, key.package.replace("|", "%7C")]
         if key.distribution is not None:
             # a key naming no distribution keeps the identity it had before they were told apart
             parts.append(_distribution_part(key.distribution))
@@ -272,18 +274,19 @@ def moved(move: IdentityMove) -> MoveKey:
 
 def _kin(view: FindingView, candidate: FindingCandidate) -> bool:
     """A fork's finding and an import's are never one moved identity, nor one distribution's
-    package and another's (D33): a move keeps the distribution its finding is scored by."""
+    package and another's (D33), nor a distribution's package and one stating none: a move
+    keeps the distribution its finding is scored by. A finding with none may take one."""
     if view.finding.fork != candidate.fork:
         return False
-    theirs, ours = view.finding.distribution, _distribution(candidate)
-    return theirs is None or ours is None or theirs == ours
+    theirs = view.finding.distribution
+    return theirs is None or theirs == _distribution(candidate)
 
 
 def _distribution(candidate: FindingCandidate) -> str | None:
     if candidate.exposure is not None:
         return candidate.exposure.distribution
     stated = candidate.package
-    purl = Purl.try_parse(stated.purl) if stated is not None and stated.purl else None
+    purl = stated_purl(stated.purl, stated.module, stated.ecosystem) if stated else None
     return purl.distribution if purl is not None else None
 
 
