@@ -15,6 +15,7 @@ from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
+from sqlalchemy.util import asbool
 
 from traust_core.v1.errors import ConflictError, NotFoundError, RepositoryError
 
@@ -207,6 +208,22 @@ def apply_schema(engine: Engine, statements: Iterable[str]) -> None:
         raise RepositoryError("apply schema failed", operation="apply_schema") from e
 
 
+# SQLite's own file VFSes that lock (never memdb, nor the -none ones that make locks no-ops)
+_LOCKING_FILE_VFS = frozenset(
+    {
+        "unix",
+        "unix-dotfile",
+        "unix-excl",
+        "unix-flock",
+        "unix-namedsem",
+        "unix-posix",
+        "unix-afp",
+        "win32",
+        "win32-longpath",
+    }
+)
+
+
 class SqlUnitOfWork:
     """Re-entrant shared transaction; a failed nested scope makes it rollback-only."""
 
@@ -304,22 +321,26 @@ class SqlUnitOfWork:
         self._rollback_only = False
 
     def in_memory(self) -> bool:
-        """Whether this engine's store may live only in memory (SQLite `:memory:`,
-        `file::memory:`, `mode=memory`, or any VFS but the operating system's own, such as
-        `memdb`): its scopes may share one physical connection, and the store vanishes with its
-        last one. Asked of the engine, never by checking a connection out."""
+        """Whether this engine's store may live only in memory, or without file locks: SQLite
+        `:memory:`, or in URI mode `file::memory:`, `mode=memory`, or any VFS but the operating
+        system's own locking ones (`memdb`, `unix-none`, ...). Its scopes may share one physical
+        connection, or its writers may not exclude one another, and the store may vanish with
+        its last connection. Asked of the engine, never by checking a connection out."""
         url = self._engine.url
         if url.get_backend_name() != "sqlite":
             return False
+        if isinstance(self._engine.pool, (SingletonThreadPool, StaticPool)):
+            return True
         database = url.database or ""
+        if database in ("", ":memory:"):
+            return True
+        if not asbool(url.query.get("uri", False)):
+            return False  # without URI mode SQLite opens the path as a file and ignores the rest
         vfs = url.query.get("vfs")
         return (
-            isinstance(self._engine.pool, (SingletonThreadPool, StaticPool))
-            or database in ("", ":memory:")
-            or database.startswith("file::memory:")
+            database.startswith("file::memory:")
             or url.query.get("mode") == "memory"
-            # only the OS file VFSes are durable; memdb and anything unknown is not assumed so
-            or (vfs is not None and not str(vfs).startswith(("unix", "win32")))
+            or (vfs is not None and vfs not in _LOCKING_FILE_VFS)
         )
 
     def independent(self) -> SqlUnitOfWork:

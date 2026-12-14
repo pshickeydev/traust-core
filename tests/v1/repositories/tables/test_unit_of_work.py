@@ -106,6 +106,8 @@ def test_every_repository_shares_the_units_connection(uow: SqlTraustUnitOfWork) 
         "sqlite:///file:shared?mode=memory&cache=shared&uri=true",
         "sqlite:///file:/traust?vfs=memdb&uri=true",  # a queue pool, a shared memdb database
         "sqlite:///file:/traust?vfs=some-other-vfs&uri=true",  # not assumed durable
+        "sqlite:///file:/tmp/t.db?vfs=unix-none&uri=true",  # its locks are no-ops
+        "sqlite:///file:/tmp/t.db?vfs=win32-longpath-none&uri=true",
     ],
 )
 def test_every_in_memory_sqlite_form_is_in_memory(uow: SqlTraustUnitOfWork, url: str) -> None:
@@ -119,11 +121,20 @@ def test_every_in_memory_sqlite_form_is_in_memory(uow: SqlTraustUnitOfWork, url:
         memory.dispose()
 
 
-@pytest.mark.parametrize("vfs", ["unix", "unix-excl", "win32"])
-def test_a_file_on_the_operating_systems_vfs_is_durable(tmp_path: Path, vfs: str) -> None:
+@pytest.mark.parametrize(
+    "query",
+    [
+        "vfs=unix&uri=true",
+        "vfs=unix-excl&uri=true",
+        "vfs=win32&uri=true",
+        "vfs=memdb",  # without URI mode SQLite opens the path as a file and ignores the vfs
+    ],
+)
+def test_a_file_on_a_locking_vfs_or_outside_uri_mode_is_durable(tmp_path: Path, query: str) -> None:
     from traust_core.v1.repositories import create_database_engine
 
-    durable = create_database_engine(f"sqlite:///file:{tmp_path}/t.db?vfs={vfs}&uri=true")
+    prefix = "file:" if "uri=true" in query else ""
+    durable = create_database_engine(f"sqlite:///{prefix}{tmp_path}/t.db?{query}")
     try:
         assert not SqlTraustUnitOfWork(durable).in_memory()
     finally:

@@ -560,6 +560,18 @@ def test_a_cursor_the_store_refuses_costs_a_full_walk_and_never_a_failure(
 
 # orphaned objects
 
+
+def _has_memdb() -> bool:
+    """Whether this SQLite build ships the memdb VFS (3.36+, and it can be compiled out)."""
+    import sqlite3
+
+    try:
+        sqlite3.connect("file:/traust-memdb-probe?vfs=memdb", uri=True).close()
+    except sqlite3.Error:
+        return False
+    return True
+
+
 DAY = timedelta(days=1)
 NOW = datetime(2026, 12, 10, 12, tzinfo=UTC)
 OLD = ORPHAN_GRACE + DAY
@@ -1171,7 +1183,10 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     [
         "sqlite://",
         "sqlite:///file::memory:?cache=shared&uri=true",
-        "sqlite:///file:/orphan-catalog?vfs=memdb&uri=true",
+        pytest.param(
+            "sqlite:///file:/orphan-catalog?vfs=memdb&uri=true",
+            marks=pytest.mark.skipif(not _has_memdb(), reason="this SQLite build has no memdb"),
+        ),
     ],
 )
 def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
