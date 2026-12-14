@@ -1183,6 +1183,7 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     [
         "sqlite://",
         "sqlite:///file::memory:?cache=shared&uri=true",
+        "sqlite:///file:?uri=true",
         pytest.param(
             "sqlite:///file:/orphan-catalog?vfs=memdb&uri=true",
             marks=pytest.mark.skipif(not _has_memdb(), reason="this SQLite build has no memdb"),
@@ -1211,7 +1212,9 @@ def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
             with pytest.raises(ConfigError, match="for durable stores"):
                 attempt()
         writer.commit()
-        with SqlTraustUnitOfWork(memory) as later:  # while the writer's connection keeps it
-            assert later.connection.exec_driver_sql("SELECT x FROM pending").fetchall() == [(1,)]
+        if "file:?" not in url:  # a pathless database is private to the writer's connection
+            with SqlTraustUnitOfWork(memory) as later:  # while the writer's connection keeps it
+                rows = later.connection.exec_driver_sql("SELECT x FROM pending").fetchall()
+                assert rows == [(1,)]
     memory.dispose()
     assert not store.exists(ObjectKey.parse("state/orphans/catalog.json"))

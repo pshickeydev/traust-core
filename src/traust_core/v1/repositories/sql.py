@@ -328,10 +328,14 @@ class SqlUnitOfWork:
         if not asbool(url.query.get("uri", False)):
             return False  # without URI mode SQLite opens the path as a file and ignores the rest
         path = database.removeprefix("file:")
-        if path.startswith("//"):  # file://authority/path
-            path = "/" + path[2:].partition("/")[2]
+        if path.startswith("//"):  # file://authority/path, or no path at all: a temporary db
+            _, slash, rest = path[2:].partition("/")
+            path = slash + rest
+        filename = unquote(path)
         return (
-            unquote(path) in ("", ":memory:")
+            filename in ("", ":memory:")  # a pathless file: URI is a private temporary database
+            # options or a fragment inside the filename (or encoded) can't be validated here
+            or any(mark in path or mark in filename for mark in ("?", "#"))
             or bool(set(url.query) - {"uri", "vfs"})
             or url.query.get("vfs", "unix") not in _DEFAULT_LOCKING_VFS
         )
