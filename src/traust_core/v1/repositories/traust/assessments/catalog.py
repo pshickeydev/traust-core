@@ -39,6 +39,9 @@ class SqlCatalogRepository(SqlAppendOnlyRepository[Catalog]):
         return self._execute("catalog identity", sa.select(self.table.c.id)).scalar_one_or_none()
 
     def enroll(self) -> UUID:
+        # read first: an enrolled store needs no write, so a read-only role can open it
+        if (known := self.identity()) is not None:
+            return known
         found, _ = self._get_or_add_with_status(Catalog(), ["singleton"], self._only)
         assert found.id is not None
         return found.id

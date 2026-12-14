@@ -265,9 +265,18 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
                 f"{', '.join(upgrade.name for upgrade in ran) or 'nothing'}"
             )
         else:
-            if not status.pending and not waiting:
+            enrolled = status.pending or context.catalog_identity() is not None
+            if not status.pending and not waiting and enrolled:
                 print("up to date")
                 return 0
+            if not enrolled:
+                print("the catalog has no identity (a logical restore left it out)")
+                if not args.apply:
+                    print("rerun with --apply to enroll it")
+                    return 1
+                print(f"enrolled the catalog identity {context.enroll_catalog()}")
+                if not waiting:
+                    return 0
             if status.pending:
                 print(f"{len(status.pending)} upgrade(s) pending:")
             for upgrade in status.pending:

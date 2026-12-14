@@ -497,6 +497,15 @@ def _some(carries: _Sentinel, inspector: sa.Inspector, postgres_store: bool) -> 
     )
 
 
+def _table(table: str) -> _Sentinel:
+    """The table itself: a store holding it at all carries part of the script that creates it."""
+
+    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
+        return inspector.has_table(table, schema="traust" if postgres else None)
+
+    return carries
+
+
 def _unique(table: str, columns: tuple[str, ...]) -> _Sentinel:
     """A table's unique key on exactly these columns."""
 
@@ -572,6 +581,7 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
     (
         "0014_catalog_identity",
         _every(
+            _table("catalog"),
             _column("catalog", "singleton"),
             _unique("catalog", ("singleton",)),
             _triggers(

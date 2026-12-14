@@ -259,8 +259,9 @@ class ArtifactLane:
             return uow.artifacts.names_among(names)
 
     def catalog(self) -> UUID | None:
-        """The catalog's identity; None until the store is enrolled."""
-        with self._uow as uow:
+        """The catalog's committed identity, read on a connection of its own (never a caller's
+        open transaction, which may roll back); None until the store is enrolled."""
+        with self._uow.independent() as uow:
             return uow.catalog.identity()
 
     @contextmanager

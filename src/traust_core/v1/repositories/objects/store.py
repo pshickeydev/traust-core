@@ -217,16 +217,28 @@ class LocalObjectStore:
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
         path = self._path(self._rooted(create=True), key)
-        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            for _ in range(10):
+                tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                except FileExistsError:
+                    continue  # another writer's temp name: never ours to touch
+                break
+            else:
+                raise OSError(f"no free temp name beside {path}")
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: create {key} failed") from e
+        try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
-            # a hard link never replaces: whole bytes appear at the key, or nothing does
-            os.link(tmp, path)
-        except FileExistsError:
-            return False
+                f.flush()
+                os.fsync(f.fileno())  # whole bytes on disk before the key can name them
+            try:
+                os.link(tmp, path)  # a hard link never replaces: the key is ours or another's
+            except FileExistsError:
+                return False
         except OSError as e:
             raise RepositoryError(f"LocalObjectStore: create {key} failed") from e
         finally:

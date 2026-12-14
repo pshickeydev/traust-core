@@ -338,7 +338,7 @@ class CensusAssessment(NamedTuple):
 
 class Catalog(AppendOnly):
     """The catalog table: this database's identity, one row written once and never copied
-    forward by a restore or clone (contracts `0013_catalog_identity`)."""
+    forward by a logical restore or clone (contracts `0014_catalog_identity`)."""
 
     singleton: bool = True
 

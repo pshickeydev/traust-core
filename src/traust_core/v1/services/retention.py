@@ -20,7 +20,13 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
+from traust_core.v1.errors import (
+    ConfigError,
+    IntegrityError,
+    NotFoundError,
+    RepositoryError,
+    ValidationError,
+)
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.base import Dto
 from traust_core.v1.providers.clock import Clock
@@ -252,9 +258,9 @@ class OrphanedObjects:
 
     def bind(self, *, rebind: bool = False) -> UUID:
         """Bind the store to this catalog's identity: an operator's call, made once. The marker
-        is created only where none is, so racing binds never both win; a store bound to another
-        identity (the catalog this one was restored or cloned from, say) is re-bound only with
-        `rebind`, deliberately."""
+        is created only where none is, so racing binds never both win. A store bound to another
+        identity (or whose marker is unreadable) is re-bound only with `rebind`: a maintenance
+        handoff, made after the former catalog's sweeps have stopped."""
         catalog = self._rows.catalog()
         if catalog is None:
             raise ConfigError(
@@ -263,19 +269,26 @@ class OrphanedObjects:
             )
         if not isinstance(self._objects, CreateOnly):
             raise ConfigError("the object store cannot create a key only where none is")
-        bound = self._bound_to()
+        marker = ObjectKey.parse(_CATALOG)
+        payload = json.dumps({"catalog_id": str(catalog)}).encode()
+        try:
+            bound = self._bound_to()
+        except RepositoryError:
+            if not rebind:
+                raise
+            self._objects.put(marker, payload)
+            log.warning("orphan store re-bound to catalog %s over an unreadable marker", catalog)
+            return catalog
         if bound == catalog:
             return catalog
         if bound is not None and not rebind:
             raise ConfigError(
-                f"the store is bound to catalog {bound}, not {catalog}: re-bind it deliberately "
-                "(--rebind) only if this catalog now owns the store"
+                f"the store is bound to catalog {bound}, not {catalog}: stop that catalog's "
+                "sweeps, then re-bind deliberately (--rebind) only if this catalog now owns it"
             )
-        marker = ObjectKey.parse(_CATALOG)
-        payload = json.dumps({"catalog_id": str(catalog)}).encode()
         if bound is not None:
-            log.warning("orphan store re-bound from catalog %s to %s", bound, catalog)
             self._objects.put(marker, payload)
+            log.warning("orphan store re-bound from catalog %s to %s", bound, catalog)
         elif not self._objects.put_new(marker, payload) and self._bound_to() != catalog:
             raise ConfigError("another catalog bound the store first")
         return catalog
@@ -307,9 +320,9 @@ class OrphanedObjects:
                 if staged_key(str(key)) and not _names(key) & named:
                     batch.append(key)
                 if len(batch) == _ORPHAN_BATCH:
-                    self._collect(self._objects, batch, cutoff, tally, apply=apply)
+                    self._collect(self._objects, batch, cutoff, tally, apply=apply, owner=catalog)
                     batch = []
-            self._collect(self._objects, batch, cutoff, tally, apply=apply)
+            self._collect(self._objects, batch, cutoff, tally, apply=apply, owner=catalog)
         except (RepositoryError, ValidationError) as e:
             log.warning("orphan sweep stopped after %d deleted: %s", tally["deleted"], e)
             stopped = type(e).__name__
@@ -332,12 +345,16 @@ class OrphanedObjects:
         tally: Counter[str],
         *,
         apply: bool,
+        owner: UUID | None,
     ) -> None:
         if not batch:
             return
         # Counting deletes nothing, so it never holds writers back with the lock.
         guard = self._rows.bytes_exclusive() if apply else nullcontext(self._rows.named_among)
         with guard as named:
+            if apply and self._bound_to() != owner:
+                # a takeover since the pass began: this catalog no longer judges the store
+                raise RepositoryError("the store was re-bound to another catalog during the pass")
             # Under the lock no new row can be admitted: those committed since the pass read
             # every uri are seen here, and a writer that comes after finds its bytes gone.
             taken = named([name for key in batch for name in _names(key)])
@@ -360,10 +377,18 @@ class OrphanedObjects:
                     continue  # a key that resolves outside the store is never touched
 
     def _bound_to(self) -> UUID | None:
-        try:
-            raw = self._objects.get(self._objects.stat(ObjectKey.parse(_CATALOG)))
-        except NotFoundError:
+        marker = ObjectKey.parse(_CATALOG)
+        if not self._objects.exists(marker):  # a never-written local root holds no marker
             return None
+        for attempt in range(2):
+            try:
+                raw = self._objects.get(self._objects.stat(marker))
+                break
+            except NotFoundError:
+                return None
+            except IntegrityError as e:  # re-bound between the two reads: read it again
+                if attempt:
+                    raise RepositoryError("the store's catalog binding changed while read") from e
         try:
             catalog_id = json.loads(raw)["catalog_id"]
             if not isinstance(catalog_id, str):

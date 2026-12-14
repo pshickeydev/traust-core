@@ -305,6 +305,37 @@ def test_sweep_orphans_reports_a_store_that_fails_to_open_by_its_reason_alone(
     assert "backend detail" not in capsys.readouterr().err
 
 
+def test_db_upgrade_apply_enrolls_a_current_store_a_logical_restore_left_without_identity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from traust_core.v1 import contracts
+    from traust_core.v1.repositories.sql import Dialect
+
+    config = local(tmp_path)
+    engine = Context(Config.from_file(config)).database  # current stamps, an identity
+    [script] = [
+        u
+        for u in contracts.shipped_db_upgrades(Dialect.SQLITE)
+        if u.name.endswith("_catalog_identity")
+    ]
+    with engine.begin() as connection:  # the catalog as a restore that left the row out has it
+        connection.exec_driver_sql("DROP TABLE catalog")
+        for statement in script.statements:
+            connection.exec_driver_sql(statement)
+    engine.dispose()
+
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade"])
+    assert exit_code.value.code == 1
+    assert "no identity" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade", "--apply"])
+    assert exit_code.value.code == 0
+    assert "enrolled the catalog identity" in capsys.readouterr().out
+    assert Context(Config.from_file(config)).catalog_identity() is not None
+
+
 def test_db_upgrade_plans_reports_and_exits_by_state(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

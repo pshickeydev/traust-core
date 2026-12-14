@@ -837,3 +837,20 @@ def test_a_pre_channel_store_before_the_catalog_takes_0014_and_its_identity(
     reopened = Context(Config(home=tmp_path))
     with reopened.unit_of_work(SqlTraustUnitOfWork) as uow:
         assert uow.catalog.identity() is not None  # opening is the consent, and enrolls
+
+
+def test_a_pre_channel_store_with_only_a_bare_catalog_table_is_refused_0014(
+    tmp_path: Path,
+) -> None:
+    """A table named catalog at all is part of 0014: the script can't run over it."""
+    from tests.v1.conftest import drop_since_catalog_identity
+
+    engine = Context(Config(home=tmp_path)).database
+    with engine.begin() as connection:
+        drop_since_catalog_identity(connection)
+        connection.exec_driver_sql("CREATE TABLE catalog (note TEXT)")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+    engine.dispose()
+
+    with pytest.raises(StoreRefused, match="part of 0014_catalog_identity"):
+        Context(Config(home=tmp_path)).channel_plan()

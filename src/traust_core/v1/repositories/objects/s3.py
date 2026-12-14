@@ -23,6 +23,7 @@ except ModuleNotFoundError as e:
     ) from e
 
 _MISSING = {"NoSuchKey", "NotFound", "404"}
+_CONDITIONAL_TRIES = 3  # a conditional PutObject answered 409 is retried, as S3 documents
 _AMBIGUOUS_MISSING = {"NotFound", "404"}
 
 
@@ -171,17 +172,24 @@ class S3ObjectStore:
         return True
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
-        try:
-            self._client.put_object(
-                Bucket=self._bucket, Key=self._name(key), Body=data, IfNoneMatch="*"
-            )
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") in {"PreconditionFailed", "412"}:
-                return False
-            raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
-        except BotoCoreError as e:
-            raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
-        return True
+        for attempt in range(_CONDITIONAL_TRIES):
+            try:
+                self._client.put_object(
+                    Bucket=self._bucket, Key=self._name(key), Body=data, IfNoneMatch="*"
+                )
+            except ClientError as e:
+                code = e.response.get("Error", {}).get("Code")
+                if code in {"PreconditionFailed", "412"}:
+                    return False
+                if code in {"ConditionalRequestConflict", "409"} and attempt + 1 < (
+                    _CONDITIONAL_TRIES
+                ):
+                    continue  # a concurrent conditional write in flight: S3 says retry
+                raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
+            except BotoCoreError as e:
+                raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
+            return True
+        raise AssertionError("unreachable")
 
     def written_at(self, key: ObjectKey) -> datetime | None:
         try:

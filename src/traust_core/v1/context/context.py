@@ -1023,6 +1023,16 @@ class Context:
         _enroll_catalog(engine)
         return stamped + ran
 
+    def catalog_identity(self) -> UUID | None:
+        """The store's committed catalog identity, read-only; None until it is enrolled."""
+        with SqlTraustUnitOfWork(self._planable_store_engine()) as uow:
+            return uow.catalog.identity()
+
+    def enroll_catalog(self) -> UUID:
+        """Write the store's catalog identity unless it has one (the operator's door for a
+        current store a logical restore left without one); the identity either way."""
+        return _enroll_catalog(self._planable_store_engine())
+
     def apply_data_migrations(self) -> list[data_migrations.DataMigration]:
         """Apply the data channel's pending entries after the db contract's upgrades - the
         operator's call, never an open's."""
@@ -1609,9 +1619,10 @@ def _sla_policy(path: Path) -> SlaPolicy:
         raise ConfigError(f"SLA policy {path}: {e}") from e
 
 
-def _enroll_catalog(engine: Engine) -> None:
+def _enroll_catalog(engine: Engine) -> UUID:
     """Write the store's identity the first time it is created or enrolled; a store that has
     one keeps it (a restored copy that left it out gets its own)."""
     with SqlTraustUnitOfWork(engine) as uow:
-        uow.catalog.enroll()
+        identity = uow.catalog.enroll()
         uow.commit()
+    return identity
