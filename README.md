@@ -1056,9 +1056,10 @@ new finding. Settling goes audit by audit, oldest first: the finding takes each 
 identity (one step per audit, onto its last held move; a step repeating one its review and audit
 recorded is refused), then that audit's held rows are admitted, so it ends on the newest; an exposure
 identity links its own advisory, and leaving one for a path identity takes back the link the
-finding had on its path. Intake holds the recorded findings it admits until it commits (locked
-in id order), so a settlement moving one lands after the admission, or moved it first and the
-intake is refused, to retry. Admitting a recorded finding, and each settlement step (before it
+finding had on its path. Intake holds the recorded findings it admits until it commits (a shared
+hold, in id order, as the restamp after it updates them): two intakes never wait on each other,
+and a settlement moving one lands after the admission, or moved it first and the intake is
+refused, to retry. Admitting a recorded finding, and each settlement step (before it
 locks the finding), sleeps until the database clock has passed that finding's newest recorded
 move (SQLite's is millisecond-grained, and either may be set back); a move further ahead than
 the bound is refused at once, to retry. A replay admits nothing new and never waits, and another

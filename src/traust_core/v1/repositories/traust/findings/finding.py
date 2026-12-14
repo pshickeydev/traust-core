@@ -39,6 +39,11 @@ FINDING = TableSpec(
 class FindingRepository(MutableRecordRepository[Finding], Protocol):
     def get_for_update(self, finding_id: UUID) -> Finding: ...
 
+    def hold(self, finding_ids: Collection[UUID]) -> list[Finding]:
+        """These findings in id order, share-locked until the transaction ends: other holders
+        read them at once, a writer waits."""
+        ...
+
     def find_by_fingerprint(
         self, repository_id: UUID, fingerprint_algo: str | None, fingerprint: str
     ) -> Finding | None: ...
@@ -151,6 +156,18 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
         if row is None:
             raise NotFoundError(f"finding {finding_id}")
         return self._to_record(row)
+
+    def hold(self, finding_ids: Collection[UUID]) -> list[Finding]:
+        held: list[Finding] = []
+        for batch in self._batches(sorted(set(finding_ids))):
+            stmt = (
+                self._select()
+                .where(self.table.c.id.in_(batch))
+                .order_by(self.table.c.id)
+                .with_for_update(read=True)
+            )
+            held += [self._to_record(r) for r in self._execute("hold", stmt).mappings()]
+        return held
 
     def find_by_fingerprint(
         self, repository_id: UUID, fingerprint_algo: str | None, fingerprint: str

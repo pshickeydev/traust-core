@@ -122,13 +122,14 @@ def recorded_identities(
 _CLOCK_WAIT = timedelta(milliseconds=250)
 
 
-def wait_past_moves(uow: TraustUnitOfWork, finding_ids: Collection[UUID]) -> None:
+def wait_past_moves(uow: TraustUnitOfWork, finding_ids: Collection[UUID]) -> bool:
     """Sleep until the database clock has passed these findings' newest recorded move, else
-    refuse to retry: SQLite's clock is millisecond-grained, and either may be set back."""
+    refuse to retry (SQLite's clock is millisecond-grained, and either may be set back); whether
+    they have one."""
     for _ in range(2):  # sleep out the lead once, then check once more
         lead = uow.decisions.newest_move_lead(finding_ids)
         if lead is None or lead < timedelta(0):
-            return
+            return lead is not None
         if lead > _CLOCK_WAIT:
             break
         time.sleep(lead.total_seconds() + 0.001)

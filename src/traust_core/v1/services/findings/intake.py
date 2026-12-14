@@ -158,7 +158,7 @@ class FindingIntake:
             known = self._known(uow, repo.id, keys, identities)
             # a recorded finding this admits is dated after its every move, so its report reads
             # each move's destination (a replay admits nothing new, so it never waits)
-            wait_past_moves(uow, {f.id for f in known.values() if f and f.id} - already)
+            moved = wait_past_moves(uow, {f.id for f in known.values() if f and f.id} - already)
             took = [
                 (
                     c,
@@ -207,8 +207,9 @@ class FindingIntake:
                                 location_id=saved.id, algorithm=claim.algorithm, digest=claim.digest
                             )
                         )
-            admitted = {f for _, (f, _) in took} - already
-            self._admitted_after_moves(uow, assessment_id, admitted)
+            if moved:  # held, so no move lands on what it admits before it commits
+                admitted = {f for _, (f, _) in took} - already
+                self._admitted_after_moves(uow, assessment_id, admitted)
             uow.commit()
         # every candidate's finding: two rows sharing a label may be two findings
         self._restamp(finding_id for _, (finding_id, _) in took)
@@ -253,7 +254,8 @@ class FindingIntake:
         # a finding's row while a person decides on it, and the stamp never joins a caller's
         # open transaction (the stamp is refolded from what is recorded: it trails, never
         # diverges)
-        ids = list(dict.fromkeys(finding_ids))
+        # in id order, the order intake holds findings in, so the two never wait in a cycle
+        ids = sorted(set(finding_ids))
 
         def batches() -> None:
             for start in range(0, len(ids), _RESTAMP_BATCH):
@@ -701,16 +703,15 @@ class FindingIntake:
         keys: Sequence[Fingerprint],
         identities: dict[tuple[str, str], Finding],
     ) -> dict[tuple[str, str], Finding | None]:
-        """Each identity's recorded finding, held until the intake commits (locked in id order,
-        so recordings never deadlock): a settlement moving one waits for the intake, or moved
-        it first and the intake is refused, to retry, never admitting it at the identity it
-        left."""
+        """Each identity's recorded finding, held (shared) until the intake commits: a
+        settlement moving one waits for the intake, or moved it first and the intake is
+        refused, to retry, never admitting it at the identity it left."""
         known = {
             (k.algo, k.value): self._match(uow, repository_id, (k.algo, k.value), identities)
             for k in keys
         }
         matched = {f.id: f for f in known.values() if f is not None and f.id is not None}
-        held = {i: uow.findings.get_for_update(i) for i in sorted(matched)}
+        held = {f.id: f for f in uow.findings.hold(list(matched))}
         for key, finding in known.items():
             if finding is None or finding.id is None:
                 continue
