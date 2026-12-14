@@ -651,7 +651,7 @@ def test_the_moves_clock_check_at_volume(explained: Profile) -> None:
 
     def check(unit: SqlTraustUnitOfWork) -> None:
         finding_id = _decision(unit).finding_id
-        assert unit.decisions.clock_past_moves([finding_id])
+        assert unit.decisions.newest_move_lead([finding_id]) is None
 
     *_, clock = explained(check)  # the finding's lookups first, then the clock
     fast(clock, "idx_decision_finding_occurred", 5)

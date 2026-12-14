@@ -29,7 +29,12 @@ from traust_core.v1.context import Context
 from traust_core.v1.errors import ConflictError, ValidationError
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.attestation import AttestationDecision
-from traust_core.v1.models.findings import REBASELINER, IdentityMove, RecordDecision
+from traust_core.v1.models.findings import (
+    REBASELINER,
+    FindingCandidate,
+    IdentityMove,
+    RecordDecision,
+)
 from traust_core.v1.models.inventory import GoneReason, Repository, RepositoryDisposition
 from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
@@ -680,11 +685,11 @@ def test_a_recording_waits_for_the_clock_to_pass_a_move_just_ahead_of_it(
     assert _rows(context, later) == [old]
 
 
-def test_two_moves_of_one_finding_settled_from_one_audit_are_dated_apart(
+def test_an_audit_holding_two_moves_of_one_finding_settles_one_step_onto_its_last(
     context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Should one audit hold two steps of one finding, each step is dated after the one before
-    it (on SQLite, past its millisecond), so a read orders them as they were taken and the
+    """An audit gives a finding one identity: should it hold two moves of one finding, settling
+    takes one step, onto the last, so no step repeats under one review and audit and the
     audit's report reads the identity the finding ends on."""
     from traust_core.v1.services.findings.service import FindingService
 
@@ -703,15 +708,233 @@ def test_two_moves_of_one_finding_settled_from_one_audit_are_dated_apart(
     monkeypatch.setattr(FindingService, "_held", twice)
     _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
     with SqlTraustUnitOfWork(context.database) as uow:
-        first, second = uow.decisions.list_moves([old])
+        [step] = uow.decisions.list_moves([old])
         moved = uow.findings.get(old)
-    assert first.created_at < second.created_at
-    assert first.to_fingerprint == second.from_fingerprint
-    assert second.to_fingerprint == moved.fingerprint == "0" * 64
+    assert (step.move_assessment_id, step.to_fingerprint) == (again.id, "0" * 64)
+    assert moved.fingerprint == "0" * 64
     with SqlTraustUnitOfWork(context.database) as uow:
         intake = context.services().findings.intake
         admitted_at = intake._admitted_at(again)
         assert intake._identities_at(uow, again, admitted_at) == {("v3", "0" * 64): {old}}
+
+
+def _direct_move(finding_id: UUID, fingerprint: str) -> IdentityMove:
+    return IdentityMove(
+        finding_id=finding_id,
+        label="X-1",
+        fingerprint_algo="v3",
+        fingerprint=fingerprint,
+        matched_by="path_set",
+    )
+
+
+def test_a_step_repeating_an_earlier_one_under_its_review_and_audit_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """A to B, back to A, then A to B again under one accepted review and one audit: the last
+    step's record would be the first one's (one statement), so it is refused, and the finding
+    stays where its recorded history ends."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(finding("X-1", "src/x.py")), ref, container)
+    (found,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        a = uow.findings.get(found).fingerprint
+        audit = Seed(uow).assessment(uow.repository_refs.get(ref), kind="container")
+        uow.commit()
+    assert audit.id is not None
+    services = context.services()
+    review = attest(services, found)
+    b = "b" * 64
+    services.findings.intake.rebaseline([_direct_move(found, b)], review, assessment_id=audit.id)
+    services.findings.intake.rebaseline([_direct_move(found, a)], review, assessment_id=audit.id)
+    with pytest.raises(ValidationError, match="repeats"):
+        services.findings.intake.rebaseline(
+            [_direct_move(found, b)], review, assessment_id=audit.id
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moves = uow.decisions.list_moves([found])
+        assert uow.findings.get(found).fingerprint == a == moves[-1].to_fingerprint
+    assert len(moves) == 2
+
+
+def test_a_step_dated_before_the_findings_earlier_move_is_refused(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clock set back after a step's wait passed: the step would be dated before the move it
+    follows, and reads would order them the wrong way round, so it is refused, to retry."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(finding("X-1", "src/x.py")), ref, container)
+    (found,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        audit = Seed(uow).assessment(uow.repository_refs.get(ref), kind="container")
+        uow.commit()
+    assert audit.id is not None
+    services = context.services()
+    services.findings.intake.rebaseline(
+        [_direct_move(found, "b" * 64)], attest(services, found), assessment_id=audit.id
+    )
+    with SqlTraustUnitOfWork(context.database) as uow:  # that move, ahead of the clock now
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+        )
+        uow.commit()
+    monkeypatch.setattr(intake_service, "wait_past_moves", lambda uow, finding_ids: None)
+    with pytest.raises(ConflictError, match="clock is behind"):
+        services.findings.intake.rebaseline(
+            [_direct_move(found, "c" * 64)], attest(services, found), assessment_id=audit.id
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert len(uow.decisions.list_moves([found])) == 1
+        assert uow.findings.get(found).fingerprint == "b" * 64
+
+
+def test_a_no_op_move_from_another_repositorys_audit_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """A move onto the identity the finding already holds records nothing, but its audit is
+    still checked: another repository's is refused."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(finding("X-1", "src/x.py")), ref, container)
+    (found,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        here = uow.findings.get(found).fingerprint
+        seed = Seed(uow)
+        elsewhere = seed.repository_ref(seed.repository(url="https://forge.example/org/other"))
+        foreign = seed.assessment(elsewhere, kind="container")
+        uow.commit()
+    assert foreign.id is not None
+    services = context.services()
+    with pytest.raises(ValidationError, match="another repository's assessment"):
+        services.findings.intake.rebaseline(
+            [_direct_move(found, here)], attest(services, found), assessment_id=foreign.id
+        )
+
+
+def test_a_move_far_ahead_of_the_clock_refuses_a_recording_without_waiting(
+    context: Context, ref: UUID
+) -> None:
+    """A move dated further ahead of the database clock than the bounded wait: the recording is
+    refused at once, never holding its transaction open to poll."""
+    import time
+
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+        )
+        uow.commit()
+    started = time.monotonic()
+    with pytest.raises(ConflictError, match="behind the newest recorded move"):
+        record(context, report(web | {"title": "reported at its new identity"}), ref, container)
+    assert time.monotonic() - started < 0.2
+
+
+def test_intake_looks_each_identity_up_once_and_reads_no_moves_it_has_none_of(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accepting a report finds each row's recorded finding once (the clock wait and the take
+    share it), and with no recorded move reads the assessment's occurrences only once."""
+    from traust_core.v1.repositories.traust.assessments.occurrence import (
+        SqlOccurrenceRepository,
+    )
+    from traust_core.v1.repositories.traust.findings.finding import SqlFindingRepository
+
+    container = AssessmentKind.CONTAINER
+    rows = [finding(f"R-{n}", f"src/r{n}.py") for n in range(3)]
+    record(context, report(*rows), ref, container)
+    calls = {"find": 0, "occurrences": 0}
+    find = SqlFindingRepository.find_by_fingerprint
+    listed = SqlOccurrenceRepository.list_for_assessment
+
+    def counted_find(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls["find"] += 1
+        return find(self, *args, **kwargs)
+
+    def counted_list(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls["occurrences"] += 1
+        return listed(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlFindingRepository, "find_by_fingerprint", counted_find)
+    monkeypatch.setattr(SqlOccurrenceRepository, "list_for_assessment", counted_list)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository_ref = uow.repository_refs.get(ref)
+        audit = Seed(uow).assessment(repository_ref, kind="container")
+        uow.commit()
+    assert audit.id is not None
+    candidates = FindingCandidate.of_report(report(*rows).findings, repository_ref.repository_id)
+    context.services().findings.intake.accept(audit.id, candidates)
+    assert calls == {"find": 3, "occurrences": 1}
+
+
+def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the_report(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A settlement commits a move of the finding a recording has just looked up: the recording
+    holds the finding, so the move lands after its admission and the report still reads the
+    identity it named; every row binds through the strict door."""
+    import threading
+
+    from traust_core.v1.repositories.traust.assessments.occurrence import (
+        SqlOccurrenceRepository,
+    )
+
+    container = AssessmentKind.CONTAINER
+    row = finding("X-1", "src/x.py")
+    first = record(context, report(row), ref, container)
+    (found,) = _occurrences(context, first.id)
+    added = SqlOccurrenceRepository.add
+    moved = threading.Event()
+
+    def settle() -> None:
+        with SqlTraustUnitOfWork(context.database) as uow:
+            locked = uow.findings.get_for_update(found)
+            uow.findings.update(locked.model_copy(update={"fingerprint": "e" * 64}))
+            Seed(uow).decision(
+                locked,
+                reason="baseline_rewrite",
+                validity=None,
+                actor=REBASELINER,
+                from_fingerprint_algo="v3",
+                from_fingerprint=locked.fingerprint,
+                to_fingerprint_algo="v3",
+                to_fingerprint="e" * 64,
+                move_assessment_id=first.id,
+            )
+            uow.commit()
+        moved.set()
+
+    def add(self: Any, record: Any) -> Any:
+        if record.finding_id == found and not moved.is_set():
+            mover = threading.Thread(target=settle)
+            mover.start()
+            mover.join(0.5)  # a mover blocked on the recording's hold finishes after it commits
+            settlers.append(mover)
+        return added(self, record)
+
+    settlers: list[threading.Thread] = []
+    monkeypatch.setattr(SqlOccurrenceRepository, "add", add)
+    again = record(context, report(row | {"title": "reported again"}), ref, container)
+    for mover in settlers:
+        mover.join(10)
+    assert moved.is_set()
+    monkeypatch.setattr(SqlOccurrenceRepository, "add", added)
+    services = context.services()
+    doc = services.assessment.report(again.id)
+    strict = services.findings.intake.row_findings(
+        again, doc, strict=True, advisories=services.findings._advisories
+    )
+    assert strict == [found]
 
 
 def test_another_findings_move_ahead_of_the_clock_never_holds_a_recording(
@@ -736,3 +959,30 @@ def test_another_findings_move_ahead_of_the_clock_never_holds_a_recording(
     elsewhere = record(context, report(finding("X-1", "src/x.py")), ref, container)
     (found,) = _occurrences(context, elsewhere.id)
     assert found != old and _rows(context, elsewhere) == [found]
+
+
+def test_a_settlement_failing_after_its_move_records_neither_the_move_nor_the_rows(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Settlement is one transaction (the units of work nest; only the outer owner commits): an
+    admission failing after a step leaves the finding where it was, with no move recorded."""
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    again = record(context, report(web), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        before = uow.findings.get(old).fingerprint
+
+    def refuse(self: FindingIntake, assessment_id: UUID, candidates: Any) -> Any:
+        raise ConflictError("admission refused after the step")
+
+    monkeypatch.setattr(FindingIntake, "accept", refuse)
+    with pytest.raises(ConflictError, match="after the step"):
+        _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.decisions.list_moves([old]) == []
+        assert uow.findings.get(old).fingerprint == before
+    assert old not in _occurrences(context, again.id)

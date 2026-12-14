@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from heapq import merge
 from typing import Any, Protocol
 from uuid import UUID
@@ -98,9 +98,9 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
         first, in bounded batches."""
         ...
 
-    def clock_past_moves(self, finding_ids: Collection[UUID]) -> bool:
-        """Whether the database clock has passed the newest move recorded for these findings:
-        SQLite's is millisecond-grained, and either may be set back."""
+    def newest_move_lead(self, finding_ids: Collection[UUID]) -> timedelta | None:
+        """How far these findings' newest recorded move is dated ahead of the database clock
+        (negative once the clock has passed it); None when they have none."""
         ...
 
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
@@ -282,20 +282,23 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
         )
         return list(self._execute("findings with retained claims", stmt).scalars())
 
-    def clock_past_moves(self, finding_ids: Collection[UUID]) -> bool:
+    def newest_move_lead(self, finding_ids: Collection[UUID]) -> timedelta | None:
         c = self.table.c
+        postgres = self._connection.dialect.name == "postgresql"
         now = sa.literal_column(
-            "clock_timestamp()"
-            if self._connection.dialect.name == "postgresql"
-            else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            "clock_timestamp()" if postgres else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
         )
+        lead: timedelta | None = None
         for batch in self._batches(finding_ids):
-            stmt = sa.select(sa.func.coalesce(sa.func.max(c.created_at) < now, True)).where(
+            stmt = sa.select(sa.func.max(c.created_at), now).where(
                 c.finding_id.in_(batch), c.from_fingerprint.is_not(None)
             )
-            if not self._execute("clock past moves", stmt).scalar():
-                return False
-        return True
+            newest, clock = self._execute("newest move lead", stmt).one()
+            if newest is None:
+                continue
+            at = clock if postgres else datetime.fromisoformat(clock)
+            lead = newest - at if lead is None else max(lead, newest - at)
+        return lead
 
     def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
         c = self.table.c

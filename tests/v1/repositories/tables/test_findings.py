@@ -637,13 +637,14 @@ def test_rebaseline_moves_are_the_baseline_rewrites_recording_from_and_to(seed: 
     assert seed.uow.decisions.get(second.id) == second
 
 
-def test_the_clock_is_past_a_findings_moves_once_its_newest_move_is_behind_it(seed: Seed) -> None:
-    """No move recorded for the findings, or the newest one dated before now: past. A move dated
-    ahead of the database clock (the clock set back since): not past, for its own finding only;
-    another finding's move never holds these."""
+def test_a_findings_newest_move_lead_is_how_far_it_is_ahead_of_the_clock(seed: Seed) -> None:
+    """None with no move recorded for the findings; negative once the database clock has passed
+    the newest; positive while it is dated ahead (the clock set back since), for its own finding
+    only: another finding's move never counts."""
     u = seed.uow
     finding, other = seed.finding(), seed.finding()
-    assert u.decisions.clock_past_moves([finding.id]) and u.decisions.clock_past_moves([])
+    assert u.decisions.newest_move_lead([finding.id]) is None
+    assert u.decisions.newest_move_lead([]) is None
     moved = seed.decision(
         finding,
         reason="baseline_rewrite",
@@ -656,14 +657,15 @@ def test_the_clock_is_past_a_findings_moves_once_its_newest_move_is_behind_it(se
         move_assessment_id=seed.assessment().id,
     )
     apart()
-    assert u.decisions.clock_past_moves([finding.id])
+    passed = u.decisions.newest_move_lead([finding.id])
+    assert passed is not None and passed < timedelta(0)
     lift_append_only_guards(u.connection, "decision")
     table = u.decisions.table
     ahead = moved.created_at + timedelta(days=1)
     u.connection.execute(table.update().where(table.c.id == moved.id).values(created_at=ahead))
-    assert not u.decisions.clock_past_moves([finding.id])
-    assert not u.decisions.clock_past_moves([other.id, finding.id])
-    assert u.decisions.clock_past_moves([other.id])
+    lead = u.decisions.newest_move_lead([other.id, finding.id])
+    assert lead is not None and timedelta(hours=23) < lead <= timedelta(days=1)
+    assert u.decisions.newest_move_lead([other.id]) is None
 
 
 def test_a_report_admitted_in_the_moves_own_instant_never_refuses_the_move(seed: Seed) -> None:

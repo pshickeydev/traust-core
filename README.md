@@ -1053,14 +1053,18 @@ report's rows still bind a moved finding, a report admitted while the review was
 the identity the finding held then, and two findings swapping identities through a third leave
 each report one reading. Intake never files under a recorded `from`: a new filing there is a
 new finding. Settling goes audit by audit, oldest first: the finding takes each audit's
-identity, then that audit's held rows are admitted, so it ends on the newest; an exposure
+identity (one step per audit, onto its last held move; a step repeating one its review and audit
+recorded is refused), then that audit's held rows are admitted, so it ends on the newest; an exposure
 identity links its own advisory, and leaving one for a path identity takes back the link the
-finding had on its path. Admitting a recorded finding, and each settlement step, waits (a
-bounded time, else it is refused to retry) for the database clock to pass that finding's newest
-recorded move (SQLite's is millisecond-grained, and either may be set back); a replay admits
-nothing new and never waits, and another finding's move never holds a recording. A recording whose
-finding would be dated at or before a move settled for it, and a move dated before a report
-that already admitted its finding, are refused, to retry. A row two admitted findings name
+finding had on its path. Intake holds the recorded findings it admits until it commits (locked
+in id order), so a settlement moving one lands after the admission, or moved it first and the
+intake is refused, to retry. Admitting a recorded finding, and each settlement step (before it
+locks the finding), sleeps until the database clock has passed that finding's newest recorded
+move (SQLite's is millisecond-grained, and either may be set back); a move further ahead than
+the bound is refused at once, to retry. A replay admits nothing new and never waits, and another
+finding's move never holds a recording. A recording whose finding would be dated at or before a
+move settled for it, a move dated before a report that already admitted its finding, and a step
+dated before the finding's earlier move, are refused, to retry. A row two admitted findings name
 still binds none: which one recording bound is computed from stored rows later (D31).
 
 For triage assessments, `AssessmentService` delegates to

@@ -568,11 +568,13 @@ class FindingService:
             before = self.intake.get(item.finding_id)
             path_link = (before.advisory_id, before.advisory_match)
             for assessment_id, rows in by_audit.items():
-                if accepted:
-                    for move in dict.fromkeys(m for _, m in rows):
-                        self.intake.rebaseline(
-                            [move], review_item_id, assessment_id=assessment_id, path_link=path_link
-                        )
+                if accepted:  # an audit gives the finding one identity: its last held move
+                    self.intake.rebaseline(
+                        [rows[-1][1]],
+                        review_item_id,
+                        assessment_id=assessment_id,
+                        path_link=path_link,
+                    )
                 taken = self.intake.accept(assessment_id, [c for c, _ in rows])
                 findings |= taken.findings
                 created += taken.created

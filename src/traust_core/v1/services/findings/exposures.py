@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Collection, Sequence
+from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -116,19 +117,21 @@ def recorded_identities(
     return out
 
 
-# how long an admission or a move waits for the database clock to pass a finding's newest move
-_CLOCK_WAIT_S = 0.25
+# the longest an admission or a move sleeps for the database clock to pass a finding's newest
+# move; a move further ahead (the clock set back) is refused at once
+_CLOCK_WAIT = timedelta(milliseconds=250)
 
 
 def wait_past_moves(uow: TraustUnitOfWork, finding_ids: Collection[UUID]) -> None:
-    """Until the database clock has passed the newest move recorded for these findings (SQLite's
-    is millisecond-grained, and either may be set back): what this transaction writes next for
-    them is dated strictly after every move settled before it. A clock set back is refused, to
-    retry."""
-    deadline = time.monotonic() + _CLOCK_WAIT_S
-    while not uow.decisions.clock_past_moves(finding_ids):
-        if time.monotonic() > deadline:
-            raise ConflictError(
-                "the database clock is behind the newest recorded move; retry once it has passed it"
-            )
-        time.sleep(0.001)
+    """Sleep until the database clock has passed these findings' newest recorded move, else
+    refuse to retry: SQLite's clock is millisecond-grained, and either may be set back."""
+    for _ in range(2):  # sleep out the lead once, then check once more
+        lead = uow.decisions.newest_move_lead(finding_ids)
+        if lead is None or lead < timedelta(0):
+            return
+        if lead > _CLOCK_WAIT:
+            break
+        time.sleep(lead.total_seconds() + 0.001)
+    raise ConflictError(
+        "the database clock is behind the newest recorded move; retry once it has passed it"
+    )

@@ -155,10 +155,10 @@ class FindingIntake:
             keys, kinds = self._fingerprints(repo, candidates, f"assessment {assessment_id}")
             candidates = _scored_per_fingerprint(candidates, keys)
             identities, immutable_occurrences = self._claimed_identities(uow, repo.id)
+            known = self._known(uow, repo.id, keys, identities)
             # a recorded finding this admits is dated after its every move, so its report reads
             # each move's destination (a replay admits nothing new, so it never waits)
-            known = (self._match(uow, repo.id, (k.algo, k.value), identities) for k in keys)
-            wait_past_moves(uow, {f.id for f in known if f is not None and f.id} - already)
+            wait_past_moves(uow, {f.id for f in known.values() if f and f.id} - already)
             took = [
                 (
                     c,
@@ -170,7 +170,7 @@ class FindingIntake:
                         catalog,
                         pending,
                         baselines,
-                        identities,
+                        known,
                         immutable_occurrences,
                         kind=kinds.get(fp),
                     ),
@@ -221,18 +221,17 @@ class FindingIntake:
     def _admitted_after_moves(
         uow: TraustUnitOfWork, assessment_id: UUID, finding_ids: Collection[UUID]
     ) -> None:
-        """Each finding this intake admitted is dated after every move another audit settled
-        for it, as its rows name it (a move applies to a report that admitted the finding
-        after it): a clock set back past one since the recording checked it is refused, to
-        retry, never stored as a report that reads the finding's old identity."""
-        if not finding_ids:
+        # a move applies to a report that admitted the finding after it: an admission dated at
+        # or before another audit's move (a clock set back) would read the wrong side
+        moves = uow.decisions.list_moves(finding_ids) if finding_ids else []
+        if not moves:
             return
         admitted = {
             o.finding_id: o.created_at
             for o in uow.occurrences.list_for_assessment(assessment_id)
             if o.finding_id in finding_ids
         }
-        for move in uow.decisions.list_moves(finding_ids):
+        for move in moves:
             at = admitted.get(move.finding_id)
             if move.move_assessment_id == assessment_id or at is None or move.created_at is None:
                 continue
@@ -437,12 +436,8 @@ class FindingIntake:
     def _identities_at(
         self, uow: TraustUnitOfWork, assessment: Assessment, admitted_at: Mapping[UUID, datetime]
     ) -> dict[tuple[str, str], set[UUID]]:
-        """The identity each finding held when the assessment was admitted (contracts 0013, as
-        traust-contracts#221 settled it): a recorded move applies to its own audit's report
-        (`move_assessment_id`) and to a report that admitted the finding after the move's
-        decision, its settlement (the occurrence's `created_at`; a tie reads the `from` side);
-        any other report reads the move's `from`, so one admitted while the review was pending
-        reads the identity the finding held then. A finding never moved holds its own."""
+        # contracts 0013 (traust-contracts#221): a move applies to its own audit's report and
+        # to one admitted strictly after its settlement; any other report reads its `from`
         assert assessment.id is not None
         findings = uow.findings.list_by_ids(list(admitted_at))
         moves: dict[UUID, list[Decision]] = {}
@@ -487,7 +482,6 @@ class FindingIntake:
         return held
 
     def _admitted_at(self, assessment: Assessment) -> dict[UUID, datetime]:
-        """Each finding the assessment admitted, with when it was admitted (its occurrence)."""
         assert assessment.id is not None
         at: dict[UUID, datetime] = {}
         with self._uow as uow:
@@ -700,6 +694,32 @@ class FindingIntake:
                     return alias
         return current
 
+    def _known(
+        self,
+        uow: TraustUnitOfWork,
+        repository_id: UUID,
+        keys: Sequence[Fingerprint],
+        identities: dict[tuple[str, str], Finding],
+    ) -> dict[tuple[str, str], Finding | None]:
+        """Each identity's recorded finding, held until the intake commits (locked in id order,
+        so recordings never deadlock): a settlement moving one waits for the intake, or moved
+        it first and the intake is refused, to retry, never admitting it at the identity it
+        left."""
+        known = {
+            (k.algo, k.value): self._match(uow, repository_id, (k.algo, k.value), identities)
+            for k in keys
+        }
+        matched = {f.id: f for f in known.values() if f is not None and f.id is not None}
+        held = {i: uow.findings.get_for_update(i) for i in sorted(matched)}
+        for key, finding in known.items():
+            if finding is None or finding.id is None:
+                continue
+            now = held[finding.id]
+            looked_up = (finding.fingerprint_algo, finding.fingerprint)
+            if looked_up == key and (now.fingerprint_algo, now.fingerprint) != key:
+                raise ConflictError(f"finding {finding.id} moved while this intake read it; retry")
+        return known
+
     def _take(
         self,
         uow: TraustUnitOfWork,
@@ -709,14 +729,14 @@ class FindingIntake:
         catalog: dict[str, UUID],
         pending: dict[UUID, dict[tuple[str, int | None], CodeSpan]],
         baselines: dict[UUID, set[tuple[str, int | None]]],
-        identities: dict[tuple[str, str], Finding],
+        known: dict[tuple[str, str], Finding | None],
         immutable_occurrences: set[UUID],
         *,
         kind: FindingKind | None,
     ) -> tuple[UUID, bool]:
         """The candidate's finding id, and whether this intake created it."""
         exposure = candidate.exposure
-        finding = self._match(uow, candidate.repository_id, (fp.algo, fp.value), identities)
+        finding = known[(fp.algo, fp.value)]
         new = finding is None
         if finding is None:
             finding = uow.findings.add(
@@ -730,6 +750,7 @@ class FindingIntake:
                     advisory_match=AdvisoryMatch.CONFIRMED if exposure else None,
                 )
             )
+            known[(fp.algo, fp.value)] = finding  # another candidate of the identity takes it
         assert finding.id is not None
         occurrence = uow.occurrences.find(finding.id, assessment_id)
         if occurrence is None:
@@ -861,9 +882,13 @@ class FindingIntake:
                     f"review item {review_item_id} attests one move of finding {item.finding_id}"
                 )
             (move,) = moves
+            # each step is dated after the finding's every move settled before it; waited out
+            # before the lock, so no sleep holds it
+            wait_past_moves(uow, [move.finding_id])
             # locked: a concurrent mover's update lands first, and this one records what it
             # actually replaced
             finding = uow.findings.get_for_update(move.finding_id)
+            self._own_audit(finding, assessment_id)
             key = (move.fingerprint_algo, move.fingerprint)
             if (finding.fingerprint_algo, finding.fingerprint) == key:
                 return [finding]
@@ -886,8 +911,6 @@ class FindingIntake:
                 # the finding takes back the link it had on its path (`path_link`: a provenance
                 # match, say), never one an exposure step left
                 update |= {"advisory_id": path_link[0], "advisory_match": path_link[1]}
-            # each step is dated after the finding's every move settled before it
-            wait_past_moves(uow, [move.finding_id])
             moved = uow.findings.update(finding.model_copy(update=update))
             answer = uow.decisions.get(item.resolved_by_decision_id)
             recorded = self._record_move(
@@ -915,17 +938,8 @@ class FindingIntake:
         why: str,
         audit: UUID,
     ) -> Decision:
-        """Core's own `baseline_rewrite` decision on a move: the identity the finding left and
-        the one it took (contracts 0013), so every fingerprint the finding has had still names
-        it. A person's decision on the move stays as they made it. Its audit is an assessment
-        of the finding's own repository (traust-contracts#221: the store checks only that it
-        exists, so its sole writer refuses another repository's)."""
         assert finding.id is not None
-        ref_id = self._log.get(audit).repository_ref_id
-        if self._inventory.get_ref(ref_id).repository_id != finding.repository_id:
-            raise ValidationError(
-                f"finding {finding.id}: a move's audit {audit} is another repository's assessment"
-            )
+        self._own_audit(finding, audit)
         draft = Decision(
             finding_id=finding.id,
             repository_ref_id=repository_ref_id,
@@ -941,17 +955,38 @@ class FindingIntake:
             statement_key="pending",
         )
         draft = draft.model_copy(update={"statement_key": statement_key(draft)})
+        if uow.decisions.find_by_statement(finding.id, draft.statement_key) is not None:
+            # the finding isn't on the destination (else nothing moves), so this repeats a step
+            # already recorded under the answer and audit: its record would be the earlier one
+            raise ValidationError(
+                f"finding {finding.id}: the move repeats a step its review and audit recorded"
+            )
         draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
-        recorded = uow.decisions.add_statement(draft)  # a retried settle's twin returns its row
+        recorded = uow.decisions.add_statement(draft)
         # every report that admitted it before is dated at or before the move (a tie reads its
-        # `from`), so it reads the move's `from`: a clock set back since is refused, to retry
+        # `from`), and every earlier move before it: a clock set back since is refused, to retry
         assert recorded.created_at is not None
         if uow.occurrences.admitted_after(finding.id, recorded.created_at, audit):
             raise ConflictError(
                 f"finding {finding.id}: the database clock is behind a report that admitted "
                 "it; retry once it has passed it"
             )
+        earlier = uow.decisions.list_moves([finding.id])
+        if any(m.id != recorded.id and m.created_at >= recorded.created_at for m in earlier):
+            raise ConflictError(
+                f"finding {finding.id}: the database clock is behind its newest recorded move; "
+                "retry once it has passed it"
+            )
         return recorded
+
+    def _own_audit(self, finding: Finding, audit: UUID) -> None:
+        # the store checks only that the move's audit exists (traust-contracts#221): its sole
+        # writer refuses another repository's
+        ref_id = self._log.get(audit).repository_ref_id
+        if self._inventory.get_ref(ref_id).repository_id != finding.repository_id:
+            raise ValidationError(
+                f"finding {finding.id}: a move's audit {audit} is another repository's assessment"
+            )
 
 
 def _scored_per_fingerprint(
