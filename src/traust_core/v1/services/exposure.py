@@ -3953,6 +3953,10 @@ class StoredPackages:
     def file(self, uow: TraustUnitOfWork, ecosystem: str, name: str) -> Package:
         return uow.packages.get_or_add(Package(ecosystem=ecosystem, name=name))
 
+    def get(self, uow: TraustUnitOfWork, package_id: UUID) -> Package:
+        """The package a finding is filed against."""
+        return uow.packages.get(package_id)
+
 
 class AdvisoryCvssReader:
     """The latest `advisory-cvss` build, read in the caller's transaction: the door every

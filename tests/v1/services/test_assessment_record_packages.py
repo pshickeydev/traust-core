@@ -1407,3 +1407,25 @@ def test_a_confirmed_move_never_files_another_package_onto_the_finding(
         None,
     )
     assert own.id != old.id and (package.name, own.distribution) == ("example-other", "vendor-a")
+
+
+def test_a_confirmed_move_never_files_another_module_stating_no_ecosystem_onto_the_finding(
+    context: Any, ref: UUID
+) -> None:
+    """P is example-lib's rpm path finding. A re-audit at its path and another names
+    example-other with no ecosystem and no purl, and is held as P's move. Read in P's
+    ecosystem, that module is another package: confirmed, it settles as its own finding and P
+    keeps its identity and package. (Rows naming P's module with no ecosystem still move P:
+    `test_identity_moves.py`'s path moves.)"""
+    (old,) = _filed(context, ref, _distro("R-1", LIB))
+    other = _at(_distro("R-1", LIB), LIB, "a/lib.so")
+    other["dependency"] |= {"module": "example-other"}
+    other["dependency"].pop("ecosystem")
+    again = record(context, report(other), ref, AssessmentKind.CONTAINER)
+    assert len(_held_for(context, old.id)) == 1
+    _confirm(context, old.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        kept = uow.findings.get(old.id)
+        admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(again.id)}
+    assert (kept.fingerprint, kept.package_id) == (old.fingerprint, old.package_id)
+    assert len(admitted) == 1 and old.id not in admitted

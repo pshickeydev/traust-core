@@ -593,16 +593,22 @@ class FindingIntake:
 
     def fits(self, finding: Finding, candidate: FindingCandidate) -> bool:
         """Whether a held candidate can settle onto the finding: the package and distribution
-        its identity names are the finding's, or the finding records none yet."""
+        its identity names are the finding's (a module stating no ecosystem, by its name in the
+        finding's), or the finding records none yet."""
         held = finding.distribution
         named = candidate.exposure.distribution if candidate.exposure else None
         if held is not None and held != (named or _path_distribution(candidate)):
             return False
-        if finding.package_id is None:
+        if finding.package_id is None or candidate.package is None:
             return True
+        if self._packages is None:
+            raise ConfigError(f"{candidate.label}: finding intake has no package door to read")
         with self._uow as uow:
+            filed = self._packages.get(uow, finding.package_id)
             package = self._package(uow, _with_package(self._validate(candidate)))
-        return package is None or package.id == finding.package_id
+        if package is None:  # a module stating no ecosystem: the finding's by its name there
+            return exposures.stored_name(filed.ecosystem, candidate.package.module) == filed.name
+        return package.id == filed.id
 
     def stamps(self, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
         """The fingerprints a producer's stamp on the candidate may carry: its own, and the

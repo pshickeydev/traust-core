@@ -126,6 +126,32 @@ def test_triage_row_binding_follows_a_recorded_move_of_its_baseline_finding(
     assert response.json() == expected(world)
 
 
+def test_a_triage_recorded_after_its_finding_moved_binds_through_the_move(
+    world: triage.TriageWorld,
+) -> None:
+    """Prepared before f001's finding moved and recorded after: the verdict names the identity
+    the move left, which no other finding has held. It records, and reads back the same."""
+    moved = world.findings[0]
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        Seed(uow).decision(
+            moved,
+            reason="baseline_rewrite",
+            validity=None,
+            actor="machine:traust-core-rebaseline",
+            from_fingerprint_algo=moved.fingerprint_algo,
+            from_fingerprint=moved.fingerprint,
+            to_fingerprint_algo=moved.fingerprint_algo,
+            to_fingerprint="f" * 64,
+            move_assessment_id=world.assessment_id,
+        )
+        uow.findings.update(moved.model_copy(update={"fingerprint": "f" * 64}))
+        uow.commit()
+    result = record(world)
+    response = world.client.get(path(result.assessment_id), headers=bearer(world.context))
+    assert response.status_code == 200, response.text
+    assert response.json() == expected(world)
+
+
 def _swap(world: triage.TriageWorld) -> None:
     """f001's finding moves to a new identity, then f002's moves onto the one f001 left, each
     recorded (Core's `baseline_rewrite`)."""
