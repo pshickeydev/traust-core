@@ -467,15 +467,17 @@ again (no backfill). Recording checks the purl; reading a recorded report back n
   no row of the report names by its own identity: a row held for review beside its sibling
   then binds nothing. Two findings there bind none, as on any read naming two; D31's exact
   read replaces this. The doors (`intake_bindings`, a finding's page row) read rows through the
-  stored advisories, as recording filed them. A triage verdict naming an identity its baseline
-  finding has since left binds through the recorded move.
+  stored advisories, as recording filed them. A recorded triage's verdicts are read as of its
+  recording: each names the finding that held its identity then (a recorded move after it reads
+  its `from`). Recording one, a verdict may name any identity a baseline finding holds or a
+  recorded move gave it; an identity two findings have held is refused.
 - **The rebaseline ladder** never proposes a fork as an import's move, nor one distribution's
   package as another's, nor a distribution's package as a row stating none (a finding with no
   distribution may take one). A held move names its exact row (`move_key`: label and
   identity), so another row sharing its label is still admitted, and settling admits the held
   row itself. A settled move onto a distribution's identity records that distribution on the
-  finding; a later audit held under the same review that states another distribution's package
-  settles as its own finding.
+  finding; a held row naming another package than the finding's, or (once the finding has one)
+  another distribution, settles as its own finding.
 - **Correlation.** The adjudicator groups scanner matches by (ecosystem, name, distribution,
   fork marker, installed version), the distribution read from the package URL a tool states
   (lower case), cites every tool and location, and carries the purl and fork marker to the

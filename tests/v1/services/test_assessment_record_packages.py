@@ -1380,3 +1380,30 @@ def test_a_bare_filing_overtaken_by_a_claim_never_lands_on_the_claimed_finding(
     with SqlTraustUnitOfWork(context.database) as uow:
         on_legacy = {o.assessment_id for o in uow.occurrences.list_for_finding(legacy)}
     assert own != legacy and on_legacy == {first.id, claims[0].id}
+
+
+def test_a_confirmed_move_never_files_another_package_onto_the_finding(
+    context: Any, ref: UUID
+) -> None:
+    """P is example-lib's path finding (no purl, so no distribution). A re-audit at its path and
+    another reports example-other as vendor-a's package, and is held as P's move. Confirmed,
+    that row is another package's: it settles as its own finding, and P keeps its identity and
+    package facts."""
+    (old,) = _filed(context, ref, _distro("R-1", LIB))
+    other = _at(_distro("R-1", LIB, purl="pkg:rpm/vendor-a/example-other@1.0-1"), LIB, "a/lib.so")
+    other["dependency"]["module"] = "example-other"
+    again = record(context, report(other), ref, AssessmentKind.CONTAINER)
+    assert len(_held_for(context, old.id)) == 1
+    _confirm(context, old.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        kept = uow.findings.get(old.id)
+        [own] = [
+            uow.findings.get(o.finding_id) for o in uow.occurrences.list_for_assessment(again.id)
+        ]
+        package = uow.packages.get(own.package_id)
+    assert (kept.fingerprint, kept.package_id, kept.distribution) == (
+        old.fingerprint,
+        old.package_id,
+        None,
+    )
+    assert own.id != old.id and (package.name, own.distribution) == ("example-other", "vendor-a")

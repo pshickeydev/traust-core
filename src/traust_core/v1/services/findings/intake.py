@@ -591,11 +591,18 @@ class FindingIntake:
             "claim correction",
         )
 
-    def distribution(self, candidate: FindingCandidate) -> str | None:
-        """The distribution a candidate is a distro package of, as its identity names it."""
-        if candidate.exposure is not None:
-            return candidate.exposure.distribution
-        return _path_distribution(candidate)
+    def fits(self, finding: Finding, candidate: FindingCandidate) -> bool:
+        """Whether a held candidate can settle onto the finding: the package and distribution
+        its identity names are the finding's, or the finding records none yet."""
+        held = finding.distribution
+        named = candidate.exposure.distribution if candidate.exposure else None
+        if held is not None and held != (named or _path_distribution(candidate)):
+            return False
+        if finding.package_id is None:
+            return True
+        with self._uow as uow:
+            package = self._package(uow, _with_package(self._validate(candidate)))
+        return package is None or package.id == finding.package_id
 
     def stamps(self, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
         """The fingerprints a producer's stamp on the candidate may carry: its own, and the

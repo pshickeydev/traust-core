@@ -126,6 +126,53 @@ def test_triage_row_binding_follows_a_recorded_move_of_its_baseline_finding(
     assert response.json() == expected(world)
 
 
+def _swap(world: triage.TriageWorld) -> None:
+    """f001's finding moves to a new identity, then f002's moves onto the one f001 left, each
+    recorded (Core's `baseline_rewrite`)."""
+    first, second = world.findings[0], world.findings[1]
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        seed = Seed(uow)
+        for finding, to in ((first, "e" * 64), (second, first.fingerprint)):
+            seed.decision(
+                finding,
+                reason="baseline_rewrite",
+                validity=None,
+                actor="machine:traust-core-rebaseline",
+                from_fingerprint_algo=finding.fingerprint_algo,
+                from_fingerprint=finding.fingerprint,
+                to_fingerprint_algo=finding.fingerprint_algo,
+                to_fingerprint=to,
+                move_assessment_id=world.assessment_id,
+            )
+            uow.findings.update(finding.model_copy(update={"fingerprint": to}))
+        uow.commit()
+
+
+def test_a_recorded_triage_keeps_its_findings_after_one_takes_anothers_old_identity(
+    world: triage.TriageWorld,
+) -> None:
+    """Read as of its recording, each verdict names the finding that held its identity then,
+    never the finding that took that identity since."""
+    result = record(world)
+    _swap(world)
+    response = world.client.get(path(result.assessment_id), headers=bearer(world.context))
+    assert response.status_code == 200, response.text
+    assert response.json() == expected(world)
+
+
+def test_a_triage_naming_an_identity_two_findings_have_held_is_refused(
+    world: triage.TriageWorld,
+) -> None:
+    """Recorded after one finding took another's old identity, a verdict naming it can't be
+    told apart: refused, never written to either finding."""
+    _swap(world)
+    before = rows(world.context)
+    response = world.client.post(world.path, json=world.body, headers=runner(world.context))
+    assert response.status_code == 422, response.text
+    assert "didn't report" in response.json()["detail"]
+    assert rows(world.context) == before
+
+
 @pytest.mark.parametrize(
     "fault", ["empty-baseline", "wrong-ref", "missing-baseline", "missing-artifact"]
 )
