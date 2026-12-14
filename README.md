@@ -429,6 +429,53 @@ order with a usable CVSS 3.x score wins:
   document; ranking is unaffected, since both are the same source.
 - **Unscored.** No usable 3.x or 4.0 score anywhere is `None`, never 0.
 
+**A finding's package (D28, D33, D37).** Intake records a dependency finding's package from the
+report's or scan's `finding.dependency` block (contracts `0011`), through the package door
+(`StoredPackages.file`, wired from `AdvisoryCvssReader.packages`; intake with no door refuses a
+package filing): `finding.package_id` (the one `package` row for its ecosystem and canonical
+name, added when none exists), `finding.distribution` (a distro package's purl namespace, in
+lower case; no purl is stored) and `finding.fork` (`dependency.fork`; absent means an import).
+The package is recorded whether or not the advisory is stored, when the block names its
+ecosystem, the stored advisory settles it, or (when it doesn't) the purl's own type names it.
+A purl that doesn't parse or names another package than the filing's is refused, and so is a
+fork whose block names no ecosystem and no purl of a known one, whatever the store settles.
+Package names keep the case the report spells (`Purl.names` casefolds only to compare, for the
+case-insensitive purl types). A later filing fills in a package the first didn't state, never
+replacing one; a finding filed before `0011` gains its package only when a report files it
+again (no backfill). Recording checks the purl; reading a recorded report back never does.
+
+- **Identity.** A distro package (`rpm`, `deb`, `apk`) is one distribution's: its exposure key
+  adds the distribution its purl names, then a fork's marker, each only when set, so another
+  distribution's package of the same name, or a fork of the package, is another finding, and a
+  filing stating no purl is neither's. The path recipe (when the advisory isn't stored) adds
+  them the same way. An import's and an undistributed finding's fingerprints never move
+  (`ALGO_VERSION` stays `v3`), and a producer's stamp on a fork or distro row may be the recipe
+  without the marker or distribution (`FindingIntake.stamps`); the row is filed under its own.
+- **Re-key on first claim (D37).** A distro finding filed by its exposure before Core recorded a
+  finding's package (no package, no distribution) is the first distribution's to claim, once
+  per intake: recording moves it to that distribution's key (`FindingRepository.rekey`,
+  compare-and-set), the move recorded as Core's `baseline_rewrite` with the claiming audit, as
+  a settled rebaseline is. So a later filing stating no package URL is its own finding, and the
+  first report's rows still bind the moved finding through the recorded `from`. A claim that
+  loses a race, or would be dated before a report that admitted the finding, is refused to
+  retry. A path finding with no package recorded is never claimed (it may be a code finding at
+  the same path and weakness): a distro row there is held as its rebaseline move.
+- **Older reports.** A distro row its own identity names no finding for falls back to its key
+  with no distribution, as a report admitted before distributions were keyed names its finding.
+  Two findings there bind none, as on any read naming two; D31's exact read replaces this.
+- **The rebaseline ladder** never proposes a fork as an import's move, nor one distribution's
+  package as another's. A held move names its exact row (`move_key`: label and identity), so
+  another row sharing its label is still admitted, and settling admits the held row itself.
+- **Correlation.** The adjudicator groups scanner matches by (ecosystem, name, distribution,
+  fork marker, installed version), the distribution read from the package URL a tool states
+  (lower case), cites every tool and location, and carries the purl and fork marker to the
+  dependency block. A package or distribution is never inferred from a bare advisory id. An
+  impact analysis reads the imported package of no distribution, so it never eliminates a
+  fork's or a distribution's match.
+- **Views.** The finding views and the REST `Finding` leave the three columns out (the
+  contracts views don't carry them); a prepared triage item carries the marker as
+  `TriageItem.fork`.
+
 A finding's own audit-authored vector (a code finding) is not ranked against feeds; only
 advisory-backed findings take the feed-ranked score. No view reads the ranking yet: the
 findings views are to resolve the effective score when read, so existing findings gain feed
