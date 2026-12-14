@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from types import TracebackType
 from typing import Any, Self, TypeVar
+from urllib.parse import unquote
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -208,20 +209,9 @@ def apply_schema(engine: Engine, statements: Iterable[str]) -> None:
         raise RepositoryError("apply schema failed", operation="apply_schema") from e
 
 
-# SQLite's own file VFSes that lock (never memdb, nor the -none ones that make locks no-ops)
-_LOCKING_FILE_VFS = frozenset(
-    {
-        "unix",
-        "unix-dotfile",
-        "unix-excl",
-        "unix-flock",
-        "unix-namedsem",
-        "unix-posix",
-        "unix-afp",
-        "win32",
-        "win32-longpath",
-    }
-)
+# The platform default file VFSes, whose locks every other default connection honours (not
+# unix-dotfile, unix-flock, ...: a lock of another kind never excludes the default's writers)
+_DEFAULT_LOCKING_VFS = frozenset({"unix", "win32", "win32-longpath"})
 
 
 class SqlUnitOfWork:
@@ -321,11 +311,12 @@ class SqlUnitOfWork:
         self._rollback_only = False
 
     def in_memory(self) -> bool:
-        """Whether this engine's store may live only in memory, or without file locks: SQLite
-        `:memory:`, or in URI mode `file::memory:`, `mode=memory`, or any VFS but the operating
-        system's own locking ones (`memdb`, `unix-none`, ...). Its scopes may share one physical
-        connection, or its writers may not exclude one another, and the store may vanish with
-        its last connection. Asked of the engine, never by checking a connection out."""
+        """Whether this engine's store isn't plainly durable: SQLite `:memory:`, a
+        single-connection pool, or in URI mode anything but a file on the platform's default
+        locking VFS with no other option (a decoded `:memory:` filename, `memdb`, `nolock`,
+        `mode`, `cache`, `unix-dotfile`, ...). Its scopes may share one connection, its writers
+        may not exclude one another, or the store may vanish with its last connection. Asked of
+        the engine, never by checking a connection out."""
         url = self._engine.url
         if url.get_backend_name() != "sqlite":
             return False
@@ -336,11 +327,13 @@ class SqlUnitOfWork:
             return True
         if not asbool(url.query.get("uri", False)):
             return False  # without URI mode SQLite opens the path as a file and ignores the rest
-        vfs = url.query.get("vfs")
+        path = database.removeprefix("file:")
+        if path.startswith("//"):  # file://authority/path
+            path = "/" + path[2:].partition("/")[2]
         return (
-            database.startswith("file::memory:")
-            or url.query.get("mode") == "memory"
-            or (vfs is not None and vfs not in _LOCKING_FILE_VFS)
+            unquote(path) in ("", ":memory:")
+            or bool(set(url.query) - {"uri", "vfs"})
+            or url.query.get("vfs", "unix") not in _DEFAULT_LOCKING_VFS
         )
 
     def independent(self) -> SqlUnitOfWork:
