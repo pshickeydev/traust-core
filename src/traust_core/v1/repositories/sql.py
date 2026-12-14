@@ -334,8 +334,9 @@ class SqlUnitOfWork:
         filename = unquote(path)
         return (
             filename in ("", ":memory:")  # a pathless file: URI is a private temporary database
-            # options or a fragment inside the filename (or encoded) can't be validated here
-            or any(mark in path or mark in filename for mark in ("?", "#"))
+            # options or a fragment inside the filename (or encoded) can't be validated here,
+            # and SQLite may end the filename at an escaped NUL (%00), leaving it empty
+            or any(mark in path or mark in filename for mark in ("?", "#", "\x00"))
             or bool(set(url.query) - {"uri", "vfs"})
             or url.query.get("vfs", "unix") not in _DEFAULT_LOCKING_VFS
         )
