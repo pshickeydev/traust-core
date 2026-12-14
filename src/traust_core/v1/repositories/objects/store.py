@@ -213,7 +213,13 @@ class LocalObjectStore:
         return ObjectRef(key, sha256_hex(data), len(data))
 
     def exists(self, key: ObjectKey) -> bool:
-        return self._path(self._rooted(missing_ok=True), key).is_file()
+        path = self._path(self._rooted(missing_ok=True), key)
+        try:
+            return stat.S_ISREG(path.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as e:  # a denied probe is not an absent key
+            raise RepositoryError(f"LocalObjectStore: stat {key} failed") from e
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
         path = self._path(self._rooted(create=True), key)

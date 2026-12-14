@@ -37,3 +37,12 @@ def test_an_enrolled_store_is_enrolled_again_without_a_write(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
     assert issued and not any(sql.lstrip().upper().startswith("INSERT") for sql in issued)
+
+
+def test_only_an_in_memory_store_shares_its_connection(tmp_path: object) -> None:
+    from traust_core.v1.repositories import create_database_engine
+
+    with SqlTraustUnitOfWork(create_database_engine("sqlite://")) as memory:
+        assert not memory.catalog.reads_apart()
+    with SqlTraustUnitOfWork(create_database_engine(f"sqlite:///{tmp_path}/t.db")) as file:
+        assert file.catalog.reads_apart()

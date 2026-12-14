@@ -757,7 +757,7 @@ def test_an_unreadable_binding_stops_the_pass_and_refuses_a_bind(
     with pytest.raises(RepositoryError, match="binding is unreadable"):
         orphans.bind()
 
-    assert (found.stopped, found.bound) == ("RepositoryError", False)
+    assert (found.stopped, found.bound) == ("UnreadableBinding", False)
 
 
 def test_counting_orphans_never_takes_the_bytes_lock(
@@ -1072,8 +1072,11 @@ def test_a_fresh_local_store_binds_before_its_first_upload(
     uow.commit()
     orphans = _orphans(uow, LocalObjectStore(root))
 
-    assert not orphans.sweep(apply=False).bound
-    assert not root.exists()  # a count never creates the store
+    counted = orphans.sweep(apply=False)
+    # a root never written is indistinguishable from an unmounted volume: the count stops
+    # rather than report no orphans, and never creates the store
+    assert (counted.stopped, counted.bound) == ("RepositoryError", False)
+    assert not root.exists()
     assert orphans.bind() == uow.catalog.identity()
 
 
@@ -1120,3 +1123,58 @@ def test_s3_create_only_retries_a_conditional_conflict() -> None:
     assert S3ObjectStore("b", client=Client(1)).put_new(ObjectKey.parse("a/b"), b"x")  # type: ignore[arg-type]
     with pytest.raises(RepositoryError, match="create"):
         S3ObjectStore("b", client=Client(5)).put_new(ObjectKey.parse("a/b"), b"x")  # type: ignore[arg-type]
+
+
+def test_a_rebind_never_overwrites_a_marker_it_could_not_read(
+    uow: SqlTraustUnitOfWork, tmp_path: Path
+) -> None:
+    written: list[ObjectKey] = []
+
+    class Denied(LocalObjectStore):
+        def get(self, ref: ObjectRef) -> bytes:
+            raise RepositoryError("read denied")
+
+        def put(self, key: ObjectKey, data: bytes) -> ObjectRef:
+            written.append(key)
+            return super().put(key, data)
+
+    _marker(LocalObjectStore(tmp_path), uuid4())
+    uow.catalog.enroll()
+    uow.commit()
+
+    with pytest.raises(RepositoryError, match="read denied"):
+        _orphans(uow, Denied(tmp_path)).bind(rebind=True)
+    assert written == []
+
+
+def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
+    uow: SqlTraustUnitOfWork, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    _marker(store, uuid4())
+    uow.catalog.enroll()
+    uow.commit()
+    stat = Path.stat
+
+    def denied(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if self.name == "catalog.json":
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "stat", denied)
+
+    assert _orphans(uow, store).sweep(apply=False).stopped == "RepositoryError"
+
+
+def test_an_in_memory_store_refuses_to_bind_and_keeps_the_callers_work(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.repositories.traust.assessments.catalog import SqlCatalogRepository
+
+    monkeypatch.setattr(SqlCatalogRepository, "reads_apart", lambda self: False)
+    pending = seed.artifact(kind="verification", digest=_hex(5), uri="artifacts/x/pending.json")
+
+    with pytest.raises(ConfigError, match="in-memory SQLite"):
+        _orphans(uow, LocalObjectStore(tmp_path)).bind()
+
+    assert uow.artifacts.get(pending.id) == pending  # the caller's write is still pending

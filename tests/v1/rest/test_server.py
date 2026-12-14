@@ -308,21 +308,8 @@ def test_sweep_orphans_reports_a_store_that_fails_to_open_by_its_reason_alone(
 def test_db_upgrade_apply_enrolls_a_current_store_a_logical_restore_left_without_identity(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from traust_core.v1 import contracts
-    from traust_core.v1.repositories.sql import Dialect
-
     config = local(tmp_path)
-    engine = Context(Config.from_file(config)).database  # current stamps, an identity
-    [script] = [
-        u
-        for u in contracts.shipped_db_upgrades(Dialect.SQLITE)
-        if u.name.endswith("_catalog_identity")
-    ]
-    with engine.begin() as connection:  # the catalog as a restore that left the row out has it
-        connection.exec_driver_sql("DROP TABLE catalog")
-        for statement in script.statements:
-            connection.exec_driver_sql(statement)
-    engine.dispose()
+    _identity_left_out(config)
 
     with pytest.raises(SystemExit) as exit_code:
         server.main(["--config", str(config), "db", "upgrade"])
@@ -334,6 +321,71 @@ def test_db_upgrade_apply_enrolls_a_current_store_a_logical_restore_left_without
     assert exit_code.value.code == 0
     assert "enrolled the catalog identity" in capsys.readouterr().out
     assert Context(Config.from_file(config)).catalog_identity() is not None
+
+
+def _identity_left_out(config: Path) -> None:
+    """The store's catalog as a logical restore that left its row out has it: empty, guarded."""
+    from traust_core.v1 import contracts
+    from traust_core.v1.repositories.sql import Dialect
+
+    engine = Context(Config.from_file(config)).database
+    shipped = contracts.shipped_db_upgrades(Dialect.SQLITE)
+    [script] = [u for u in shipped if u.name.endswith("_catalog_identity")]
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE catalog")
+        for statement in script.statements:
+            connection.exec_driver_sql(statement)
+    engine.dispose()
+
+
+def test_db_upgrade_previews_enrollment_and_the_data_migrations_together(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sqlalchemy as sa
+
+    config = local(tmp_path)
+    _identity_left_out(config)
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}")  # no open: no enrollment
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "DELETE FROM core_upgrade WHERE name = '0005_artifact_role_backfill'"
+        )
+    engine.dispose()
+
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade"])
+
+    out = capsys.readouterr().out
+    assert exit_code.value.code == 1
+    assert "no identity" in out and "0005_artifact_role_backfill" in out
+
+
+@pytest.mark.parametrize("door", ["catalog_identity", "enroll_catalog"])
+def test_db_upgrade_reports_a_denied_catalog_read_or_write_without_its_cause(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    door: str,
+) -> None:
+    from traust_core.v1.errors import RepositoryError
+
+    config = local(tmp_path)
+    _identity_left_out(config)
+
+    def denied(self: Context) -> None:
+        try:
+            raise RuntimeError("driver detail: permission denied for table catalog")
+        except RuntimeError as e:
+            raise RepositoryError("SqlCatalogRepository: database operation failed") from e
+
+    monkeypatch.setattr(Context, door, denied)
+
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade", "--apply"])
+
+    err = capsys.readouterr().err
+    assert exit_code.value.code == 1
+    assert "db upgrade refused: SqlCatalogRepository" in err and "driver detail" not in err
 
 
 def test_db_upgrade_plans_reports_and_exits_by_state(

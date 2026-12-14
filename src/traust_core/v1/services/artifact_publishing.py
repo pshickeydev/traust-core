@@ -261,6 +261,13 @@ class ArtifactLane:
     def catalog(self) -> UUID | None:
         """The catalog's committed identity, read on a connection of its own (never a caller's
         open transaction, which may roll back); None until the store is enrolled."""
+        with self._uow as uow:
+            if not uow.catalog.reads_apart():
+                # its sibling would share, and on exit roll back, the caller's transaction
+                raise ConfigError(
+                    "an in-memory SQLite store can't read the committed catalog identity apart "
+                    "from the caller's transaction"
+                )
         with self._uow.independent() as uow:
             return uow.catalog.identity()
 

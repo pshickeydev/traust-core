@@ -272,7 +272,8 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
             if not enrolled:
                 print("the catalog has no identity (a logical restore left it out)")
                 if not args.apply:
-                    print("rerun with --apply to enroll it")
+                    _print_data_plan(waiting)
+                    print("rerun with --apply to enroll it" + (" and run them" if waiting else ""))
                     return 1
                 print(f"enrolled the catalog identity {context.enroll_catalog()}")
                 if not waiting:
@@ -296,6 +297,9 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
             print(f"applied {len(entries)} data migration(s): {names}")
     except (ConfigError, DataMigrationError) as error:
         print(str(error), file=sys.stderr)
+        return 1
+    except RepositoryError as error:  # the store's own refusal, never its driver's detail
+        print(f"db upgrade refused: {error}", file=sys.stderr)
         return 1
     return 0
 
