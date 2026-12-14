@@ -650,6 +650,10 @@ def test_a_recording_waits_a_bounded_time_for_the_clock_to_pass_a_move_then_is_r
         assert len(uow.assessments.list_for_ref(ref)) == before
 
 
+class _BindingGap(Exception):
+    """The strict read's refusal of a report whose row a concurrent move unbound (PR-C's)."""
+
+
 def _waiting_on_a_lock(context: Context, statement: str) -> int:
     """How many sessions on this test's own database (each PostgreSQL test has a fresh copy)
     wait on a lock running a statement starting `statement`."""
@@ -914,9 +918,9 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
 
     postgres = context.database.dialect.name == "postgresql"
     if postgres:
-        # only the strict read's refusal is the gap: any other failure fails the test
+        # only the final strict read's refusal is the gap: any other failure fails the test
         gap = "interim: PR-C's transaction lock (traust-core#592) closes it"
-        request.applymarker(pytest.mark.xfail(strict=True, raises=IntegrityError, reason=gap))
+        request.applymarker(pytest.mark.xfail(strict=True, raises=_BindingGap, reason=gap))
 
     container = AssessmentKind.CONTAINER
     row = finding("X-1", "src/x.py")
@@ -964,9 +968,14 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
     monkeypatch.setattr(SqlOccurrenceRepository, "add", added)
     services = context.services()
     doc = services.assessment.report(again.id)
-    strict = services.findings.intake.row_findings(
-        again, doc, strict=True, advisories=services.findings._advisories
-    )
+    try:
+        strict = services.findings.intake.row_findings(
+            again, doc, strict=True, advisories=services.findings._advisories
+        )
+    except IntegrityError as refused:
+        if "do not cover its admitted findings" not in str(refused):
+            raise
+        raise _BindingGap(str(refused)) from refused
     assert strict == [found]
 
 
