@@ -2018,8 +2018,9 @@ class ExposureService:
         ref = self._inventory.get_ref(repository_ref_id)
         records: dict[str, AdvisoryRecord | None] = {}
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
-        # one bucket per package pin; within it, a match joins the group sharing an advisory name
-        buckets: dict[tuple[Ecosystem, str, str], list[tuple[set[str], int]]] = {}
+        # one bucket per package pin (ecosystem, name, distribution, fork, installed version: the
+        # plan's correlation key); within it, a match joins the group sharing an advisory name
+        buckets: dict[tuple[Ecosystem, str, str | None, bool, str], list[tuple[set[str], int]]] = {}
         # canonical order: the same matches give the same bytes whatever order the scanners
         # emitted them in (a re-recorded run must be byte-identical: `recorded_order`)
         for match in sorted(matches, key=_match_key):
@@ -2034,6 +2035,8 @@ class ExposureService:
             key = (
                 match.ecosystem,
                 package_name(match.ecosystem, match.module),
+                match.distribution,
+                match.fork is True,
                 _version_token(match.installed_version, match.ecosystem),
             )
             bucket = buckets.setdefault(key, [])
@@ -2052,6 +2055,9 @@ class ExposureService:
             failed |= _names(records.get(advisory), advisory)
         for record, members in groups:
             result = self._adjudicated(ref, record, members, answered)
+            # every contributing tool's location, cited
+            cited = tuple(sorted({where for m in members for where in m.locations}))
+            result = result.model_copy(update={"locations": cited})
             names = set().union(*(_names(record, m.advisory) for m in members))
             if result.outcome is MatchOutcome.NOT_AFFECTED and failed & names:
                 result = result.model_copy(
@@ -2095,6 +2101,12 @@ class ExposureService:
             module=first.module,
             ecosystem=eco,
             installed_version=version,
+            # what a tool stated, never made up: the report's identity of the package (D33)
+            purl=next((m.purl for m in members if m.purl), None),
+            # a fork's group is the fork; else an explicit "not a fork" any tool stated is kept
+            fork=True
+            if first.fork is True
+            else (False if any(m.fork is False for m in members) else None),
             vulnerable_range=(statement.vulnerable_range or None) if statement else None,
             fixed_version=statement.fixed_in(version) if statement else None,
         )
@@ -2140,6 +2152,25 @@ class ExposureService:
                 govulncheck_trace=tuple(observed.govulncheck_trace or ()) if observed else (),
                 finding_id=found.analysis.finding_id if found else None,
                 rationale=rationale,
+            )
+
+        def eliminated(
+            found: _Recorded, classification: ImpactClassification, rationale: str
+        ) -> MatchAdjudication:
+            # an impact analysis reads the imported package of no distribution: it never
+            # eliminates a fork's match or one distribution's build (D28, D33, D7)
+            if first.fork is True or first.distribution is not None:
+                whose = "fork" if first.fork is True else f"distribution {first.distribution}"
+                return finding(
+                    f"{rationale}; but that is the imported package's analysis, never this "
+                    f"{whose}'s: no elimination",
+                    gap=ImpactState.UNDETERMINED,
+                    found=found,
+                    classification=None if first.fork is True else classification,
+                    evidence=DependencyEvidenceLevel.MANIFEST,
+                )
+            return self._not_affected(
+                dependency, aliases, scanners, found, classification, rationale
             )
 
         if record is None:
@@ -2210,10 +2241,7 @@ class ExposureService:
                 None,
             )
             if absent is not None and answer.state == ImpactState.NOT_IMPORTED:
-                return self._not_affected(
-                    dependency,
-                    aliases,
-                    scanners,
+                return eliminated(
                     absent,
                     ImpactClassification.NOT_IMPORTED,
                     f"impact analysis {absent.analysis.artifact_id}: {first.module} is not in "
@@ -2268,10 +2296,7 @@ class ExposureService:
                     evidence=DependencyEvidenceLevel.MANIFEST,
                     conflict=conflict,
                 )
-            return self._not_affected(
-                dependency,
-                aliases,
-                scanners,
+            return eliminated(
                 found,
                 ImpactClassification.VERSION_NOT_IN_RANGE,
                 f"impact analysis {found.analysis.artifact_id}: {first.module} {version} is "
@@ -3533,14 +3558,31 @@ def _match_key(match: ScannerMatch) -> tuple[str, ...]:
     """A scanner match's place in the canonical order: package pin, then advisory and scanner."""
     eco = match.ecosystem
     name = package_name(eco, match.module)
-    return (str(eco), name, match.installed_version, match.advisory, match.module, match.scanner)
+    return (
+        str(eco),
+        name,
+        match.distribution or "",
+        str(match.fork is True),
+        match.installed_version,
+        match.advisory,
+        match.module,
+        match.scanner,
+        match.purl or "",
+    )
 
 
 def _result_key(result: MatchAdjudication) -> tuple[str, ...]:
     """A result's place in the canonical order: ecosystem, package, installed version, advisory."""
     dep = result.dependency
     name = package_name(dep.ecosystem, dep.module)
-    return (str(dep.ecosystem), name, dep.installed_version, dep.advisory)
+    return (
+        str(dep.ecosystem),
+        name,
+        dep.purl or "",
+        str(dep.fork is True),
+        dep.installed_version,
+        dep.advisory,
+    )
 
 
 def _lead_key(lead: MatchLead) -> tuple[str, ...]:
