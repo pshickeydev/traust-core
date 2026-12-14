@@ -40,6 +40,7 @@ TABLES = (ASSESSMENT, ARTIFACT, OCCURRENCE, LOCATION, CATALOG)
 
 class AssessmentsUnitOfWork(UnitOfWork, Protocol):
     def write(self) -> AbstractContextManager[Self]: ...
+    def shares_one_connection(self) -> bool: ...
 
     assessments: AssessmentRepository
     assessment_reads: AssessmentReads

@@ -266,6 +266,7 @@ class OrphanedObjects:
         is created only where none is, so racing binds never both win. A store bound to another
         identity (or whose marker is unreadable) is re-bound only with `rebind`: a maintenance
         handoff, made after the former catalog's sweeps have stopped."""
+        self._rows.require_durable()
         catalog_id = self._rows.catalog()
         if catalog_id is None:
             raise ConfigError(
@@ -300,6 +301,7 @@ class OrphanedObjects:
 
     def sweep(self, *, apply: bool) -> Orphans:
         """Count the orphans; delete them only when `apply` and the store is bound here."""
+        self._rows.require_durable()
         if not isinstance(self._objects, WriteTimes):
             raise ConfigError("the object store cannot tell when bytes were written")
         tally: Counter[str] = Counter()

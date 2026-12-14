@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
 from traust_core.v1.errors import ConflictError, NotFoundError, RepositoryError
 
@@ -301,6 +302,11 @@ class SqlUnitOfWork:
         self.connection.rollback()
         self.connection.info[_WRITE_INTENT] = False
         self._rollback_only = False
+
+    def shares_one_connection(self) -> bool:
+        """Whether every scope on this engine gets the same physical connection (an in-memory
+        SQLite store's pool): asked of the engine, never by checking a connection out."""
+        return isinstance(self._engine.pool, (SingletonThreadPool, StaticPool))
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so

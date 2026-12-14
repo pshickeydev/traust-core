@@ -1166,37 +1166,27 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     assert _orphans(uow, store).sweep(apply=False).stopped == "RepositoryError"
 
 
-def test_an_in_memory_store_refuses_to_bind_and_keeps_the_callers_work_committable(
-    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
+    tmp_path: Path,
 ) -> None:
-    from traust_core.v1.repositories.traust.assessments.catalog import SqlCatalogRepository
+    """Counting, binding and sweeping are refused on an engine whose scopes share one
+    connection, before any scope is opened: another scope's pending writes survive."""
+    from traust_core.v1.repositories import create_database_engine
 
-    monkeypatch.setattr(SqlCatalogRepository, "reads_apart", lambda self: False)
-    monkeypatch.setattr(SqlCatalogRepository, "shared_transaction_open", lambda self: True)
-    with SqlTraustUnitOfWork(engine) as caller:
-        pending = Seed(caller).artifact(
-            kind="verification", digest=_hex(5), uri="artifacts/x/pending.json"
-        )
-        with pytest.raises(ConfigError, match="in-memory SQLite"):
-            _orphans(caller, LocalObjectStore(tmp_path)).bind()
-        caller.commit()  # the refusal left the caller's transaction committable
-    with SqlTraustUnitOfWork(engine) as later:
-        assert later.artifacts.get(pending.id) == pending
-
-
-def test_an_idle_in_memory_store_still_counts_its_orphans(
-    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from traust_core.v1.repositories.traust.assessments.catalog import SqlCatalogRepository
-
+    memory = create_database_engine("sqlite://")
     store = LocalObjectStore(tmp_path)
     _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
-    with SqlTraustUnitOfWork(engine) as setup:
-        setup.catalog.enroll()
-        setup.commit()
-    monkeypatch.setattr(SqlCatalogRepository, "reads_apart", lambda self: False)
-    monkeypatch.setattr(SqlCatalogRepository, "shared_transaction_open", lambda self: False)
-
-    found = _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=False)
-
-    assert (found.orphaned, found.complete) == (1, True)
+    with SqlTraustUnitOfWork(memory) as writer:
+        writer.connection.exec_driver_sql("CREATE TABLE pending (x INTEGER)")
+        writer.connection.exec_driver_sql("INSERT INTO pending VALUES (1)")
+        orphans = _orphans(SqlTraustUnitOfWork(memory), store)
+        for attempt in (
+            lambda: orphans.sweep(apply=False),
+            lambda: orphans.sweep(apply=True),
+            orphans.bind,
+        ):
+            with pytest.raises(ConfigError, match="for durable stores"):
+                attempt()
+        writer.commit()
+    with SqlTraustUnitOfWork(memory) as later:
+        assert later.connection.exec_driver_sql("SELECT x FROM pending").fetchall() == [(1,)]

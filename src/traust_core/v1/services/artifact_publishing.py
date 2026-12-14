@@ -261,17 +261,17 @@ class ArtifactLane:
     def catalog(self) -> UUID | None:
         """The catalog's committed identity, read on a connection of its own (never a caller's
         open transaction, which may roll back); None until the store is enrolled."""
-        with self._uow as uow:
-            busy = uow.catalog.shared_transaction_open()
-            if not busy and not uow.catalog.reads_apart():
-                return uow.catalog.identity()  # a shared connection no transaction holds
-        if busy:  # raised outside the scope, so the caller's transaction stays committable
-            raise ConfigError(
-                "an in-memory SQLite store can't read the committed catalog identity apart from "
-                "the caller's open transaction"
-            )
-        with self._uow.independent() as uow:  # its own connection: committed rows only
+        with self._uow.independent() as uow:
             return uow.catalog.identity()
+
+    def require_durable(self) -> None:
+        """Refuse a store whose engine hands every scope one connection: there, any scope this
+        pass opened would share, and on release roll back, another scope's pending writes."""
+        if self._uow.shares_one_connection():
+            raise ConfigError(
+                "the orphan pass is for durable stores: an in-memory SQLite store shares one "
+                "connection across every scope, so it never counts, binds or sweeps one"
+            )
 
     @contextmanager
     def bytes_exclusive(self) -> Iterator[Callable[[Collection[str]], set[str]]]:

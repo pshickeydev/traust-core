@@ -93,3 +93,10 @@ def test_every_repository_shares_the_units_connection(uow: SqlTraustUnitOfWork) 
     connections = {id(r._connection) for r in vars(uow).values() if hasattr(r, "spec")}
     assert connections == {id(uow.connection)}
     assert len([r for r in vars(uow).values() if hasattr(r, "spec")]) == 35
+
+
+def test_only_an_in_memory_engine_shares_one_connection(uow: SqlTraustUnitOfWork) -> None:
+    from traust_core.v1.repositories import create_database_engine
+
+    assert not uow.shares_one_connection()
+    assert SqlTraustUnitOfWork(create_database_engine("sqlite://")).shares_one_connection()
