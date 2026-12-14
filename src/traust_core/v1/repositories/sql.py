@@ -303,10 +303,20 @@ class SqlUnitOfWork:
         self.connection.info[_WRITE_INTENT] = False
         self._rollback_only = False
 
-    def shares_one_connection(self) -> bool:
-        """Whether every scope on this engine gets the same physical connection (an in-memory
-        SQLite store's pool): asked of the engine, never by checking a connection out."""
-        return isinstance(self._engine.pool, (SingletonThreadPool, StaticPool))
+    def in_memory(self) -> bool:
+        """Whether this engine's store lives only in memory (SQLite `:memory:`, `file::memory:`
+        or `mode=memory`): its scopes may share one physical connection, and the store
+        vanishes with its last one. Asked of the engine, never by checking a connection out."""
+        url = self._engine.url
+        if url.get_backend_name() != "sqlite":
+            return False
+        database = url.database or ""
+        return (
+            isinstance(self._engine.pool, (SingletonThreadPool, StaticPool))
+            or database in ("", ":memory:")
+            or database.startswith("file::memory:")
+            or url.query.get("mode") == "memory"
+        )
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so

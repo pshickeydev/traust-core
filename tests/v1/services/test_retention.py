@@ -1166,14 +1166,15 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     assert _orphans(uow, store).sweep(apply=False).stopped == "RepositoryError"
 
 
+@pytest.mark.parametrize("url", ["sqlite://", "sqlite:///file::memory:?cache=shared&uri=true"])
 def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
-    tmp_path: Path,
+    tmp_path: Path, url: str
 ) -> None:
-    """Counting, binding and sweeping are refused on an engine whose scopes share one
-    connection, before any scope is opened: another scope's pending writes survive."""
+    """Counting, binding and sweeping are refused on an in-memory store, before any scope is
+    opened: another scope's pending writes survive, and no binding outlives the store."""
     from traust_core.v1.repositories import create_database_engine
 
-    memory = create_database_engine("sqlite://")
+    memory = create_database_engine(url)
     store = LocalObjectStore(tmp_path)
     _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
     with SqlTraustUnitOfWork(memory) as writer:
@@ -1188,5 +1189,7 @@ def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
             with pytest.raises(ConfigError, match="for durable stores"):
                 attempt()
         writer.commit()
-    with SqlTraustUnitOfWork(memory) as later:
-        assert later.connection.exec_driver_sql("SELECT x FROM pending").fetchall() == [(1,)]
+        with SqlTraustUnitOfWork(memory) as later:  # while the writer's connection keeps it
+            assert later.connection.exec_driver_sql("SELECT x FROM pending").fetchall() == [(1,)]
+    memory.dispose()
+    assert not store.exists(ObjectKey.parse("state/orphans/catalog.json"))

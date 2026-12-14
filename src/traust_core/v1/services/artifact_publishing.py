@@ -265,12 +265,13 @@ class ArtifactLane:
             return uow.catalog.identity()
 
     def require_durable(self) -> None:
-        """Refuse a store whose engine hands every scope one connection: there, any scope this
-        pass opened would share, and on release roll back, another scope's pending writes."""
-        if self._uow.shares_one_connection():
+        """Refuse an in-memory store: a scope this pass opened could share, and on release
+        roll back, another scope's pending writes, and a binding would outlive the store."""
+        if self._uow.in_memory():
             raise ConfigError(
-                "the orphan pass is for durable stores: an in-memory SQLite store shares one "
-                "connection across every scope, so it never counts, binds or sweeps one"
+                "the orphan pass is for durable stores: an in-memory SQLite store can share one "
+                "connection across scopes and vanishes with them, so it never counts, binds or "
+                "sweeps one"
             )
 
     @contextmanager
