@@ -3949,13 +3949,23 @@ class AdvisoryCvssCache:
             return parsed
 
 
+class StoredPackages:
+    """The packages findings are filed against, in the caller's transaction: the findings
+    domain's one door onto the packages table (D28)."""
+
+    def file(self, uow: TraustUnitOfWork, ecosystem: str, name: str) -> Package:
+        return uow.packages.get_or_add(Package(ecosystem=ecosystem, name=name))
+
+
 class AdvisoryCvssReader:
     """The latest `advisory-cvss` build, read in the caller's transaction: the door every
-    view's authority scores come through; inside `pinned`, which build is read once."""
+    view's authority scores come through; inside `pinned`, which build is read once.
+    `packages`: the door intake files a finding's package through."""
 
     def __init__(self, objects: ObjectStore, cache: AdvisoryCvssCache) -> None:
         self._objects = objects
         self._cache = cache
+        self.packages = StoredPackages()
         self._pinned = 0
         self._latest: tuple[FeedSnapshot | None] | None = None
 

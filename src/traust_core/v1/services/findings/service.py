@@ -105,7 +105,7 @@ from traust_core.v1.services.findings.claims import FindingClaims, retained_clai
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts
-from traust_core.v1.services.findings.identity import primary_cwe
+from traust_core.v1.services.findings.identity import moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
@@ -613,10 +613,11 @@ class FindingService:
                 REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id),
                 self._advisories,
             )
-            by_label = {c.label: c for c in candidates}
+            # each move names its exact row (label and identity): rows may share a label
+            by_row = dict(zip(self.intake.identities(candidates), candidates, strict=True))
             assert assessment.id is not None
             held += [
-                (assessment.id, by_label[m.label], m)
+                (assessment.id, by_row[moved(m)], m)
                 for m in self.intake.moves(previous, candidates)
                 if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
             ]
