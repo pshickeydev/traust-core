@@ -650,6 +650,17 @@ def test_a_recording_waits_a_bounded_time_for_the_clock_to_pass_a_move_then_is_r
         assert len(uow.assessments.list_for_ref(ref)) == before
 
 
+def _waiting_on_a_lock(context: Context, statement: str) -> int:
+    """How many PostgreSQL sessions wait on a lock running a statement starting `statement`."""
+    with context.database.connect() as connection:
+        waiting = connection.exec_driver_sql(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND query LIKE %(statement)s",
+            {"statement": f"{statement}%"},
+        )
+        return int(waiting.scalar_one())
+
+
 def _clock(uow: SqlTraustUnitOfWork) -> datetime:
     """The database clock now."""
     if uow.connection.dialect.name == "sqlite":
@@ -895,13 +906,15 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
     (traust-core#592); SQLite has one writer."""
     import threading
 
-    if context.database.dialect.name == "postgresql":
-        gap = "interim: PR-C's transaction lock (traust-core#592) closes it"
-        request.applymarker(pytest.mark.xfail(strict=True, reason=gap))
-
+    from traust_core.v1.errors import IntegrityError
     from traust_core.v1.repositories.traust.assessments.occurrence import (
         SqlOccurrenceRepository,
     )
+
+    if context.database.dialect.name == "postgresql":
+        # only the strict read's refusal is the gap: any other failure fails the test
+        gap = "interim: PR-C's transaction lock (traust-core#592) closes it"
+        request.applymarker(pytest.mark.xfail(strict=True, raises=IntegrityError, reason=gap))
 
     container = AssessmentKind.CONTAINER
     row = finding("X-1", "src/x.py")
@@ -932,7 +945,7 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
         if record.finding_id == found and not moved.is_set():
             mover = threading.Thread(target=settle)
             mover.start()
-            mover.join(0.5)  # a mover blocked on the recording's hold finishes after it commits
+            mover.join(0.5)  # a mover PR-C's lock would hold back finishes after the commit
             settlers.append(mover)
         return added(self, record)
 
@@ -1101,15 +1114,21 @@ def test_a_recording_holding_a_move_and_an_intake_admitting_its_finding_both_com
             runner = threading.Thread(target=other)
             runners.append(runner)
             runner.start()
-            runner.join(0.5)  # the other intake holds A and waits for B
+            for _ in range(300):  # until the other intake waits on B (its review's lock)
+                if _waiting_on_a_lock(context, "INSERT INTO traust.occurrence"):
+                    break
+                runner.join(0.01)
+            overlapped.append(_waiting_on_a_lock(context, "INSERT INTO traust.occurrence"))
         return known(self, *args)
 
     runners: list[threading.Thread] = []
+    overlapped: list[int] = []
     monkeypatch.setattr(FindingIntake, "_known", racing)
     wider = b_row | {"locations": [*b_row["locations"], {"path": "src/three.py"}]}
     mine = record(context, report(a_row | {"title": "again"}, wider), ref, container)
     for runner in runners:
         runner.join(10)
+    assert overlapped == [1]  # the other intake waited on B while this recording ran on
     assert errors == []
     assert _occurrences(context, mine.id) == {a}  # B held for its review
     assert _occurrences(context, theirs.id) == {a, b}
@@ -1162,14 +1181,17 @@ def test_concurrent_intakes_queuing_one_findings_suppression_review_both_commit(
             runner = threading.Thread(target=other)
             runners.append(runner)
             runner.start()
-            runner.join(1)  # the other intake queues the review while this one is mid-intake
+            runner.join(3)  # the other intake queues the review while this one is mid-intake
+            overlapped.append(not runner.is_alive())
         return added(self, record_)
 
     runners: list[threading.Thread] = []
+    overlapped: list[bool] = []
     monkeypatch.setattr(SqlOccurrenceRepository, "add", add)
     context.services().findings.intake.accept(mine, candidates)
     for runner in runners:
         runner.join(10)
+    assert overlapped == [True]  # the other intake ran inside this one's transaction
     assert errors == []
     with SqlTraustUnitOfWork(context.database) as uow:
         queued = [i for i in uow.review_items.list_for_finding(found) if i.reason == "manual_queue"]
@@ -1212,14 +1234,20 @@ def test_a_restamp_and_a_recording_holding_a_move_both_commit(
             runner = threading.Thread(target=restamp)
             runners.append(runner)
             runner.start()
-            runner.join(1)  # the restamp has updated A and waits for the review's lock on B
+            for _ in range(300):  # until the restamp has updated A and waits for B's review lock
+                if _waiting_on_a_lock(context, "UPDATE traust.finding"):
+                    break
+                runner.join(0.01)
+            overlapped.append(_waiting_on_a_lock(context, "UPDATE traust.finding"))
         return known(self, *args)
 
     runners: list[threading.Thread] = []
+    overlapped: list[int] = []
     monkeypatch.setattr(FindingIntake, "_known", racing)
     wider = b_row | {"locations": [*b_row["locations"], {"path": "src/three.py"}]}
     mine = record(context, report(a_row | {"title": "again"}, wider), ref, container)
     for runner in runners:
         runner.join(10)
+    assert overlapped == [1]  # the restamp waited on B while this recording ran on
     assert errors == []
     assert _occurrences(context, mine.id) == {a}  # B held for its review
