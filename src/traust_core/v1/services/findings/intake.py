@@ -207,7 +207,7 @@ class FindingIntake:
                                 location_id=saved.id, algorithm=claim.algorithm, digest=claim.digest
                             )
                         )
-            if moved:  # held, so no move lands on what it admits before it commits
+            if moved:  # a clock set back past a move the wait saw: none, nothing to recheck
                 admitted = {f for _, (f, _) in took} - already
                 self._admitted_after_moves(uow, assessment_id, admitted)
             uow.commit()
@@ -254,8 +254,7 @@ class FindingIntake:
         # a finding's row while a person decides on it, and the stamp never joins a caller's
         # open transaction (the stamp is refolded from what is recorded: it trails, never
         # diverges)
-        # in id order, the order intake holds findings in, so the two never wait in a cycle
-        ids = sorted(set(finding_ids))
+        ids = list(dict.fromkeys(finding_ids))
 
         def batches() -> None:
             for start in range(0, len(ids), _RESTAMP_BATCH):
@@ -703,23 +702,14 @@ class FindingIntake:
         keys: Sequence[Fingerprint],
         identities: dict[tuple[str, str], Finding],
     ) -> dict[tuple[str, str], Finding | None]:
-        """Each identity's recorded finding, held (shared) until the intake commits: a
-        settlement moving one waits for the intake, or moved it first and the intake is
-        refused, to retry, never admitting it at the identity it left."""
-        known = {
+        """Each identity's recorded finding, looked up once for the clock wait and the take."""
+        # NEED(report-row-binding): a settlement committing a move between this lookup and the
+        # admission leaves the report naming the identity the finding left; PR-C's transaction
+        # lock serialises recordings and settlements (traust-core#592)
+        return {
             (k.algo, k.value): self._match(uow, repository_id, (k.algo, k.value), identities)
             for k in keys
         }
-        matched = {f.id: f for f in known.values() if f is not None and f.id is not None}
-        held = {f.id: f for f in uow.findings.hold(list(matched))}
-        for key, finding in known.items():
-            if finding is None or finding.id is None:
-                continue
-            now = held[finding.id]
-            looked_up = (finding.fingerprint_algo, finding.fingerprint)
-            if looked_up == key and (now.fingerprint_algo, now.fingerprint) != key:
-                raise ConflictError(f"finding {finding.id} moved while this intake read it; retry")
-        return known
 
     def _take(
         self,

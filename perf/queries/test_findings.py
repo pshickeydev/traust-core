@@ -657,17 +657,6 @@ def test_the_moves_clock_check_at_volume(explained: Profile) -> None:
     fast(clock, "idx_decision_finding_occurred", 5)
 
 
-def test_holding_admitted_findings_at_volume(explained: Profile) -> None:
-    """Intake holds the recorded findings it admits in one statement (`_known`)."""
-
-    def hold(unit: SqlTraustUnitOfWork) -> None:
-        finding_id = _decision(unit).finding_id
-        assert [f.id for f in unit.findings.hold([finding_id])] == [finding_id]
-
-    *_, held = explained(hold)  # the finding's lookups first, then the hold
-    fast(held, "finding_pkey", 5)
-
-
 def test_the_cross_repository_page_uses_the_repository_index_at_volume(
     engine: sa.Engine, explained: Profile
 ) -> None:

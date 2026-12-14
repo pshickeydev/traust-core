@@ -682,40 +682,6 @@ def test_a_report_admitted_in_the_moves_own_instant_never_refuses_the_move(seed:
     assert not u.occurrences.admitted_after(seed.finding().id, at - timedelta(days=1), uuid4())
 
 
-def test_held_findings_read_in_id_order_and_block_a_writer_until_the_holder_ends(
-    engine: Engine, seed: Seed
-) -> None:
-    """`hold` reads the findings in id order (one lock order for every holder) and share-locks
-    them: another holder reads them at once, a writer waits until the holder's transaction
-    ends (PostgreSQL; SQLite has one writer)."""
-    u = seed.uow
-    findings = [seed.finding() for _ in range(3)]
-    u.commit()
-    ids = [f.id for f in findings]
-    assert [f.id for f in u.findings.hold(list(reversed(ids)))] == sorted(ids)
-    assert u.findings.hold([]) == []
-    if engine.dialect.name != "postgresql":
-        return
-    first = ids[0]
-    with SqlTraustUnitOfWork(engine) as other:
-        assert [f.id for f in other.findings.hold([first])] == [first]  # holders share
-        other.rollback()
-    wrote = Event()
-
-    def write() -> None:
-        with SqlTraustUnitOfWork(engine) as writer:
-            writer.findings.get_for_update(first)
-            wrote.set()
-            writer.rollback()
-
-    with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(write)
-        assert not wrote.wait(0.3)  # the writer waits for this holder
-        u.rollback()
-        future.result(5)
-    assert wrote.is_set()
-
-
 def test_external_refs_of_many_findings_read_in_bounded_batches(seed: Seed) -> None:
     """A whole scope's finding ids in one call (the remediation index's batched walk): the
     read stays under the bind limit and keeps its global (created_at, id) order."""
