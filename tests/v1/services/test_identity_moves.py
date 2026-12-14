@@ -651,11 +651,12 @@ def test_a_recording_waits_a_bounded_time_for_the_clock_to_pass_a_move_then_is_r
 
 
 def _waiting_on_a_lock(context: Context, statement: str) -> int:
-    """How many PostgreSQL sessions wait on a lock running a statement starting `statement`."""
+    """How many sessions on this test's own database (each PostgreSQL test has a fresh copy)
+    wait on a lock running a statement starting `statement`."""
     with context.database.connect() as connection:
         waiting = connection.exec_driver_sql(
             "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-            "AND query LIKE %(statement)s",
+            "AND datname = current_database() AND query LIKE %(statement)s",
             {"statement": f"{statement}%"},
         )
         return int(waiting.scalar_one())
@@ -911,7 +912,8 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
         SqlOccurrenceRepository,
     )
 
-    if context.database.dialect.name == "postgresql":
+    postgres = context.database.dialect.name == "postgresql"
+    if postgres:
         # only the strict read's refusal is the gap: any other failure fails the test
         gap = "interim: PR-C's transaction lock (traust-core#592) closes it"
         request.applymarker(pytest.mark.xfail(strict=True, raises=IntegrityError, reason=gap))
@@ -942,19 +944,23 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
         moved.set()
 
     def add(self: Any, record: Any) -> Any:
-        if record.finding_id == found and not moved.is_set():
+        if record.finding_id == found and not settlers:
             mover = threading.Thread(target=settle)
-            mover.start()
-            mover.join(0.5)  # a mover PR-C's lock would hold back finishes after the commit
             settlers.append(mover)
+            mover.start()
+            # PostgreSQL: the gap's order exactly, the move committing after the lookup and
+            # before the admission (PR-C's lock holds the mover back, and the test then passes);
+            # SQLite's one writer holds it back until this recording commits
+            committed_first.append(moved.wait(10 if postgres else 0.5))
         return added(self, record)
 
     settlers: list[threading.Thread] = []
+    committed_first: list[bool] = []
     monkeypatch.setattr(SqlOccurrenceRepository, "add", add)
     again = record(context, report(row | {"title": "reported again"}), ref, container)
     for mover in settlers:
         mover.join(10)
-    assert moved.is_set()
+    assert committed_first == [postgres]
     monkeypatch.setattr(SqlOccurrenceRepository, "add", added)
     services = context.services()
     doc = services.assessment.report(again.id)
