@@ -304,18 +304,22 @@ class SqlUnitOfWork:
         self._rollback_only = False
 
     def in_memory(self) -> bool:
-        """Whether this engine's store lives only in memory (SQLite `:memory:`, `file::memory:`
-        or `mode=memory`): its scopes may share one physical connection, and the store
-        vanishes with its last one. Asked of the engine, never by checking a connection out."""
+        """Whether this engine's store may live only in memory (SQLite `:memory:`,
+        `file::memory:`, `mode=memory`, or any VFS but the operating system's own, such as
+        `memdb`): its scopes may share one physical connection, and the store vanishes with its
+        last one. Asked of the engine, never by checking a connection out."""
         url = self._engine.url
         if url.get_backend_name() != "sqlite":
             return False
         database = url.database or ""
+        vfs = url.query.get("vfs")
         return (
             isinstance(self._engine.pool, (SingletonThreadPool, StaticPool))
             or database in ("", ":memory:")
             or database.startswith("file::memory:")
             or url.query.get("mode") == "memory"
+            # only the OS file VFSes are durable; memdb and anything unknown is not assumed so
+            or (vfs is not None and not str(vfs).startswith(("unix", "win32")))
         )
 
     def independent(self) -> SqlUnitOfWork:

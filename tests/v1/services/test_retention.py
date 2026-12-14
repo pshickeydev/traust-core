@@ -1166,7 +1166,14 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     assert _orphans(uow, store).sweep(apply=False).stopped == "RepositoryError"
 
 
-@pytest.mark.parametrize("url", ["sqlite://", "sqlite:///file::memory:?cache=shared&uri=true"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite://",
+        "sqlite:///file::memory:?cache=shared&uri=true",
+        "sqlite:///file:/orphan-catalog?vfs=memdb&uri=true",
+    ],
+)
 def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
     tmp_path: Path, url: str
 ) -> None:

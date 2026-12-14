@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from sqlalchemy.engine import Engine
 
@@ -102,6 +104,8 @@ def test_every_repository_shares_the_units_connection(uow: SqlTraustUnitOfWork) 
         "sqlite:///:memory:",
         "sqlite:///file::memory:?cache=shared&uri=true",  # a queue pool, still in memory
         "sqlite:///file:shared?mode=memory&cache=shared&uri=true",
+        "sqlite:///file:/traust?vfs=memdb&uri=true",  # a queue pool, a shared memdb database
+        "sqlite:///file:/traust?vfs=some-other-vfs&uri=true",  # not assumed durable
     ],
 )
 def test_every_in_memory_sqlite_form_is_in_memory(uow: SqlTraustUnitOfWork, url: str) -> None:
@@ -113,3 +117,14 @@ def test_every_in_memory_sqlite_form_is_in_memory(uow: SqlTraustUnitOfWork, url:
         assert SqlTraustUnitOfWork(memory).in_memory()
     finally:
         memory.dispose()
+
+
+@pytest.mark.parametrize("vfs", ["unix", "unix-excl", "win32"])
+def test_a_file_on_the_operating_systems_vfs_is_durable(tmp_path: Path, vfs: str) -> None:
+    from traust_core.v1.repositories import create_database_engine
+
+    durable = create_database_engine(f"sqlite:///file:{tmp_path}/t.db?vfs={vfs}&uri=true")
+    try:
+        assert not SqlTraustUnitOfWork(durable).in_memory()
+    finally:
+        durable.dispose()
