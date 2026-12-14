@@ -1166,15 +1166,37 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     assert _orphans(uow, store).sweep(apply=False).stopped == "RepositoryError"
 
 
-def test_an_in_memory_store_refuses_to_bind_and_keeps_the_callers_work(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_an_in_memory_store_refuses_to_bind_and_keeps_the_callers_work_committable(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from traust_core.v1.repositories.traust.assessments.catalog import SqlCatalogRepository
 
     monkeypatch.setattr(SqlCatalogRepository, "reads_apart", lambda self: False)
-    pending = seed.artifact(kind="verification", digest=_hex(5), uri="artifacts/x/pending.json")
+    monkeypatch.setattr(SqlCatalogRepository, "shared_transaction_open", lambda self: True)
+    with SqlTraustUnitOfWork(engine) as caller:
+        pending = Seed(caller).artifact(
+            kind="verification", digest=_hex(5), uri="artifacts/x/pending.json"
+        )
+        with pytest.raises(ConfigError, match="in-memory SQLite"):
+            _orphans(caller, LocalObjectStore(tmp_path)).bind()
+        caller.commit()  # the refusal left the caller's transaction committable
+    with SqlTraustUnitOfWork(engine) as later:
+        assert later.artifacts.get(pending.id) == pending
 
-    with pytest.raises(ConfigError, match="in-memory SQLite"):
-        _orphans(uow, LocalObjectStore(tmp_path)).bind()
 
-    assert uow.artifacts.get(pending.id) == pending  # the caller's write is still pending
+def test_an_idle_in_memory_store_still_counts_its_orphans(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.repositories.traust.assessments.catalog import SqlCatalogRepository
+
+    store = LocalObjectStore(tmp_path)
+    _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    with SqlTraustUnitOfWork(engine) as setup:
+        setup.catalog.enroll()
+        setup.commit()
+    monkeypatch.setattr(SqlCatalogRepository, "reads_apart", lambda self: False)
+    monkeypatch.setattr(SqlCatalogRepository, "shared_transaction_open", lambda self: False)
+
+    found = _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=False)
+
+    assert (found.orphaned, found.complete) == (1, True)

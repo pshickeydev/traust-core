@@ -388,6 +388,29 @@ def test_db_upgrade_reports_a_denied_catalog_read_or_write_without_its_cause(
     assert "db upgrade refused: SqlCatalogRepository" in err and "driver detail" not in err
 
 
+def test_db_upgrade_reports_a_failed_enrollment_commit_without_claiming_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlalchemy as sa
+
+    config = local(tmp_path)
+    _identity_left_out(config)
+
+    def dropped(self: object) -> None:
+        raise sa.exc.OperationalError("COMMIT", {}, Exception("driver detail: connection lost"))
+
+    monkeypatch.setattr(SqlTraustUnitOfWork, "commit", dropped)
+
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade", "--apply"])
+
+    captured = capsys.readouterr()
+    assert exit_code.value.code == 1
+    assert "db upgrade refused: the catalog identity could not be enrolled" in captured.err
+    assert "driver detail" not in captured.err
+    assert "enrolled the catalog identity" not in captured.out
+
+
 def test_db_upgrade_plans_reports_and_exits_by_state(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -39,10 +39,17 @@ def test_an_enrolled_store_is_enrolled_again_without_a_write(
     assert issued and not any(sql.lstrip().upper().startswith("INSERT") for sql in issued)
 
 
-def test_only_an_in_memory_store_shares_its_connection(tmp_path: object) -> None:
+def test_a_store_on_a_pooled_engine_reads_apart(uow: SqlTraustUnitOfWork) -> None:
+    assert uow.catalog.reads_apart()
+    assert not uow.catalog.shared_transaction_open()
+
+
+def test_an_in_memory_store_shares_its_connection_and_says_when_it_is_busy() -> None:
     from traust_core.v1.repositories import create_database_engine
 
     with SqlTraustUnitOfWork(create_database_engine("sqlite://")) as memory:
         assert not memory.catalog.reads_apart()
-    with SqlTraustUnitOfWork(create_database_engine(f"sqlite:///{tmp_path}/t.db")) as file:
-        assert file.catalog.reads_apart()
+        assert not memory.catalog.shared_transaction_open()  # nothing begun yet
+        memory.connection.exec_driver_sql("CREATE TABLE pending (x INTEGER)")
+        memory.connection.exec_driver_sql("INSERT INTO pending VALUES (1)")
+        assert memory.catalog.shared_transaction_open()

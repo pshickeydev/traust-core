@@ -36,6 +36,11 @@ class CatalogRepository(RecordRepository[Catalog], Protocol):
         in-memory SQLite store, whose pool hands every scope one connection."""
         ...
 
+    def shared_transaction_open(self) -> bool:
+        """Whether this scope's connection is shared (`reads_apart` false) and already holds an
+        open transaction, which a read here would see uncommitted."""
+        ...
+
 
 class SqlCatalogRepository(SqlAppendOnlyRepository[Catalog]):
     spec = CATALOG
@@ -54,6 +59,12 @@ class SqlCatalogRepository(SqlAppendOnlyRepository[Catalog]):
 
     def reads_apart(self) -> bool:
         return not isinstance(self._connection.engine.pool, (SingletonThreadPool, StaticPool))
+
+    def shared_transaction_open(self) -> bool:
+        if self.reads_apart():
+            return False
+        # the physical connection's state: another scope on it may hold the transaction
+        return bool(getattr(self._connection.connection.driver_connection, "in_transaction", True))
 
     def _only(self) -> Catalog | None:
         return self._one("the catalog", self.table.c.singleton.is_(True))

@@ -262,13 +262,15 @@ class ArtifactLane:
         """The catalog's committed identity, read on a connection of its own (never a caller's
         open transaction, which may roll back); None until the store is enrolled."""
         with self._uow as uow:
-            if not uow.catalog.reads_apart():
-                # its sibling would share, and on exit roll back, the caller's transaction
-                raise ConfigError(
-                    "an in-memory SQLite store can't read the committed catalog identity apart "
-                    "from the caller's transaction"
-                )
-        with self._uow.independent() as uow:
+            busy = uow.catalog.shared_transaction_open()
+            if not busy and not uow.catalog.reads_apart():
+                return uow.catalog.identity()  # a shared connection no transaction holds
+        if busy:  # raised outside the scope, so the caller's transaction stays committable
+            raise ConfigError(
+                "an in-memory SQLite store can't read the committed catalog identity apart from "
+                "the caller's open transaction"
+            )
+        with self._uow.independent() as uow:  # its own connection: committed rows only
             return uow.catalog.identity()
 
     @contextmanager

@@ -17,6 +17,7 @@ from uuid import UUID
 import pydantic
 import yaml
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from traust_core.v1 import contracts, data_migrations
 from traust_core.v1.context.attack import load_atlas_catalog, load_attack_catalog
@@ -57,6 +58,7 @@ from traust_core.v1.errors import (
     ConfigError,
     DocumentError,
     NotFoundError,
+    RepositoryError,
     StoreRefused,
     ValidationError,
 )
@@ -1622,7 +1624,10 @@ def _sla_policy(path: Path) -> SlaPolicy:
 def _enroll_catalog(engine: Engine) -> UUID:
     """Write the store's identity the first time it is created or enrolled; a store that has
     one keeps it (a restored copy that left it out gets its own)."""
-    with SqlTraustUnitOfWork(engine) as uow:
-        identity = uow.catalog.enroll()
-        uow.commit()
+    try:
+        with SqlTraustUnitOfWork(engine) as uow:
+            identity = uow.catalog.enroll()
+            uow.commit()
+    except SQLAlchemyError as error:  # the commit and close speak SQLAlchemy, not core
+        raise RepositoryError("the catalog identity could not be enrolled") from error
     return identity
