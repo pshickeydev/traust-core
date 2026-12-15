@@ -851,6 +851,24 @@ def test_the_pin_checks_follow_the_filename_sqlite_is_handed(tmp_path: Path) -> 
     assert store.exists(key)
 
 
+def test_a_uri_store_with_an_explicit_vfs_sweeps(tmp_path: Path) -> None:
+    """`file:…?vfs=unix` is a durable store: SQLAlchemy hands SQLite the URI with its query,
+    and the filename the pin checks stat ends where SQLite's does, at the query."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+    uri = create_database_engine(f"sqlite:///file:{tmp_path / 'contract.db'}?uri=true&vfs=unix")
+    try:
+        with SqlTraustUnitOfWork(uri) as uow:
+            _orphans(uow, store).bind()
+        key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+        assert _orphans(SqlTraustUnitOfWork(uri), store).sweep(apply=True).deleted == 1
+    finally:
+        uri.dispose()
+    assert not store.exists(key)
+
+
 def test_a_database_file_replaced_mid_pass_stops_the_apply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

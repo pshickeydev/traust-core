@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -293,7 +294,9 @@ def _sqlite_filename(url: sa.URL) -> str:
     literally, percent signs and all."""
     path = url.database or ""
     if asbool(url.query.get("uri", False)) and path.startswith("file:"):
-        path = path.removeprefix("file:")
+        # SQLite's filename ends at the URI's query or fragment (SQLAlchemy appends the
+        # URL's SQLite options, `?vfs=unix`, to the URI it hands over)
+        path = re.split(r"[?#]", path.removeprefix("file:"), maxsplit=1)[0]
         if path.startswith("//"):  # file://authority/path
             path = "/" + path[2:].partition("/")[2]
         path = unquote(path)
