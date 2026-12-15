@@ -745,6 +745,35 @@ def test_a_copied_sqlite_file_refuses_the_originals_store_and_the_original_still
     assert not store.exists(orphan)
 
 
+def test_a_database_file_replaced_under_a_held_batch_deletes_nothing(tmp_path: Path) -> None:
+    """The write lock holds the opened file, not the path: a replacement renamed in while the
+    batch holds it is caught by checking the path again just before each delete."""
+    root = tmp_path / "objects"
+    database = tmp_path / "contract.db"
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+        shutil.copyfile(database, tmp_path / "replacement.db")
+        key = _aged(LocalObjectStore(root), root, f"artifacts/verification/{_hex(1)}.json", OLD)
+        replacement = create_database_engine(f"sqlite:///{tmp_path / 'replacement.db'}")
+        try:
+            _insert(replacement, str(key), _hex(1))  # only the replacement names the bytes
+        finally:
+            replacement.dispose()
+
+        class ReplacedWhileHeld(LocalObjectStore):
+            def written_at(self, key: ObjectKey) -> datetime | None:
+                if (tmp_path / "replacement.db").exists():  # the batch holds the old file
+                    (tmp_path / "replacement.db").replace(database)
+                return super().written_at(key)
+
+        store = ReplacedWhileHeld(root)
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
+        with pytest.raises(IncompletePass, match="database changed during the pass"):
+            _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
+    assert store.exists(key)
+
+
 def test_a_database_file_replaced_mid_pass_stops_the_apply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

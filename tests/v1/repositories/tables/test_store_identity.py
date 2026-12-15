@@ -218,7 +218,12 @@ def test_a_relative_sqlite_path_has_no_identity(
     """A relative path names whatever file the working directory holds when a connection
     opens, so the store it names can change under a running process."""
     monkeypatch.chdir(tmp_path)
-    for url in ("sqlite:///relative.db", "sqlite:///file:relative.db?uri=true"):
+    for url in (
+        "sqlite:///relative.db",
+        "sqlite:///file:relative.db?uri=true",
+        # SQLite decodes only a `file:` filename: this one opens `%2Frelative.db` literally
+        sa.engine.URL.create("sqlite", database="%2Frelative.db", query={"uri": "true"}),
+    ):
         relative = create_database_engine(url)
         try:
             with pytest.raises(ConfigError, match="relative"):

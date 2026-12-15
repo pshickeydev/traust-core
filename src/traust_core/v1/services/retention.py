@@ -394,7 +394,9 @@ class OrphanedObjects:
         guard = (
             self._rows.bytes_exclusive(identity)
             if apply and identity is not None
-            else nullcontext(HeldBytes(self._rows.named_among, lambda: None, lambda _: True))
+            else nullcontext(
+                HeldBytes(self._rows.named_among, lambda: None, lambda _: True, lambda: True)
+            )
         )
         with guard as held:
             if apply:
@@ -416,6 +418,10 @@ class OrphanedObjects:
                         continue
                     tally["orphaned"] += 1
                     if apply:
+                        if not held.still_pinned():
+                            # the lock holds the opened file, not the path: a replacement
+                            # renamed in since judges these bytes, never the old file's rows
+                            raise RepositoryError("the database changed during the pass")
                         self._objects.delete(key)
                         tally["deleted"] += 1
                 except ValidationError:

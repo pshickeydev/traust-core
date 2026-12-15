@@ -233,11 +233,13 @@ def _holds(uow: AssessmentsUnitOfWork, artifact_id: UUID) -> bool:
 
 class HeldBytes(NamedTuple):
     """What a holder of the bytes lock reads, on the connection holding it: which of some
-    names rows name, the last committed row (`last_written_id`), and whether a row exists."""
+    names rows name, the last committed row (`last_written_id`), whether a row exists, and
+    whether the store still names the database the scope is pinned to (`pins`)."""
 
     named_among: Callable[[Collection[str]], set[str]]
     last_written: Callable[[], UUID | None]
     holds: Callable[[UUID], bool]
+    still_pinned: Callable[[], bool]
 
 
 class ArtifactLane:
@@ -322,6 +324,7 @@ class ArtifactLane:
                 uow.artifacts.names_among,
                 uow.artifacts.last_written_id,
                 lambda artifact_id: _holds(uow, artifact_id),
+                lambda: uow.pins(identity),
             )
 
 

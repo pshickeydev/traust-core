@@ -293,7 +293,9 @@ def _relative_sqlite(url: sa.URL) -> bool:
     if url.get_backend_name() != "sqlite":
         return False
     path = url.database or ""
-    if asbool(url.query.get("uri", False)):
+    # SQLite decodes a filename only in URI mode and only when it begins with `file:`;
+    # any other filename is taken literally, percent signs and all
+    if asbool(url.query.get("uri", False)) and path.startswith("file:"):
         path = path.removeprefix("file:")
         if path.startswith("//"):  # file://authority/path: the path is absolute
             return False
@@ -488,6 +490,18 @@ class SqlUnitOfWork:
             if before != identity or uow.store_identity() != identity:
                 raise RepositoryError("the database changed during the pass")
             yield uow  # type: ignore[misc]
+
+    def pins(self, identity: str) -> bool:
+        """Whether the path still names the SQLite file `identity` names: a write lock holds
+        the opened file, not its directory entry, so a replacement renamed in under a held
+        scope shows only here (checked just before each irreversible step). Always true on
+        PostgreSQL, whose identity is the server's."""
+        if self._engine.url.get_backend_name() != "sqlite":
+            return True
+        try:
+            return _file_identity(identity.split(":", 3)[3]) == identity
+        except ConfigError:
+            return False
 
     def pending_write(self) -> bool:
         """Whether this open scope holds uncommitted SQLite writes (another connection's
