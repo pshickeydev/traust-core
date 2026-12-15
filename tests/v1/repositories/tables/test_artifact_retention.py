@@ -4,9 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-import sqlalchemy as sa
-from sqlalchemy.engine import Engine
-
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
 from traust_core.v1.models.assessment import Artifact
@@ -106,34 +103,3 @@ def test_uris_are_every_rows_location(uow: SqlTraustUnitOfWork, seed: Seed) -> N
     assert {imported.uri, held.uri} <= uris
     assert imported.digest not in uris  # a digest verifies bytes, it never locates them
     assert "artifacts/repo-liveness/unnamed.json" not in uris
-
-
-def test_uris_locating_reads_only_the_rows_that_could_locate_the_keys(
-    uow: SqlTraustUnitOfWork, seed: Seed
-) -> None:
-    by_key = _imported(seed, "artifacts/repo_liveness/one.json")
-    absolute = seed.artifact(
-        assessment_id=None, kind=KIND, digest="a" * 64, uri="file:///srv/artifacts/x/two.json"
-    )
-    _imported(seed, "artifacts/repoXliveness/one.json")  # `_` is never a wildcard
-    asked = ["artifacts/repo_liveness/one.json", "artifacts/x/two.json", "artifacts/x/none.json"]
-
-    assert uow.artifacts.uris_locating(asked) == {by_key.uri, absolute.uri}
-    assert uow.artifacts.uris_locating([]) == set()
-
-
-def test_uris_locating_is_one_statement_however_many_keys(
-    uow: SqlTraustUnitOfWork, seed: Seed, engine: Engine
-) -> None:
-    keys = [f"artifacts/x/{n:064x}.json" for n in range(2_000)]
-    issued: list[str] = []
-
-    def record(_conn: object, _cursor: object, sql: str, *_: object) -> None:
-        issued.append(sql)
-
-    sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        uow.artifacts.uris_locating(keys)
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
-    assert len(issued) == 1

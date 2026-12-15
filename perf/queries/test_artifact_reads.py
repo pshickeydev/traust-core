@@ -137,17 +137,3 @@ def test_orphan_pass_reads_every_uri_in_one_statement(explained: Profile) -> Non
     # maintenance command, never a request path), so a scan is its plan; the budget bounds it.
     (uris,) = explained(lambda unit: unit.artifacts.uris())
     assert uris.execution_ms < 2_000, uris.plan
-
-
-def test_orphan_recheck_reads_only_its_candidates_rows(
-    engine: sa.Engine, explained: Profile
-) -> None:
-    # After the walk, the count rechecks its unnamed candidates (the rare orphans) against the
-    # rows that could locate them, in one statement: the keys themselves and any absolute
-    # location (rare: core writes keys), never every row again.
-    with SqlTraustUnitOfWork(engine) as unit:
-        uris = list(
-            unit.connection.execute(sa.select(unit.artifacts.table.c.uri).limit(50)).scalars()
-        )
-    (located,) = explained(lambda unit: unit.artifacts.uris_locating(uris))
-    assert located.execution_ms < 2_000, located.plan

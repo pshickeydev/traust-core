@@ -72,12 +72,6 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         one read of the whole table."""
         ...
 
-    def uris_locating(self, keys: Collection[str]) -> set[str]:
-        """The `uri`s that could locate one of `keys`: the key itself, or any absolute location
-        (`scheme://…`, which only the store can read: decoded, its query dropped); one
-        statement however many keys, returning the rows a recheck needs, never every row."""
-        ...
-
     def list_for_assessment(
         self,
         assessment_id: UUID,
@@ -207,14 +201,6 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
     def uris(self) -> set[str]:
         # No DISTINCT, as for uris_kept: the caller builds a set.
         return set(self._execute("every uri", sa.select(self.table.c.uri)).scalars())
-
-    def uris_locating(self, keys: Collection[str]) -> set[str]:
-        if not keys:
-            return set()
-        uri = self.table.c.uri
-        located = sa.or_(uri.in_(sorted(keys)), uri.contains("://", autoescape=True))
-        rows = self._execute(f"uris locating {len(keys)}", sa.select(uri).where(located))
-        return set(rows.scalars())
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""

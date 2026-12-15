@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import boto3
 import pytest
+import sqlalchemy as sa
 from moto import mock_aws
 from sqlalchemy.engine import Engine
 
@@ -793,25 +794,27 @@ def test_a_row_published_mid_walk_at_an_encoded_location_is_not_counted(
     assert _bound(uow, seed, store).sweep().orphaned == 0
 
 
-def test_the_recheck_reads_only_the_candidates_rows(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_the_count_reads_the_artifact_rows_once_after_the_walk(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
-    """The whole table is read once per count; the recheck after the walk reads only the rows
-    that could locate its candidates."""
+    """One read of the rows, after the walk: a row committed during the walk is seen, and no
+    recheck reads rows again (however many candidates, however many absolute locations)."""
     store = LocalObjectStore(tmp_path)
-    _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    for n in range(3):
+        _aged(store, tmp_path, f"artifacts/verification/{_hex(n)}.json", OLD)
     orphans = _bound(uow, seed, store)
-    whole = type(uow.artifacts).uris
-    reads: list[str] = []
+    issued: list[str] = []
 
-    def counted(self: object) -> set[str]:
-        reads.append("whole table")
-        return whole(self)  # type: ignore[arg-type]
+    def record(_conn: object, _cursor: object, sql: str, *_: object) -> None:
+        if "FROM artifact" in sql or "FROM traust.artifact" in sql:
+            issued.append(sql)
 
-    monkeypatch.setattr(type(uow.artifacts), "uris", counted)
-
-    assert orphans.sweep().orphaned == 1
-    assert reads == ["whole table"]
+    sa.event.listen(sa.Engine, "before_cursor_execute", record)
+    try:
+        assert orphans.sweep().orphaned == 3
+    finally:
+        sa.event.remove(sa.Engine, "before_cursor_execute", record)
+    assert len(issued) == 1
 
 
 def test_an_unbound_store_is_counted_and_reported_unbound(

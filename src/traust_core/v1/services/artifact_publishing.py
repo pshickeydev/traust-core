@@ -235,27 +235,23 @@ class ArtifactLane:
         with self._uow as uow:
             return uow.artifacts.uris_kept(kind, cutoff)
 
-    def identified_uris(self, among: Collection[str] | None = None) -> tuple[str | None, set[str]]:
-        """This store's identity and every row's uri (or, given `among`, only the uris that
-        could locate those keys), read together on one scope of their own
+    def identified_uris(self) -> tuple[str | None, set[str]]:
+        """This store's identity and every row's uri, read together on one scope of their own
         (`identified`: on SQLite a new connection on the file the path names, so the rows come
         from the database the identity names), never in a caller's open transaction. When a
         server refuses only its identity (PostgreSQL), the identity is None and its rows read
         all the same; a SQLite file without one is a `RepositoryError`, never a read through a
         pooled connection that may hold a removed file."""
 
-        def read(uow: AssessmentsUnitOfWork) -> set[str]:
-            return uow.artifacts.uris() if among is None else uow.artifacts.uris_locating(among)
-
         try:
             with self._uow.identified() as (uow, identity):
-                return identity, read(uow)
+                return identity, uow.artifacts.uris()
         except ConfigError as e:
             if self._uow.file_backed():
                 raise RepositoryError(f"the store's rows can't be tied to its file: {e}") from e
             log.warning("orphan count runs unbound, the store can't be bound: %s", e)
         with self._uow.independent() as uow:
-            return None, read(uow)
+            return None, uow.artifacts.uris()
 
     def identity(self) -> str:
         """The database engine's identity of this store (`repositories.sql.store_identity`),

@@ -325,13 +325,10 @@ class OrphanedObjects:
         cutoff = self._clock.now() - ORPHAN_GRACE
         try:
             self._objects.ready()
-            identity, uris = self._rows.identified_uris()
-            bound = identity is not None and self._bound_to() == identity
-            named = _located(uris, self._objects)
-            unnamed: dict[str, OrphanAge] = {}
+            staged: dict[str, OrphanAge] = {}
             for key in self._objects.list(_ARTIFACTS):
                 tally["listed"] += 1
-                if not staged_key(str(key)) or str(key) in named:
+                if not staged_key(str(key)):
                     continue
                 try:
                     written = self._objects.written_at(key)
@@ -339,12 +336,13 @@ class OrphanedObjects:
                     continue  # a key that resolves outside the store is never touched
                 if written is None:
                     continue
-                unnamed[str(key)] = OrphanAge.YOUNG if written > cutoff else OrphanAge.ORPHANED
-            if unnamed:
-                # rows are append-only: one committed during the walk names its bytes still
-                _, later = self._rows.identified_uris(among=unnamed)
-                located = _located(later, self._objects)
-                tally.update(age.value for key, age in unnamed.items() if key not in located)
+                staged[str(key)] = OrphanAge.YOUNG if written > cutoff else OrphanAge.ORPHANED
+            # The rows are read once, after the walk: append-only, so a row committed while
+            # the walk ran is seen, and nothing is read twice.
+            identity, uris = self._rows.identified_uris()
+            bound = identity is not None and self._bound_to() == identity
+            named = _located(uris, self._objects)
+            tally.update(age.value for key, age in staged.items() if key not in named)
         except (RepositoryError, ValidationError) as e:
             raise IncompletePass(Orphans(**tally, bound=bound), e) from e
         found = Orphans(**tally, bound=bound)
