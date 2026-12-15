@@ -17,7 +17,6 @@ from uuid import UUID
 import pydantic
 import yaml
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
 
 from traust_core.v1 import contracts, data_migrations
 from traust_core.v1.context.attack import load_atlas_catalog, load_attack_catalog
@@ -58,7 +57,6 @@ from traust_core.v1.errors import (
     ConfigError,
     DocumentError,
     NotFoundError,
-    RepositoryError,
     StoreRefused,
     ValidationError,
 )
@@ -894,7 +892,6 @@ class Context:
             apply_schema(engine, contracts.database_ddl(dialect))
             data_migrations.run_channel(engine, local=True)
             data_migrations.run(engine, cvss=self._advisory_cvss())
-            _enroll_catalog(engine)
             log.info(
                 "store bootstrap fresh dialect=%s: baseline schema and the whole channel applied",
                 dialect,
@@ -909,7 +906,6 @@ class Context:
             if data_migrations.channel_stamped(engine):
                 data_migrations.run_channel(engine, local=local)
                 data_migrations.run_data_channel(engine, local=local, cvss=self._advisory_cvss())
-                _enroll_catalog(engine)
             elif local:
                 # the verified prefix it carries is stamped, the remainder runs
                 # through the runner (opening is the consent), then the data
@@ -917,7 +913,6 @@ class Context:
                 data_migrations.bring_store_on_channel(engine)
                 data_migrations.run_channel(engine, local=True)
                 data_migrations.run_data_channel(engine, local=True, cvss=self._advisory_cvss())
-                _enroll_catalog(engine)
             else:
                 log.warning(
                     "configured database refused: not on the upgrade channel - its "
@@ -1022,18 +1017,7 @@ class Context:
             raise ConfigError(
                 f"the db contract's upgrade channel refused this store: {error}"
             ) from error
-        _enroll_catalog(engine)
         return stamped + ran
-
-    def catalog_identity(self) -> UUID | None:
-        """The store's committed catalog identity, read-only; None until it is enrolled."""
-        with SqlTraustUnitOfWork(self._planable_store_engine()) as uow:
-            return uow.catalog.identity()
-
-    def enroll_catalog(self) -> UUID:
-        """Write the store's catalog identity unless it has one (the operator's door for a
-        current store a logical restore left without one); the identity either way."""
-        return _enroll_catalog(self._planable_store_engine())
 
     def apply_data_migrations(self) -> list[data_migrations.DataMigration]:
         """Apply the data channel's pending entries after the db contract's upgrades - the
@@ -1620,15 +1604,3 @@ def _sla_policy(path: Path) -> SlaPolicy:
         return SlaPolicy.model_validate(document)
     except ValueError as e:
         raise ConfigError(f"SLA policy {path}: {e}") from e
-
-
-def _enroll_catalog(engine: Engine) -> UUID:
-    """Write the store's identity the first time it is created or enrolled; a store that has
-    one keeps it (a restored copy that left it out gets its own)."""
-    try:
-        with SqlTraustUnitOfWork(engine) as uow:
-            identity = uow.catalog.enroll()
-            uow.commit()
-    except SQLAlchemyError as error:  # the commit and close speak SQLAlchemy, not core
-        raise RepositoryError("the catalog identity could not be enrolled") from error
-    return identity

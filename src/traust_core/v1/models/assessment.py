@@ -336,13 +336,6 @@ class CensusAssessment(NamedTuple):
     baseline_assessment_id: UUID | None
 
 
-class Catalog(AppendOnly):
-    """The catalog table: this database's identity, one row written once and never copied
-    forward by a logical restore or clone (contracts `0014_catalog_identity`)."""
-
-    singleton: bool = True
-
-
 class Artifact(AppendOnly):
     """A document an assessment produced (or imported); bytes live at uri."""
 

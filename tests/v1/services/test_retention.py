@@ -6,6 +6,9 @@ import importlib
 import json
 import logging
 import os
+import shutil
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -16,6 +19,12 @@ import pytest
 from moto import mock_aws
 from sqlalchemy.engine import Engine
 
+from tests.v1.conftest import (
+    contract_db,
+    postgres_clone,
+    postgres_restore,
+    postgres_role_without,
+)
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
 from tests.v1.services import test_artifact_publishing as publishing
@@ -32,7 +41,11 @@ from traust_core.v1.models.artifacts import RemediationArtifact, TriageArtifact
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.providers.clock import FixedClock
-from traust_core.v1.repositories import InMemoryObjectStore, LocalObjectStore
+from traust_core.v1.repositories import (
+    InMemoryObjectStore,
+    LocalObjectStore,
+    create_database_engine,
+)
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects.s3 import S3ObjectStore
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectRef, ObjectStore
@@ -599,16 +612,15 @@ def _orphans(uow: SqlTraustUnitOfWork, store: ObjectStore) -> OrphanedObjects:
 
 
 def _bound(uow: SqlTraustUnitOfWork, seed: Seed, store: ObjectStore) -> OrphanedObjects:
-    """An orphan pass over a store bound to this enrolled catalog's identity."""
-    uow.catalog.enroll()
+    """An orphan pass over a store bound to this database's identity."""
     uow.commit()
     orphans = _orphans(uow, store)
     orphans.bind()
     return orphans
 
 
-def _marker(store: ObjectStore, catalog_id: object) -> None:
-    payload = json.dumps({"catalog_id": str(catalog_id)}).encode()
+def _marker(store: ObjectStore, identity: object) -> None:
+    payload = json.dumps({"identity": str(identity)}).encode()
     store.put(ObjectKey.parse("state/orphans/catalog.json"), payload)
 
 
@@ -658,7 +670,6 @@ def test_an_unbound_store_is_counted_but_never_swept(
 ) -> None:
     store = LocalObjectStore(tmp_path)
     orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
-    uow.catalog.enroll()
     uow.commit()
     orphans = _orphans(uow, store)
 
@@ -670,18 +681,18 @@ def test_an_unbound_store_is_counted_but_never_swept(
     assert store.exists(orphan)
 
 
-def test_a_restored_or_cloned_catalog_refuses_the_originals_store_until_rebound(
+def test_a_store_bound_to_another_database_is_refused_until_rebound(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
-    """The copy holds the original's rows but its own identity (a restore leaves the row out):
-    the store, bound to the original, is neither swept nor silently taken over by the copy."""
+    """The store is bound to another database's identity: it is neither swept nor silently
+    taken over, however many of that database's rows this one holds."""
     store = LocalObjectStore(tmp_path)
-    original = uuid4()
+    original = "postgresql:7301234567890123456:16384"
     _marker(store, original)
     orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
     seed.artifact(kind="verification", digest=_hex(2), uri="artifacts/verification/x.json")
-    copy = uow.catalog.enroll()
     uow.commit()
+    copy = uow.store_identity()
     orphans = _orphans(uow, store)
 
     with pytest.raises(ConfigError, match=f"bound to catalog {original}"):
@@ -694,6 +705,86 @@ def test_a_restored_or_cloned_catalog_refuses_the_originals_store_until_rebound(
     assert orphans.sweep(apply=True).deleted == 1
 
 
+def _refused_by(engine: Engine, store: ObjectStore) -> None:
+    """A database that isn't the one the store is bound to: no bind, no delete."""
+    with SqlTraustUnitOfWork(engine) as copy:
+        orphans = _orphans(copy, store)
+        with pytest.raises(ConfigError, match="the store is bound to catalog"):
+            orphans.bind()
+        with pytest.raises(ConfigError, match="not bound to this catalog's identity"):
+            orphans.sweep(apply=True)
+        assert orphans.sweep(apply=False).orphaned == 1  # counting is still allowed
+
+
+def test_a_copied_sqlite_file_refuses_the_originals_store_and_the_original_still_sweeps(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    with contract_db("sqlite", tmp_path) as engine, SqlTraustUnitOfWork(engine) as uow:
+        _orphans(uow, store).bind()
+    orphan = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    shutil.copyfile(tmp_path / "contract.db", tmp_path / "restored.db")
+
+    copied = create_database_engine(f"sqlite:///{tmp_path / 'restored.db'}")
+    try:
+        _refused_by(copied, store)
+    finally:
+        copied.dispose()
+    assert store.exists(orphan)
+
+    reopened = create_database_engine(f"sqlite:///{tmp_path / 'contract.db'}")
+    try:
+        with SqlTraustUnitOfWork(reopened) as uow:  # the same file: the same database
+            assert _orphans(uow, store).sweep(apply=True).deleted == 1
+    finally:
+        reopened.dispose()
+    assert not store.exists(orphan)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("copy", [postgres_clone, postgres_restore])
+def test_a_cloned_or_restored_postgres_store_refuses_the_originals_store(
+    tmp_path: Path, copy: Callable[[Engine], AbstractContextManager[Engine]]
+) -> None:
+    """A TEMPLATE clone and a pg_dump restore carry every row and a new database OID: the
+    copy's sweep can never delete the original's newer bytes."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    with contract_db("postgres", tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
+        orphan = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+
+        with copy(engine) as copied:
+            _refused_by(copied, store)
+        assert store.exists(orphan)
+
+        with SqlTraustUnitOfWork(engine) as uow:
+            assert _orphans(uow, store).sweep(apply=True).deleted == 1
+
+
+@pytest.mark.integration
+def test_a_role_that_cannot_read_the_system_identifier_never_binds_or_deletes(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    orphan = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    with (
+        contract_db("postgres", tmp_path) as engine,
+        postgres_role_without(engine, "pg_catalog.pg_control_system()") as denied,
+        SqlTraustUnitOfWork(denied) as uow,
+    ):
+        orphans = _orphans(uow, store)
+        with pytest.raises(ConfigError, match="pg_control_system"):
+            orphans.bind()
+        with pytest.raises(ConfigError, match="pg_control_system"):
+            orphans.sweep(apply=True)
+    assert store.exists(orphan)
+    assert not store.exists(ObjectKey.parse("state/orphans/catalog.json"))
+
+
 def test_racing_binds_never_both_win(uow: SqlTraustUnitOfWork, tmp_path: Path) -> None:
     rival = uuid4()
 
@@ -704,8 +795,6 @@ def test_racing_binds_never_both_win(uow: SqlTraustUnitOfWork, tmp_path: Path) -
             _marker(LocalObjectStore(tmp_path), rival)
             return super().put_new(key, data)
 
-    uow.catalog.enroll()
-
     uow.commit()
     orphans = _orphans(uow, Raced(tmp_path))
 
@@ -715,20 +804,30 @@ def test_racing_binds_never_both_win(uow: SqlTraustUnitOfWork, tmp_path: Path) -
         orphans.sweep(apply=True)
 
 
-def test_a_bind_of_an_unenrolled_catalog_writes_nothing(
-    uow: SqlTraustUnitOfWork, tmp_path: Path
+def test_an_unreadable_identity_refuses_a_bind_and_an_apply_but_still_counts(
+    uow: SqlTraustUnitOfWork, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The identity is written only when the store is created or enrolled, never by a bind: a
-    bind in a transaction that rolls back can't leave a marker naming an identity that never
-    committed."""
+    """Without the whole identity nothing is bound or deleted: never a partial one."""
     store = LocalObjectStore(tmp_path)
-    with pytest.raises(ConfigError, match="no identity yet"):
-        _orphans(uow, store).bind()
-    assert uow.catalog.identity() is None
-    uow.catalog.enroll()  # in the caller's open transaction, which may yet roll back
-    with pytest.raises(ConfigError, match="no identity yet"):
-        _orphans(uow, store).bind()
-    assert not store.exists(ObjectKey.parse("state/orphans/catalog.json"))
+    orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    uow.commit()
+    identity = uow.store_identity()
+    _marker(store, identity)  # even a store already bound to it
+
+    def unreadable(self: SqlTraustUnitOfWork) -> str:
+        raise ConfigError("the database's identity can't be read: permission denied")
+
+    monkeypatch.setattr(SqlTraustUnitOfWork, "store_identity", unreadable)
+    orphans = _orphans(uow, store)
+
+    with pytest.raises(ConfigError, match="permission denied"):
+        orphans.bind()
+    with pytest.raises(ConfigError, match="permission denied"):
+        orphans.sweep(apply=True)
+    counted = orphans.sweep(apply=False)
+
+    assert (counted.orphaned, counted.bound, counted.complete) == (1, False, True)
+    assert store.exists(orphan)
 
 
 def test_the_binding_holds_however_many_rows_the_catalog_gains(
@@ -740,7 +839,7 @@ def test_the_binding_holds_however_many_rows_the_catalog_gains(
         seed.artifact(kind="verification", digest=_hex(100 + n), uri=f"artifacts/x/{n}.json")
 
     assert orphans.sweep(apply=True).bound
-    assert orphans.bind() == uow.catalog.identity()
+    assert orphans.bind() == uow.store_identity()
 
 
 def test_a_store_that_cannot_create_only_is_never_bound(uow: SqlTraustUnitOfWork) -> None:
@@ -748,20 +847,19 @@ def test_a_store_that_cannot_create_only_is_never_bound(uow: SqlTraustUnitOfWork
         def written_at(self, key: ObjectKey) -> datetime | None:
             return NOW
 
-    uow.catalog.enroll()
-
     uow.commit()
     with pytest.raises(ConfigError, match="only where none is"):
         _orphans(uow, Plain()).bind()
 
 
-@pytest.mark.parametrize("marker", [b'{"catalog_id": 1}', b"not json", b'{"other": "x"}'])
+@pytest.mark.parametrize(
+    "marker", [b'{"identity": 1}', b'{"identity": ""}', b"not json", b'{"catalog_id": "x"}']
+)
 def test_an_unreadable_binding_stops_the_pass_and_refuses_a_bind(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, marker: bytes
 ) -> None:
     store = LocalObjectStore(tmp_path)
     store.put(ObjectKey.parse("state/orphans/catalog.json"), marker)
-    uow.catalog.enroll()
     uow.commit()
     orphans = _orphans(uow, store)
 
@@ -989,7 +1087,6 @@ def test_s3_orphan_pass_reads_write_times_and_deletes_only_unnamed_staged_bytes(
         assert written is not None and written.tzinfo is not None
         assert store.written_at(ObjectKey.parse("artifacts/verification/gone.json")) is None
         later = OrphanedObjects(store, uow, FixedClock(written + ORPHAN_GRACE + DAY))
-        uow.catalog.enroll()
         uow.commit()
         later.bind()
         assert not store.put_new(ObjectKey.parse("state/orphans/catalog.json"), b"{}")
@@ -1005,13 +1102,12 @@ def test_a_rebind_replaces_an_unreadable_marker_a_bind_refuses(
 ) -> None:
     store = LocalObjectStore(tmp_path)
     store.put(ObjectKey.parse("state/orphans/catalog.json"), b"{truncated")
-    uow.catalog.enroll()
     uow.commit()
     orphans = _orphans(uow, store)
 
     with pytest.raises(RepositoryError, match="binding is unreadable"):
         orphans.bind()
-    assert orphans.bind(rebind=True) == uow.catalog.identity()
+    assert orphans.bind(rebind=True) == uow.store_identity()
     assert orphans.sweep(apply=False).bound
 
 
@@ -1023,7 +1119,6 @@ def test_a_failed_takeover_is_never_logged_as_done(
             raise RepositoryError("store unavailable")
 
     _marker(LocalObjectStore(tmp_path), uuid4())
-    uow.catalog.enroll()
     uow.commit()
     with caplog.at_level(logging.WARNING), pytest.raises(RepositoryError):
         _orphans(uow, Refusing(tmp_path)).bind(rebind=True)
@@ -1055,9 +1150,8 @@ def test_an_apply_pass_stops_when_the_store_is_taken_over_mid_pass(
 def test_a_marker_rewritten_between_its_reads_is_read_again_or_refused(
     uow: SqlTraustUnitOfWork, tmp_path: Path, changes: int
 ) -> None:
-    uow.catalog.enroll()
     uow.commit()
-    identity = uow.catalog.identity()
+    identity = uow.store_identity()
     _marker(LocalObjectStore(tmp_path), identity)
     left = [changes]
 
@@ -1080,7 +1174,6 @@ def test_a_fresh_local_store_binds_before_its_first_upload(
     uow: SqlTraustUnitOfWork, tmp_path: Path
 ) -> None:
     root = tmp_path / "never-written"
-    uow.catalog.enroll()
     uow.commit()
     orphans = _orphans(uow, LocalObjectStore(root))
 
@@ -1089,7 +1182,7 @@ def test_a_fresh_local_store_binds_before_its_first_upload(
     # rather than report no orphans, and never creates the store
     assert (counted.stopped, counted.bound) == ("RepositoryError", False)
     assert not root.exists()
-    assert orphans.bind() == uow.catalog.identity()
+    assert orphans.bind() == uow.store_identity()
 
 
 def test_local_create_only_reports_only_a_taken_key_as_lost(
@@ -1151,7 +1244,6 @@ def test_a_rebind_never_overwrites_a_marker_it_could_not_read(
             return super().put(key, data)
 
     _marker(LocalObjectStore(tmp_path), uuid4())
-    uow.catalog.enroll()
     uow.commit()
 
     with pytest.raises(RepositoryError, match="read denied"):
@@ -1164,7 +1256,6 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
 ) -> None:
     store = LocalObjectStore(tmp_path)
     _marker(store, uuid4())
-    uow.catalog.enroll()
     uow.commit()
     stat = Path.stat
 

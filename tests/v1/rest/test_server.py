@@ -267,6 +267,33 @@ def test_sweep_orphans_binds_then_deletes_an_old_orphan_from_the_configured_stor
     assert not orphan.exists()
 
 
+def test_sweep_orphans_refuses_a_copy_of_the_database_against_the_same_store(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A `cp` of the SQLite file pointed at the same artifacts folder is a new database: it
+    neither deletes nor binds, and the original still sweeps."""
+    config, orphan = _orphan_in(tmp_path)
+    server.main(["--config", str(config), "sweep", "--orphans", "--bind"])
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    shutil.copyfile(tmp_path / "traust.db", copy / "traust.db")
+    copied = copy / "traust.yaml"
+    copied.write_text(
+        f"home: {copy}\nidentity:\n  trust_local: true\n"
+        f"artifacts:\n  path: {tmp_path / 'artifacts'}\n"
+    )
+    assert Context(Config.from_file(copied)).config.artifacts_path() == orphan.parents[2]
+
+    for argv in (["--apply"], ["--bind"], ["--bind", "--apply"]):
+        with pytest.raises(SystemExit, match=r"orphan sweep refused: the store is (bound|not)"):
+            server.main(["--config", str(copied), "sweep", "--orphans", *argv])
+    assert orphan.exists()
+
+    server.main(["--config", str(config), "sweep", "--orphans", "--apply"])
+    assert "1 deleted" in capsys.readouterr().out
+    assert not orphan.exists()
+
+
 @pytest.mark.parametrize(
     ("argv", "error"),
     [
@@ -303,112 +330,6 @@ def test_sweep_orphans_reports_a_store_that_fails_to_open_by_its_reason_alone(
     )
     assert isinstance(raised.value.__cause__, ConfigError)
     assert "backend detail" not in capsys.readouterr().err
-
-
-def test_db_upgrade_apply_enrolls_a_current_store_a_logical_restore_left_without_identity(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    config = local(tmp_path)
-    _identity_left_out(config)
-
-    with pytest.raises(SystemExit) as exit_code:
-        server.main(["--config", str(config), "db", "upgrade"])
-    assert exit_code.value.code == 1
-    assert "no identity" in capsys.readouterr().out
-
-    with pytest.raises(SystemExit) as exit_code:
-        server.main(["--config", str(config), "db", "upgrade", "--apply"])
-    assert exit_code.value.code == 0
-    assert "enrolled the catalog identity" in capsys.readouterr().out
-    assert Context(Config.from_file(config)).catalog_identity() is not None
-
-
-def _identity_left_out(config: Path) -> None:
-    """The store's catalog as a logical restore that left its row out has it: empty, guarded."""
-    from traust_core.v1 import contracts
-    from traust_core.v1.repositories.sql import Dialect
-
-    engine = Context(Config.from_file(config)).database
-    shipped = contracts.shipped_db_upgrades(Dialect.SQLITE)
-    [script] = [u for u in shipped if u.name.endswith("_catalog_identity")]
-    with engine.begin() as connection:
-        connection.exec_driver_sql("DROP TABLE catalog")
-        for statement in script.statements:
-            connection.exec_driver_sql(statement)
-    engine.dispose()
-
-
-def test_db_upgrade_previews_enrollment_and_the_data_migrations_together(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import sqlalchemy as sa
-
-    config = local(tmp_path)
-    _identity_left_out(config)
-    engine = sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}")  # no open: no enrollment
-    with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "DELETE FROM core_upgrade WHERE name = '0005_artifact_role_backfill'"
-        )
-    engine.dispose()
-
-    with pytest.raises(SystemExit) as exit_code:
-        server.main(["--config", str(config), "db", "upgrade"])
-
-    out = capsys.readouterr().out
-    assert exit_code.value.code == 1
-    assert "no identity" in out and "0005_artifact_role_backfill" in out
-
-
-@pytest.mark.parametrize("door", ["catalog_identity", "enroll_catalog"])
-def test_db_upgrade_reports_a_denied_catalog_read_or_write_without_its_cause(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    door: str,
-) -> None:
-    from traust_core.v1.errors import RepositoryError
-
-    config = local(tmp_path)
-    _identity_left_out(config)
-
-    def denied(self: Context) -> None:
-        try:
-            raise RuntimeError("driver detail: permission denied for table catalog")
-        except RuntimeError as e:
-            raise RepositoryError("SqlCatalogRepository: database operation failed") from e
-
-    monkeypatch.setattr(Context, door, denied)
-
-    with pytest.raises(SystemExit) as exit_code:
-        server.main(["--config", str(config), "db", "upgrade", "--apply"])
-
-    err = capsys.readouterr().err
-    assert exit_code.value.code == 1
-    assert "db upgrade refused: SqlCatalogRepository" in err and "driver detail" not in err
-
-
-def test_db_upgrade_reports_a_failed_enrollment_commit_without_claiming_it(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import sqlalchemy as sa
-
-    config = local(tmp_path)
-    _identity_left_out(config)
-
-    def dropped(self: object) -> None:
-        raise sa.exc.OperationalError("COMMIT", {}, Exception("driver detail: connection lost"))
-
-    monkeypatch.setattr(SqlTraustUnitOfWork, "commit", dropped)
-
-    with pytest.raises(SystemExit) as exit_code:
-        server.main(["--config", str(config), "db", "upgrade", "--apply"])
-
-    captured = capsys.readouterr()
-    assert exit_code.value.code == 1
-    assert "db upgrade refused: the catalog identity could not be enrolled" in captured.err
-    assert "driver detail" not in captured.err
-    assert "enrolled the catalog identity" not in captured.out
 
 
 def test_db_upgrade_plans_reports_and_exits_by_state(
@@ -592,7 +513,7 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
 
     code, out = run(["--config", str(config), "db", "upgrade", "--apply", "--allow-destructive"])
     assert code == 0
-    assert "applied 6 upgrade(s)" in out  # 0009 and the five scripts after it
+    assert "applied 5 upgrade(s)" in out  # 0009 and the four scripts after it
     assert "0009_artifact_role" in out
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
     assert "role" in {c["name"] for c in probe.get_columns("artifact")}
@@ -654,7 +575,6 @@ def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
     out = capsys.readouterr().out
     assert "on the channel: 0 script(s) stamped as applied (verified): nothing" in out
     assert (
-        "applied 6 upgrade(s): 0009_artifact_role, 0010_artifact_role_report, "
-        "0011_finding_package, 0012_advisory_append_only, 0013_decision_rebaseline_move, "
-        "0014_catalog_identity"
+        "applied 5 upgrade(s): 0009_artifact_role, 0010_artifact_role_report, "
+        "0011_finding_package, 0012_advisory_append_only, 0013_decision_rebaseline_move"
     ) in out

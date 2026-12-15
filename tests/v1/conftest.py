@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -253,6 +254,94 @@ def _postgres_copy() -> Generator[Engine]:
         admin.dispose()
 
 
+@contextmanager
+def _postgres_database(template: str) -> Generator[Engine]:
+    """A new database on the test cluster, copied from `template`; dropped afterwards."""
+    name = f"traust_copy_{uuid4().hex[:12]}"
+    admin = _pg_admin()
+    with admin.connect() as conn:
+        conn.exec_driver_sql(f'CREATE DATABASE {name} TEMPLATE "{template}"')
+    eng = create_database_engine(sa.make_url(PG_URL).set(database=name))
+    try:
+        yield eng
+    finally:
+        eng.dispose()
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        admin.dispose()
+
+
+@contextmanager
+def postgres_clone(engine: Engine) -> Generator[Engine]:
+    """`engine`'s database cloned with CREATE DATABASE ... TEMPLATE: every byte of it, within
+    the same cluster. Its pooled connections close first (a template must be idle)."""
+    engine.dispose()
+    with _postgres_database(sa.make_url(engine.url).database or "") as clone:
+        yield clone
+
+
+def _major(version: str) -> int:
+    """`pg_dump (PostgreSQL) 18.7 (Homebrew)` -> 18; 0 when the output names no version."""
+    found = re.search(r"\(PostgreSQL\) (\d+)", version)
+    return int(found.group(1)) if found else 0
+
+
+@contextmanager
+def postgres_restore(engine: Engine) -> Generator[Engine]:
+    """`engine`'s database through a plain `pg_dump`, restored by `psql` into a new database:
+    every row, as an operator's logical restore makes it. Skipped without a pg_dump at least
+    as new as the server (pg_dump refuses an older client)."""
+    tools = [shutil.which("pg_dump"), shutil.which("psql")]
+    with engine.connect() as conn:
+        server = int(conn.exec_driver_sql("SHOW server_version_num").scalar_one()) // 10000
+    if not all(tools):
+        pytest.skip("pg_dump and psql are not installed")
+    dump, psql = cast(list[str], tools)
+    client = _major(subprocess.run([dump, "--version"], capture_output=True, text=True).stdout)
+    if client < server:
+        pytest.skip(f"pg_dump {client} cannot dump a PostgreSQL {server} server")
+
+    def plain(eng: Engine) -> str:
+        return eng.url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+    with _postgres_database("template0") as restored:
+        dumped = subprocess.run(
+            [dump, "--no-owner", "--no-privileges", f"--dbname={plain(engine)}"],
+            capture_output=True,
+        )
+        loaded = subprocess.run(
+            [psql, "-q", "-X", "-v", "ON_ERROR_STOP=1", f"--dbname={plain(restored)}"],
+            # a newer pg_dump sets a parameter an older server lacks; nothing else differs
+            input=re.sub(rb"(?m)^SET transaction_timeout = 0;$", b"", dumped.stdout),
+            capture_output=True,
+        )
+        for step in (dumped, loaded):
+            if step.returncode:
+                pytest.fail(f"{Path(step.args[0]).name}: {step.stderr.decode(errors='replace')}")
+        yield restored
+
+
+@contextmanager
+def postgres_role_without(engine: Engine, function: str) -> Generator[Engine]:
+    """`engine`'s database as an ordinary login role that may not execute `function` (EXECUTE
+    revoked from PUBLIC in this database alone): a managed platform's restricted role."""
+    role = f"traust_denied_{uuid4().hex[:12]}"
+    password = uuid4().hex
+    admin = _pg_admin()
+    with admin.connect() as conn:
+        conn.exec_driver_sql(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC")
+    denied = create_database_engine(engine.url.set(username=role, password=password))
+    try:
+        yield denied
+    finally:
+        denied.dispose()
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP ROLE IF EXISTS {role}")
+        admin.dispose()
+
+
 def pytest_sessionfinish(session: pytest.Session) -> None:
     if _scratch.cache_info().currsize:
         shutil.rmtree(_scratch(), ignore_errors=True)
@@ -307,21 +396,9 @@ def lift_append_only_guards(connection: sa.Connection, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
-def drop_since_catalog_identity(connection: sa.Connection) -> None:
-    """A store back to its shape before contracts 0014: no catalog (its triggers go with the
-    table; on PostgreSQL, its id function too)."""
-    if connection.dialect.name == "sqlite":
-        connection.exec_driver_sql("DROP TABLE catalog")
-        return
-    connection.exec_driver_sql("DROP TABLE traust.catalog")
-    connection.exec_driver_sql("DROP FUNCTION traust.catalog_generated_id()")
-
-
 def drop_since_rebaseline_move(connection: sa.Connection) -> None:
-    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): 0014's
-    catalog goes first, then its decision guards, the move columns, and 0007's guard comes
-    back."""
-    drop_since_catalog_identity(connection)
+    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): its
+    decision guards, the move columns, and 0007's guard comes back."""
     for statement in (
         "DROP TRIGGER decision_reject_reused_id",
         "DROP TRIGGER decision_reject_replace",

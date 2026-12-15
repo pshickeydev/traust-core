@@ -7,7 +7,8 @@ never pruned — they are the audit record, not a cadence's snapshot.
 
 A window bounds the bytes some artifact row names. Bytes no row names are what a recording left
 when its transaction rolled back after staging; `OrphanedObjects` removes those once they are
-older than a grace period. Rendered companions, which never get a row, are left alone.
+older than a grace period, only from a store bound to this database's engine identity
+(`repositories.sql.store_identity`). Rendered companions, which never get a row, are left alone.
 """
 
 from __future__ import annotations
@@ -47,7 +48,8 @@ _CURSOR = "state/retention/{kind}.json"  # where a kind's pass resumes, in the s
 ORPHAN_GRACE = timedelta(days=7)
 _ARTIFACTS = "artifacts"
 _ORPHAN_BATCH = 50  # keys deleted per hold of the bytes lock: writers wait at most one batch
-_CATALOG = "state/orphans/catalog.json"  # the catalog the store's orphans are judged against
+# The database the store's orphans are judged against: {"identity": "<store_identity>"}
+_CATALOG = "state/orphans/catalog.json"
 
 
 class Pruned(Dto):
@@ -229,13 +231,13 @@ class ArtifactRetention:
 
 
 class UnreadableBinding(RepositoryError):
-    """The store's marker was read but names no catalog identity: only a deliberate --rebind
+    """The store's marker was read but names no database identity: only a deliberate --rebind
     replaces it (a failed or racing read never is)."""
 
 
 class Orphans(Dto):
     """One orphan pass: artifact objects listed, unnamed bytes past the grace period (deleted
-    when applied), unnamed bytes still inside it, whether the store is bound to this catalog's
+    when applied), unnamed bytes still inside it, whether the store is bound to this database's
     identity, and the failure that ended the pass."""
 
     listed: int = 0
@@ -253,51 +255,48 @@ class Orphans(Dto):
 class OrphanedObjects:
     """Delete the staged artifact bytes no row names once they are past `ORPHAN_GRACE`: what a
     recording left when its transaction rolled back after staging. Deleting needs the store
-    bound to this catalog's identity (`bind`), and each batch holds the bytes lock writers of
-    new rows take shared, so a row is never admitted for bytes this pass removed."""
+    bound to this database's engine identity (`bind`; `repositories.sql.store_identity`, which
+    a restored, cloned or copied database never shares), and each batch holds the bytes lock
+    writers of new rows take shared, so a row is never admitted for bytes this pass removed."""
 
     def __init__(self, objects: ObjectStore, uow: AssessmentsUnitOfWork, clock: Clock) -> None:
         self._objects = objects
         self._rows = ArtifactLane(uow)
         self._clock = clock
 
-    def bind(self, *, rebind: bool = False) -> UUID:
-        """Bind the store to this catalog's identity: an operator's call, made once. The marker
-        is created only where none is, so racing binds never both win. A store bound to another
-        identity (or whose marker is unreadable) is re-bound only with `rebind`: a maintenance
-        handoff, made after the former catalog's sweeps have stopped."""
+    def bind(self, *, rebind: bool = False) -> str:
+        """Bind the store to this database's identity: an operator's call, made once. The
+        marker is created only where none is, so racing binds never both win. A store bound to
+        another identity (or whose marker is unreadable) is re-bound only with `rebind`: a
+        maintenance handoff, made after the former database's sweeps have stopped. Refused
+        when the identity can't be read whole."""
         self._rows.require_durable()
-        catalog_id = self._rows.catalog()
-        if catalog_id is None:
-            raise ConfigError(
-                "this catalog has no identity yet: enroll it with `traust-server db upgrade "
-                "--apply` first"
-            )
+        identity = self._rows.identity()
         if not isinstance(self._objects, CreateOnly):
             raise ConfigError("the object store cannot create a key only where none is")
         marker = ObjectKey.parse(_CATALOG)
-        payload = json.dumps({"catalog_id": str(catalog_id)}).encode()
+        payload = json.dumps({"identity": identity}).encode()
         try:
-            bound_id = self._bound_to()
+            bound = self._bound_to()
         except UnreadableBinding:
             if not rebind:
                 raise
             self._objects.put(marker, payload)
-            log.warning("orphan store re-bound to catalog %s over an unreadable marker", catalog_id)
-            return catalog_id
-        if bound_id == catalog_id:
-            return catalog_id
-        if bound_id is not None and not rebind:
+            log.warning("orphan store re-bound to catalog %s over an unreadable marker", identity)
+            return identity
+        if bound == identity:
+            return identity
+        if bound is not None and not rebind:
             raise ConfigError(
-                f"the store is bound to catalog {bound_id}, not {catalog_id}: stop that catalog's "
+                f"the store is bound to catalog {bound}, not {identity}: stop that catalog's "
                 "sweeps, then re-bind deliberately (--rebind) only if this catalog now owns it"
             )
-        if bound_id is not None:
+        if bound is not None:
             self._objects.put(marker, payload)
-            log.warning("orphan store re-bound from catalog %s to %s", bound_id, catalog_id)
-        elif not self._objects.put_new(marker, payload) and self._bound_to() != catalog_id:
+            log.warning("orphan store re-bound from catalog %s to %s", bound, identity)
+        elif not self._objects.put_new(marker, payload) and self._bound_to() != identity:
             raise ConfigError("another catalog bound the store first")
-        return catalog_id
+        return identity
 
     def sweep(self, *, apply: bool) -> Orphans:
         """Count the orphans; delete them only when `apply` and the store is bound here."""
@@ -310,8 +309,14 @@ class OrphanedObjects:
         cutoff = self._clock.now() - ORPHAN_GRACE
         try:
             self._objects.ready()
-            catalog_id = self._rows.catalog()
-            bound = catalog_id is not None and self._bound_to() == catalog_id
+            try:
+                identity: str | None = self._rows.identity()
+            except ConfigError as e:
+                if apply:
+                    raise
+                log.warning("orphan sweep counts only, the store can't be bound: %s", e)
+                identity = None
+            bound = identity is not None and self._bound_to() == identity
             if apply and not bound:
                 raise ConfigError(
                     "the store is not bound to this catalog's identity: run the pass with --bind "
@@ -328,10 +333,10 @@ class OrphanedObjects:
                     batch.append(key)
                 if len(batch) == _ORPHAN_BATCH:
                     self._collect(
-                        self._objects, batch, cutoff, tally, apply=apply, catalog_id=catalog_id
+                        self._objects, batch, cutoff, tally, apply=apply, identity=identity
                     )
                     batch = []
-            self._collect(self._objects, batch, cutoff, tally, apply=apply, catalog_id=catalog_id)
+            self._collect(self._objects, batch, cutoff, tally, apply=apply, identity=identity)
         except (RepositoryError, ValidationError) as e:
             log.warning("orphan sweep stopped after %d deleted: %s", tally["deleted"], e)
             stopped = type(e).__name__
@@ -354,14 +359,14 @@ class OrphanedObjects:
         tally: Counter[str],
         *,
         apply: bool,
-        catalog_id: UUID | None,
+        identity: str | None,
     ) -> None:
         if not batch:
             return
         # Counting deletes nothing, so it never holds writers back with the lock.
         guard = self._rows.bytes_exclusive() if apply else nullcontext(self._rows.named_among)
         with guard as named:
-            if apply and self._bound_to() != catalog_id:
+            if apply and self._bound_to() != identity:
                 # a takeover since the pass began: this catalog no longer judges the store
                 raise RepositoryError("the store was re-bound to another catalog during the pass")
             # Under the lock no new row can be admitted: those committed since the pass read
@@ -385,7 +390,7 @@ class OrphanedObjects:
                 except ValidationError:
                     continue  # a key that resolves outside the store is never touched
 
-    def _bound_to(self) -> UUID | None:
+    def _bound_to(self) -> str | None:
         marker = ObjectKey.parse(_CATALOG)
         if not self._objects.exists(marker):  # a never-written local root holds no marker
             return None
@@ -399,10 +404,10 @@ class OrphanedObjects:
                 if attempt:
                     raise RepositoryError("the store's catalog binding changed while read") from e
         try:
-            catalog_id = json.loads(raw)["catalog_id"]
-            if not isinstance(catalog_id, str):
-                raise TypeError("catalog_id is not a string")
-            return UUID(catalog_id)
+            identity = json.loads(raw)["identity"]
+            if not isinstance(identity, str) or not identity:
+                raise TypeError("identity is not a non-empty string")
+            return identity
         except (ValueError, KeyError, TypeError) as e:
             raise UnreadableBinding("the store's catalog binding is unreadable") from e
 

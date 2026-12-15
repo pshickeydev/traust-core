@@ -258,11 +258,12 @@ class ArtifactLane:
         with self._uow as uow:
             return uow.artifacts.names_among(names)
 
-    def catalog(self) -> UUID | None:
-        """The catalog's committed identity, read on a connection of its own (never a caller's
-        open transaction, which may roll back); None until the store is enrolled."""
+    def identity(self) -> str:
+        """The database engine's identity of this store (`repositories.sql.store_identity`),
+        read on a connection of its own, never in a caller's open transaction (a refused read
+        can't leave it rollback-only); `ConfigError` when it can't be read whole."""
         with self._uow.independent() as uow:
-            return uow.catalog.identity()
+            return uow.store_identity()
 
     def require_durable(self) -> None:
         """Refuse an in-memory store: a scope this pass opened could share, and on release

@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 import sqlalchemy as sa
 
-from tests.v1.conftest import PG_URL, SQL_BACKENDS, contract_db, drop_since_catalog_identity
+from tests.v1.conftest import PG_URL, SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed, apart
 from traust_core.v1 import data_migrations
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
@@ -453,7 +453,6 @@ def test_a_store_carrying_0013s_columns_without_one_of_its_guards_is_refused(
 
     with contract_db(backend, tmp_path) as engine:
         with engine.begin() as conn:
-            drop_since_catalog_identity(conn)  # the store before 0014
             if engine.dialect.name == "sqlite":
                 conn.exec_driver_sql("DROP TRIGGER decision_reject_nonpositive_rowid")
             else:
@@ -473,7 +472,6 @@ def test_a_store_whose_decision_update_guard_is_older_than_0013_is_refused(
 
     with contract_db(backend, tmp_path) as engine:
         with engine.begin() as conn:
-            drop_since_catalog_identity(conn)  # the store before 0014
             if engine.dialect.name == "sqlite":
                 conn.exec_driver_sql("DROP TRIGGER decision_reject_update")
                 conn.exec_driver_sql(
@@ -536,7 +534,6 @@ def test_a_store_without_one_of_0013s_move_columns_is_refused(
     with contract_db(backend, tmp_path) as engine:
         table = "decision" if engine.dialect.name == "sqlite" else "traust.decision"
         with engine.begin() as conn:
-            drop_since_catalog_identity(conn)  # the store before 0014
             conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN {column} TO renamed")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)
@@ -567,7 +564,6 @@ def test_a_postgres_store_with_part_of_0012_and_no_0013_is_refused(tmp_path: Pat
 
     with contract_db("postgres", tmp_path) as engine:
         with engine.begin() as conn:  # the store before 0013, then one 0012 guard dropped
-            drop_since_catalog_identity(conn)  # the store before 0014
             for statement in (
                 "DROP TRIGGER decision_reject_delete ON traust.decision",
                 "DROP TRIGGER decision_reject_mutation ON traust.decision",
@@ -595,7 +591,6 @@ def test_a_sqlite_store_with_part_of_0012_and_no_0013_replays_it(tmp_path: Path)
     assert [u.name for u in plan.remainder] == [
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_catalog_identity",
     ]
 
 
@@ -606,7 +601,6 @@ def test_a_sqlite_store_without_0013s_reused_id_guard_is_refused(tmp_path: Path)
 
     with contract_db("sqlite", tmp_path) as engine:
         with engine.begin() as conn:
-            drop_since_catalog_identity(conn)  # the store before 0014
             conn.exec_driver_sql("DROP TRIGGER decision_reject_reused_id")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)

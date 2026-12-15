@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Self, TypeVar
 from urllib.parse import unquote
@@ -18,7 +19,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 from sqlalchemy.util import asbool
 
-from traust_core.v1.errors import ConflictError, NotFoundError, RepositoryError
+from traust_core.v1.errors import ConfigError, ConflictError, NotFoundError, RepositoryError
 
 _WRITE_INTENT = "traust_write_intent"
 _T = TypeVar("_T")
@@ -219,6 +220,62 @@ def apply_schema(engine: Engine, statements: Iterable[str]) -> None:
 _DEFAULT_LOCKING_VFS = frozenset({"unix", "win32", "win32-longpath"})
 
 
+# Schema-qualified, so no object on a role's search_path can stand in for either value
+_POSTGRES_IDENTITY = sa.text(
+    "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system()), "
+    "(SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())"
+)
+
+
+def store_identity(connection: Connection) -> str:
+    """The database engine's own identity of the store `connection` is open on, an opaque
+    string no row carries, so a copy of the rows never copies it:
+
+    - `postgresql:<system_identifier>:<oid>`: the cluster's `pg_control_system()`
+      identifier and `pg_database.oid` of `current_database()`. A `pg_dump` restore or a
+      `CREATE DATABASE ... TEMPLATE` clone gets a new OID; the OID alone repeats across
+      clusters (a fresh cluster's first database is usually 16384), so it is never used alone.
+    - `sqlite:<st_dev>:<st_ino>:<path>`: the main database file SQLite opened (read through
+      the connection, never from the configured URL), resolved, with its device and inode. A
+      copied or restored file is a new file, so a new identity; a moved one is too.
+
+    Either value unreadable (a role denied it, a managed platform answering NULL) refuses with
+    the reason (`ConfigError`): a partial identity is never returned."""
+    dialect = connection.dialect.name
+    if dialect == "postgresql":
+        try:
+            sysid, oid = connection.execute(_POSTGRES_IDENTITY).one()
+        except SQLAlchemyError as e:
+            reason = str(getattr(e, "orig", None) or type(e).__name__).splitlines()[0]
+            raise ConfigError(
+                "the database's identity (pg_control_system().system_identifier and "
+                f"pg_database.oid) can't be read: {reason}"
+            ) from e
+        if sysid is None or oid is None:
+            raise ConfigError(
+                "the database answered only part of its identity (pg_control_system()."
+                "system_identifier and pg_database.oid), and a partial identity is never used"
+            )
+        return f"postgresql:{sysid}:{oid}"
+    if dialect == "sqlite":
+        try:
+            listed = connection.exec_driver_sql("PRAGMA database_list").all()
+        except SQLAlchemyError as e:
+            raise RepositoryError("the SQLite store's file is unreadable") from e
+        file = next((row[2] for row in listed if row[1] == "main"), "")
+        if not file:
+            raise ConfigError("an in-memory or temporary SQLite store has no identity")
+        try:
+            path = Path(file).resolve(strict=True)
+            found = path.stat()
+        except OSError as e:
+            raise ConfigError(
+                f"the SQLite store's file can't be read for its identity: {e.strerror}"
+            ) from e
+        return f"sqlite:{found.st_dev}:{found.st_ino}:{path}"
+    raise ConfigError(f"a {dialect} store has no identity core can read")
+
+
 class SqlUnitOfWork:
     """Re-entrant shared transaction; a failed nested scope makes it rollback-only."""
 
@@ -345,6 +402,14 @@ class SqlUnitOfWork:
             or bool(set(url.query) - {"uri", "vfs"})
             or url.query.get("vfs", "unix") not in _DEFAULT_LOCKING_VFS
         )
+
+    def store_identity(self) -> str:
+        """The database engine's identity of this store (`store_identity`); a store that isn't
+        plainly durable (`in_memory`) has none."""
+        if self.in_memory():
+            raise ConfigError("an in-memory SQLite store has no identity")
+        with self as uow:
+            return store_identity(uow.connection)
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so

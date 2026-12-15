@@ -9,9 +9,8 @@ from tests.v1.example.repository import SqlTaskUnitOfWork, metadata
 from traust_core.v1 import contracts
 from traust_core.v1.context import Config, Context, StoreState
 from traust_core.v1.context.config import DatabaseConfig
-from traust_core.v1.errors import ConfigError, StoreRefused
+from traust_core.v1.errors import ConfigError
 from traust_core.v1.repositories import ObjectKey
-from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
 
 def _write(tmp_path: Path, text: str) -> Path:
@@ -605,13 +604,12 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
 
     applied = context.apply_db_upgrades(allow_destructive=True)
-    assert [upgrade.name for upgrade in applied][-6:] == [
+    assert [upgrade.name for upgrade in applied][-5:] == [
         "0009_artifact_role",
         "0010_artifact_role_report",
         "0011_finding_package",
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_catalog_identity",
     ]
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
@@ -635,7 +633,6 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
         "0011_finding_package",
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_catalog_identity",
     ]
     assert pending[0].destructive  # the reason is visible before the apply refuses
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
@@ -685,7 +682,6 @@ def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_t
         "0011_finding_package",
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_catalog_identity",
     ]
 
 
@@ -777,7 +773,7 @@ def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_00
     tmp_path: Path,
 ) -> None:
     # 0012 is proved by every guard it installs, the package links' as well as the advisories';
-    # the store is from before 0013, so opening it applies the rest and restores the guard
+    # the store is from before 0013, so opening it applies both and restores the guard
     from tests.v1.conftest import drop_since_rebaseline_move
 
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
@@ -793,7 +789,6 @@ def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_00
     assert [u.name for u in remainder] == [
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_catalog_identity",
     ]
     reopened = Context(Config(home=tmp_path)).database  # opening is the consent
     with reopened.connect() as connection:
@@ -802,55 +797,3 @@ def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_00
         ).scalars()
         assert list(guards) == ["advisory_package_reject_delete"]
     reopened.dispose()
-
-
-def test_a_pre_channel_store_with_the_catalog_but_not_every_guard_is_refused_0014(
-    tmp_path: Path,
-) -> None:
-    """0014 is proved by the catalog table, its key and every guard: a store with the table but
-    a guard missing can't take the script again (its table is there), so it is refused,
-    never stamped as carrying the guard."""
-    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
-    with engine.begin() as connection:
-        connection.exec_driver_sql("DROP TRIGGER catalog_reject_replace")
-        connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
-    engine.dispose()
-
-    with pytest.raises(StoreRefused, match="part of 0014_catalog_identity"):
-        Context(Config(home=tmp_path)).channel_plan()
-
-
-def test_a_pre_channel_store_before_the_catalog_takes_0014_and_its_identity(
-    tmp_path: Path,
-) -> None:
-    from tests.v1.conftest import drop_since_catalog_identity
-
-    engine = Context(Config(home=tmp_path)).database
-    with engine.begin() as connection:
-        drop_since_catalog_identity(connection)
-        connection.exec_driver_sql("DROP TABLE db_upgrade")
-    engine.dispose()
-
-    verified, remainder = Context(Config(home=tmp_path)).channel_plan()
-    assert [u.name for u in verified][-1] == "0013_decision_rebaseline_move"
-    assert [u.name for u in remainder] == ["0014_catalog_identity"]
-    reopened = Context(Config(home=tmp_path))
-    with reopened.unit_of_work(SqlTraustUnitOfWork) as uow:
-        assert uow.catalog.identity() is not None  # opening is the consent, and enrolls
-
-
-def test_a_pre_channel_store_with_only_a_bare_catalog_table_is_refused_0014(
-    tmp_path: Path,
-) -> None:
-    """A table named catalog at all is part of 0014: the script can't run over it."""
-    from tests.v1.conftest import drop_since_catalog_identity
-
-    engine = Context(Config(home=tmp_path)).database
-    with engine.begin() as connection:
-        drop_since_catalog_identity(connection)
-        connection.exec_driver_sql("CREATE TABLE catalog (note TEXT)")
-        connection.exec_driver_sql("DROP TABLE db_upgrade")
-    engine.dispose()
-
-    with pytest.raises(StoreRefused, match="part of 0014_catalog_identity"):
-        Context(Config(home=tmp_path)).channel_plan()

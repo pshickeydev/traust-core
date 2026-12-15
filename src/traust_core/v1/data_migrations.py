@@ -497,28 +497,6 @@ def _some(carries: _Sentinel, inspector: sa.Inspector, postgres_store: bool) -> 
     )
 
 
-def _table(table: str) -> _Sentinel:
-    """The table itself: a store holding it at all carries part of the script that creates it."""
-
-    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
-        return inspector.has_table(table, schema="traust" if postgres else None)
-
-    return carries
-
-
-def _unique(table: str, columns: tuple[str, ...]) -> _Sentinel:
-    """A table's unique key on exactly these columns."""
-
-    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
-        schema = "traust" if postgres else None
-        if not inspector.has_table(table, schema=schema):
-            return False
-        keys = inspector.get_unique_constraints(table, schema=schema)
-        return any(tuple(key["column_names"]) == columns for key in keys)
-
-    return carries
-
-
 _ADVISORY_GUARDS = ("advisory", "advisory_package")
 
 
@@ -574,24 +552,6 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
                 [
                     ("decision", f"decision_reject_{guard}")
                     for guard in ("reused_id", "replace", "rowid_replace", "nonpositive_rowid")
-                ],
-            ),
-        ),
-    ),
-    (
-        "0014_catalog_identity",
-        _every(
-            _table("catalog"),
-            _column("catalog", "singleton"),
-            _unique("catalog", ("singleton",)),
-            _triggers(
-                [
-                    ("catalog", f"catalog_{guard}")
-                    for guard in ("generated_id", "reject_mutation", "reject_truncate")
-                ],
-                [
-                    ("catalog", f"catalog_reject_{guard}")
-                    for guard in ("update", "delete", "replace")
                 ],
             ),
         ),
