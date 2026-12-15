@@ -19,6 +19,7 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from typing import NamedTuple
 from uuid import UUID
 
 from traust_core.v1.errors import (
@@ -48,7 +49,8 @@ _CURSOR = "state/retention/{kind}.json"  # where a kind's pass resumes, in the s
 ORPHAN_GRACE = timedelta(days=7)
 _ARTIFACTS = "artifacts"
 _ORPHAN_BATCH = 50  # keys deleted per hold of the bytes lock: writers wait at most one batch
-# The database the store's orphans are judged against: {"identity": "<store_identity>"}
+# The database the store's orphans are judged against, and the newest artifact row its last
+# apply pass saw: {"identity": "<store_identity>", "seen": "<artifact id>"} ("seen" optional)
 _CATALOG = "state/orphans/catalog.json"
 
 
@@ -237,19 +239,29 @@ class UnreadableBinding(RepositoryError):
 
 class Orphans(Dto):
     """One orphan pass: artifact objects listed, unnamed bytes past the grace period (deleted
-    when applied), unnamed bytes still inside it, whether the store is bound to this database's
-    identity, and the failure that ended the pass."""
+    when applied), unnamed bytes still inside it, and whether the store is bound to this
+    database's identity."""
 
     listed: int = 0
     orphaned: int = 0
     deleted: int = 0
     young: int = 0
     bound: bool = False
-    stopped: str | None = None
 
-    @property
-    def complete(self) -> bool:
-        return self.stopped is None
+
+class IncompletePass(RepositoryError):
+    """A store or database failure ended the orphan pass early. `found` is what it did before
+    (`found.deleted` bytes are gone), `stopped` the failure's type; the cause is chained."""
+
+    def __init__(self, found: Orphans, cause: Exception) -> None:
+        super().__init__(f"the orphan pass stopped after {found.deleted} deleted: {cause}")
+        self.found = found
+        self.stopped = type(cause).__name__
+
+
+class _Binding(NamedTuple):
+    identity: str
+    seen: UUID | None  # the newest artifact row the last apply pass (or the bind) saw
 
 
 class OrphanedObjects:
@@ -268,14 +280,15 @@ class OrphanedObjects:
         """Bind the store to this database's identity: an operator's call, made once. The
         marker is created only where none is, so racing binds never both win. A store bound to
         another identity (or whose marker is unreadable) is re-bound only with `rebind`: a
-        maintenance handoff, made after the former database's sweeps have stopped. Refused
-        when the identity can't be read whole."""
+        maintenance handoff, made after the former database's sweeps have stopped; on a store
+        already bound here it re-records the newest row, once a database restored to an earlier
+        point has had its store reconciled. Refused when the identity can't be read whole."""
         self._rows.require_durable()
         identity = self._rows.identity()
         if not isinstance(self._objects, CreateOnly):
             raise ConfigError("the object store cannot create a key only where none is")
         marker = ObjectKey.parse(_CATALOG)
-        payload = json.dumps({"identity": identity}).encode()
+        payload = _payload(identity, self._rows.newest())
         try:
             bound = self._bound_to()
         except UnreadableBinding:
@@ -284,7 +297,7 @@ class OrphanedObjects:
             self._objects.put(marker, payload)
             log.warning("orphan store re-bound to catalog %s over an unreadable marker", identity)
             return identity
-        if bound == identity:
+        if bound == identity and not rebind:
             return identity
         if bound is not None and not rebind:
             raise ConfigError(
@@ -299,13 +312,14 @@ class OrphanedObjects:
         return identity
 
     def sweep(self, *, apply: bool) -> Orphans:
-        """Count the orphans; delete them only when `apply` and the store is bound here."""
+        """Count the orphans; delete them only when `apply`, the store is bound here and the
+        database still holds the newest row the last apply pass saw. A store or database
+        failure mid-pass raises `IncompletePass`, carrying what the pass did."""
         self._rows.require_durable()
         if not isinstance(self._objects, WriteTimes):
             raise ConfigError("the object store cannot tell when bytes were written")
         tally: Counter[str] = Counter()
         bound = False
-        stopped = None
         cutoff = self._clock.now() - ORPHAN_GRACE
         try:
             self._objects.ready()
@@ -316,15 +330,21 @@ class OrphanedObjects:
                     raise
                 log.warning("orphan sweep counts only, the store can't be bound: %s", e)
                 identity = None
-            bound = identity is not None and self._bound_to() == identity
+            binding = self._binding()
+            bound = identity is not None and binding is not None and binding.identity == identity
             if apply and not bound:
                 raise ConfigError(
                     "the store is not bound to this catalog's identity: run the pass with --bind "
                     "first (a restored or cloned catalog has a new identity and re-binds "
                     "deliberately)"
                 )
-            if apply and isinstance(self._objects, ReclamationCheck):
-                self._objects.check_reclamation()
+            newest = None
+            if apply:
+                assert binding is not None and identity is not None
+                self._require_seen(binding)
+                newest = self._rows.newest()  # committed before every row this pass reads
+                if isinstance(self._objects, ReclamationCheck):
+                    self._objects.check_reclamation()
             named = self._rows.named()
             batch: list[ObjectKey] = []
             for key in self._objects.list(_ARTIFACTS):
@@ -337,10 +357,11 @@ class OrphanedObjects:
                     )
                     batch = []
             self._collect(self._objects, batch, cutoff, tally, apply=apply, identity=identity)
+            if apply and newest is not None and newest != binding.seen:
+                self._record_seen(identity, newest)
         except (RepositoryError, ValidationError) as e:
-            log.warning("orphan sweep stopped after %d deleted: %s", tally["deleted"], e)
-            stopped = type(e).__name__
-        found = Orphans(**tally, bound=bound, stopped=stopped)
+            raise IncompletePass(Orphans(**tally, bound=bound), e) from e
+        found = Orphans(**tally, bound=bound)
         if found.orphaned or found.young:
             log.info(
                 "orphan sweep listed=%d orphaned=%d deleted=%d young=%d",
@@ -364,8 +385,16 @@ class OrphanedObjects:
         if not batch:
             return
         # Counting deletes nothing, so it never holds writers back with the lock.
-        guard = self._rows.bytes_exclusive() if apply else nullcontext(self._rows.named_among)
-        with guard as named:
+        guard = (
+            self._rows.bytes_exclusive()
+            if apply
+            else nullcontext((self._rows.named_among, identity))
+        )
+        with guard as (named, held):
+            if apply and held != identity:
+                # the batch's own connection opened another database (a SQLite file replaced
+                # since the pass read the identity): its rows judge nothing here
+                raise RepositoryError("the database changed during the pass")
             if apply and self._bound_to() != identity:
                 # a takeover since the pass began: this catalog no longer judges the store
                 raise RepositoryError("the store was re-bound to another catalog during the pass")
@@ -390,7 +419,30 @@ class OrphanedObjects:
                 except ValidationError:
                     continue  # a key that resolves outside the store is never touched
 
+    def _require_seen(self, binding: _Binding) -> None:
+        """Artifact rows are append-only: a row the last apply pass saw is gone only when the
+        database went back to an earlier point (a backup restored in place, point-in-time
+        recovery). Bytes its lost rows named look orphaned, so nothing is deleted until the
+        store is reconciled and re-bound."""
+        if binding.seen is not None and not self._rows.holds(binding.seen):
+            raise ConfigError(
+                f"the database no longer holds artifact {binding.seen}, the newest row the "
+                "store's last pass saw: it was restored to an earlier point. Reconcile the "
+                "store, then re-bind deliberately (--rebind)"
+            )
+
+    def _record_seen(self, identity: str, newest: UUID) -> None:
+        """The newest row this pass saw, for the next pass's check; only while the store is
+        still bound here (a takeover since is never undone)."""
+        if self._bound_to() != identity:
+            raise RepositoryError("the store was re-bound to another catalog during the pass")
+        self._objects.put(ObjectKey.parse(_CATALOG), _payload(identity, newest))
+
     def _bound_to(self) -> str | None:
+        binding = self._binding()
+        return None if binding is None else binding.identity
+
+    def _binding(self) -> _Binding | None:
         marker = ObjectKey.parse(_CATALOG)
         if not self._objects.exists(marker):  # a never-written local root holds no marker
             return None
@@ -404,12 +456,20 @@ class OrphanedObjects:
                 if attempt:
                     raise RepositoryError("the store's catalog binding changed while read") from e
         try:
-            identity = json.loads(raw)["identity"]
+            document = json.loads(raw)
+            identity, seen = document["identity"], document.get("seen")
             if not isinstance(identity, str) or not identity:
                 raise TypeError("identity is not a non-empty string")
-            return identity
-        except (ValueError, KeyError, TypeError) as e:
+            if seen is not None and not isinstance(seen, str):
+                raise TypeError("seen is not a string")
+            return _Binding(identity, None if seen is None else UUID(seen))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
             raise UnreadableBinding("the store's catalog binding is unreadable") from e
+
+
+def _payload(identity: str, seen: UUID | None) -> bytes:
+    document = {"identity": identity} | ({} if seen is None else {"seen": str(seen)})
+    return json.dumps(document).encode()
 
 
 def _names(key: ObjectKey) -> set[str]:

@@ -275,12 +275,28 @@ class ArtifactLane:
                 "sweeps one"
             )
 
+    def newest(self) -> UUID | None:
+        """The newest committed artifact row's id (by `created_at`, then id), read on a
+        connection of its own; None while the table is empty."""
+        with self._uow.independent() as uow:
+            return uow.artifacts.newest_id()
+
+    def holds(self, artifact_id: UUID) -> bool:
+        """Whether a committed row has this id, read on a connection of its own."""
+        with self._uow.independent() as uow:
+            try:
+                uow.artifacts.get(artifact_id)
+            except NotFoundError:
+                return False
+            return True
+
     @contextmanager
-    def bytes_exclusive(self) -> Iterator[Callable[[Collection[str]], set[str]]]:
-        """Hold the bytes lock exclusively for one batch; yields which of some names rows name."""
+    def bytes_exclusive(self) -> Iterator[tuple[Callable[[Collection[str]], set[str]], str]]:
+        """Hold the bytes lock exclusively for one batch; yields which of some names rows name,
+        and the identity of the database this batch's connection reads them from."""
         with self._uow.write() as uow:
             uow.artifacts.lock_bytes(exclusive=True)
-            yield uow.artifacts.names_among
+            yield uow.artifacts.names_among, uow.store_identity()
 
 
 class AssessmentLog:

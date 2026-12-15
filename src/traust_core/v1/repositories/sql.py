@@ -227,6 +227,20 @@ _POSTGRES_IDENTITY = sa.text(
 )
 
 
+# The refusals an identity read meets on a restricted or managed server, by SQLSTATE
+_REFUSALS = {"42501": "permission denied", "42883": "no such function", "0A000": "not supported"}
+
+
+def _refusal(error: SQLAlchemyError) -> str:
+    """A bounded reason for a refused read: the driver's SQLSTATE (named when it is a known
+    refusal), else the error's type; never the server's message text."""
+    sqlstate = getattr(getattr(error, "orig", None), "sqlstate", None)
+    if not isinstance(sqlstate, str):
+        return type(error).__name__
+    known = _REFUSALS.get(sqlstate)
+    return f"{known} (SQLSTATE {sqlstate})" if known else f"SQLSTATE {sqlstate}"
+
+
 def store_identity(connection: Connection) -> str:
     """The database engine's own identity of the store `connection` is open on, an opaque
     string no row carries, so a copy of the rows never copies it:
@@ -246,10 +260,9 @@ def store_identity(connection: Connection) -> str:
         try:
             sysid, oid = connection.execute(_POSTGRES_IDENTITY).one()
         except SQLAlchemyError as e:
-            reason = str(getattr(e, "orig", None) or type(e).__name__).splitlines()[0]
             raise ConfigError(
                 "the database's identity (pg_control_system().system_identifier and "
-                f"pg_database.oid) can't be read: {reason}"
+                f"pg_database.oid) can't be read: {_refusal(e)}"
             ) from e
         if sysid is None or oid is None:
             raise ConfigError(

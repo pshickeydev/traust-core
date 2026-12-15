@@ -18,7 +18,9 @@ import sqlalchemy as sa
 
 from tests.v1.conftest import (
     contract_db,
+    libpq_target,
     postgres_clone,
+    postgres_logical_copy,
     postgres_restore,
     postgres_role_without,
 )
@@ -89,9 +91,10 @@ def test_a_postgres_store_is_its_cluster_and_database(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("copy", [postgres_clone, postgres_restore])
+@pytest.mark.parametrize("copy", [postgres_clone, postgres_logical_copy, postgres_restore])
 def test_a_cloned_or_restored_postgres_store_is_a_new_store(tmp_path: Path, copy: object) -> None:
-    """A TEMPLATE clone and a pg_dump restore copy every row, never the database's OID."""
+    """A TEMPLATE clone, a logical copy of the rows and a pg_dump restore carry every row,
+    never the database's OID."""
     with contract_db("postgres", tmp_path) as engine:
         identity = _identity(engine)
         with copy(engine) as copied:  # type: ignore[operator]
@@ -119,3 +122,42 @@ def test_a_postgres_identity_with_either_half_missing_is_refused(row: tuple[obje
     )
     with pytest.raises(ConfigError, match="partial identity"):
         store_identity(cast(sa.Connection, connection))
+
+
+class _Refused(Exception):
+    def __init__(self, sqlstate: str | None) -> None:
+        super().__init__("permission denied for function pg_control_system\nDETAIL: driver text")
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "reason"),
+    [
+        ("42501", "permission denied (SQLSTATE 42501)"),
+        ("0A000", "not supported (SQLSTATE 0A000)"),
+        ("XX000", "SQLSTATE XX000"),
+        (None, "ProgrammingError"),
+    ],
+)
+def test_a_refused_identity_read_names_a_bounded_reason_never_the_drivers_text(
+    sqlstate: str | None, reason: str
+) -> None:
+    def refused(*_: object) -> None:
+        raise sa.exc.ProgrammingError("SELECT", {}, _Refused(sqlstate))
+
+    connection = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"), execute=refused)
+    with pytest.raises(ConfigError) as raised:
+        store_identity(cast(sa.Connection, connection))
+
+    message = str(raised.value)
+    assert message.endswith(f"can't be read: {reason}")
+    assert "driver text" not in message and "pg_control_system\n" not in message
+
+
+def test_a_dump_or_restore_target_carries_its_password_in_the_environment_alone() -> None:
+    url = sa.make_url("postgresql+psycopg://traust:s3cret-test@127.0.0.1:5432/source")
+
+    target, env = libpq_target(url)
+
+    assert "s3cret-test" not in target and target.startswith("postgresql://traust@")
+    assert target.endswith("/source") and env["PGPASSWORD"] == "s3cret-test"

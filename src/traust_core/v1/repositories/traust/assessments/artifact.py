@@ -76,6 +76,10 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         """Those of `names` some row's `uri` or `digest` is."""
         ...
 
+    def newest_id(self) -> UUID | None:
+        """The newest row's id by `created_at`, then id; None while the table is empty."""
+        ...
+
     def lock_bytes(self, *, exclusive: bool) -> None:
         """Writers of new rows hold it shared, the orphan pass exclusive, until the transaction
         ends; on SQLite the caller's write intent is the lock (needs uow.write())."""
@@ -219,6 +223,11 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         stmt = sa.select(c.uri, c.digest).where(sa.or_(c.uri.in_(names), c.digest.in_(names)))
         rows = self._execute(f"names among {len(names)}", stmt)
         return {name for row in rows for name in row} & set(names)
+
+    def newest_id(self) -> UUID | None:
+        c = self.table.c
+        stmt = sa.select(c.id).order_by(c.created_at.desc(), c.id.desc()).limit(1)
+        return self._execute("newest artifact", stmt).scalar_one_or_none()
 
     def lock_bytes(self, *, exclusive: bool) -> None:
         if self._connection.dialect.name == "postgresql":

@@ -286,6 +286,36 @@ def _major(version: str) -> int:
     return int(found.group(1)) if found else 0
 
 
+def libpq_target(url: sa.URL) -> tuple[str, dict[str, str]]:
+    """`url` as a libpq connection string for pg_dump and psql, and their environment: the
+    password travels in `PGPASSWORD`, never on a command line another process can read."""
+    env = dict(os.environ)
+    if url.password is not None:
+        env["PGPASSWORD"] = str(url.password)
+    target = sa.URL.create(  # URL.set(password=None) keeps the password
+        "postgresql", url.username, None, url.host, url.port, url.database, url.query
+    )
+    return target.render_as_string(), env
+
+
+@contextmanager
+def postgres_logical_copy(engine: Engine) -> Generator[Engine]:
+    """`engine`'s rows copied into a new database provisioned from the contracts DDL, with
+    triggers off as a restore loads them: a logical restore with no client tools (CI's server
+    may be newer than any pg_dump on the runner)."""
+    with _postgres_copy() as copied:
+        source = sa.MetaData()
+        source.reflect(engine, schema="traust")
+        with engine.connect() as src, copied.begin() as dst:
+            dst.exec_driver_sql("SET LOCAL session_replication_role = replica")
+            for table in reversed(source.sorted_tables):
+                dst.execute(table.delete())
+            for table in source.sorted_tables:
+                if rows := [dict(row) for row in src.execute(sa.select(table)).mappings()]:
+                    dst.execute(table.insert(), rows)
+        yield copied
+
+
 @contextmanager
 def postgres_restore(engine: Engine) -> Generator[Engine]:
     """`engine`'s database through a plain `pg_dump`, restored by `psql` into a new database:
@@ -301,16 +331,17 @@ def postgres_restore(engine: Engine) -> Generator[Engine]:
     if client < server:
         pytest.skip(f"pg_dump {client} cannot dump a PostgreSQL {server} server")
 
-    def plain(eng: Engine) -> str:
-        return eng.url.set(drivername="postgresql").render_as_string(hide_password=False)
-
     with _postgres_database("template0") as restored:
+        source, env = libpq_target(engine.url)
+        target, _ = libpq_target(restored.url)
         dumped = subprocess.run(
-            [dump, "--no-owner", "--no-privileges", f"--dbname={plain(engine)}"],
+            [dump, "--no-owner", "--no-privileges", f"--dbname={source}"],
             capture_output=True,
+            env=env,
         )
         loaded = subprocess.run(
-            [psql, "-q", "-X", "-v", "ON_ERROR_STOP=1", f"--dbname={plain(restored)}"],
+            [psql, "-q", "-X", "-v", "ON_ERROR_STOP=1", f"--dbname={target}"],
+            env=env,
             # a newer pg_dump sets a parameter an older server lacks; nothing else differs
             input=re.sub(rb"(?m)^SET transaction_timeout = 0;$", b"", dumped.stdout),
             capture_output=True,

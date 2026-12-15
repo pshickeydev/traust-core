@@ -20,7 +20,7 @@ from traust_core.v1.models.operations import WorkerId
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.rest.roles import Role
 from traust_core.v1.services.reports import ReportWorker
-from traust_core.v1.services.retention import ORPHAN_GRACE
+from traust_core.v1.services.retention import ORPHAN_GRACE, IncompletePass, Orphans
 
 _REST_EXTRA = {"fastapi", "starlette", "uvicorn"}
 _UNTRUSTED = "this config does not trust its local issuer: set identity.trust_local: true"
@@ -165,7 +165,8 @@ def _sweep_orphans(config: Config, *, apply: bool, bind: bool, rebind: bool) -> 
     """The one-shot orphan pass: staged artifact bytes no row names, past the grace period.
     It only counts them unless `apply`; `bind` first binds the store to this catalog's
     identity, `rebind` takes it over from another identity. A refusal or a store failure fails
-    the command with its reason, never a traceback."""
+    the command with its reason, never a traceback; a pass a failure ended early also prints
+    what it did before."""
     context = Context(config)
     context.configure_logging()
     try:
@@ -173,17 +174,21 @@ def _sweep_orphans(config: Config, *, apply: bool, bind: bool, rebind: bool) -> 
         if bind or rebind:
             print(f"the store is bound to catalog {orphans.bind(rebind=rebind)}")
         found = orphans.sweep(apply=apply)
+    except IncompletePass as e:
+        print(f"{_orphan_tally(e.found)}, stopped on {e.stopped}")
+        raise SystemExit(1) from e
     except (ConfigError, RepositoryError, ValidationError) as e:
         # a string SystemExit prints only its message; the cause stays for whoever catches it
         raise SystemExit(f"orphan sweep refused: {e}") from e
-    print(
+    print(_orphan_tally(found))
+
+
+def _orphan_tally(found: Orphans) -> str:
+    return (
         f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past "
         f"{ORPHAN_GRACE}, {found.deleted} deleted, {found.young} still inside it"
         + ("" if found.bound else "; the store is not bound to this catalog's identity (--bind)")
-        + ("" if found.complete else f", stopped on {found.stopped}")
     )
-    if not found.complete:
-        raise SystemExit(1)
 
 
 def _rate_card(config_path: Path | None) -> Path | None:

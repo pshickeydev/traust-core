@@ -17,13 +17,14 @@ from pydantic import SecretStr
 from tests.v1.conftest import drop_since_artifact_role
 from tests.v1.repositories.tables.conftest import Seed
 from traust_core.v1.context import Config, Context
-from traust_core.v1.errors import ConfigError
+from traust_core.v1.errors import ConfigError, RepositoryError
 from traust_core.v1.models.identity import Credential
 from traust_core.v1.providers.model_catalog import RegistryModelCatalog
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.rest import server
 from traust_core.v1.services.retention import (
     ArtifactRetention,
+    IncompletePass,
     OrphanedObjects,
     Orphans,
     Pruned,
@@ -195,12 +196,7 @@ def test_sweep_passes_full_through_to_the_pass(
     [
         (["--orphans"], False, Orphans(listed=9, orphaned=2, young=1), None),
         (["--orphans", "--apply"], True, Orphans(listed=9, orphaned=2, deleted=2), None),
-        (
-            ["--orphans", "--apply"],
-            True,
-            Orphans(listed=4, orphaned=1, stopped="RepositoryError"),
-            1,
-        ),
+        (["--orphans", "--apply"], True, Orphans(listed=4, orphaned=1), 1),
     ],
 )
 def test_sweep_orphans_runs_the_orphan_pass_without_a_retention_window(
@@ -216,6 +212,8 @@ def test_sweep_orphans_runs_the_orphan_pass_without_a_retention_window(
 
     def sweep(*, apply: bool) -> Orphans:
         asked.append(apply)
+        if status is not None:  # a failed pass raises, carrying what it did
+            raise IncompletePass(found, RepositoryError("store unavailable"))
         return found
 
     monkeypatch.setattr(
