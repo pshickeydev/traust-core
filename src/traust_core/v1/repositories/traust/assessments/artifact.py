@@ -20,6 +20,8 @@ from traust_core.v1.repositories.tables import (
     uuid_column,
 )
 
+_LOCATING_BATCH = 50  # candidate keys per recheck statement
+
 ARTIFACT = TableSpec(
     TRAUST,
     "artifact",
@@ -70,6 +72,11 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
     def uris(self) -> set[str]:
         """Every row's `uri`: where the bytes rows name live (a key, or an absolute location);
         one read of the whole table."""
+        ...
+
+    def uris_locating(self, keys: Collection[str]) -> set[str]:
+        """The `uri`s that could locate one of `keys`: the key itself, or a location ending in
+        `/<key>`; one read per batch of keys, never the whole table."""
         ...
 
     def list_for_assessment(
@@ -201,6 +208,19 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
     def uris(self) -> set[str]:
         # No DISTINCT, as for uris_kept: the caller builds a set.
         return set(self._execute("every uri", sa.select(self.table.c.uri)).scalars())
+
+    def uris_locating(self, keys: Collection[str]) -> set[str]:
+        found: set[str] = set()
+        ordered = sorted(keys)
+        for start in range(0, len(ordered), _LOCATING_BATCH):
+            batch = ordered[start : start + _LOCATING_BATCH]
+            uri = self.table.c.uri
+            located = sa.or_(
+                uri.in_(batch), *(uri.endswith(f"/{key}", autoescape=True) for key in batch)
+            )
+            rows = self._execute(f"uris locating {len(batch)}", sa.select(uri).where(located))
+            found |= set(rows.scalars())
+        return found
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""

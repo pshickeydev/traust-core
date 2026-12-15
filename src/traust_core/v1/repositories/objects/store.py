@@ -233,14 +233,16 @@ class LocalObjectStore:
 
     def key_at(self, uri: str) -> ObjectKey | None:
         """A `file://` location (no host, or `localhost`) under this store's root, its path
-        decoded as a URI path is."""
-        parts = urlsplit(uri)
-        if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
-            return None
+        decoded as a URI path is and resolved as the root is (the root may be configured
+        through a symlink); a malformed location names nothing."""
         try:
-            relative = Path(unquote(parts.path)).relative_to(self._rooted(missing_ok=True))
+            parts = urlsplit(uri)
+            if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
+                return None
+            located = Path(unquote(parts.path)).resolve()
+            relative = located.relative_to(self._rooted(missing_ok=True))
             return ObjectKey.parse(relative.as_posix())
-        except (ValueError, ValidationError):
+        except (ValueError, ValidationError, OSError, RuntimeError):
             return None
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:

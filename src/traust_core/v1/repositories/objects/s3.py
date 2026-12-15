@@ -173,14 +173,17 @@ class S3ObjectStore:
         return True
 
     def key_at(self, uri: str) -> ObjectKey | None:
-        """An `s3://<this bucket>/<this prefix>…` location, its path decoded as a URI path is."""
-        parts = urlsplit(uri)
-        name = unquote(parts.path).removeprefix("/")
-        if parts.scheme != "s3" or parts.netloc != self._bucket or not name.startswith(self._base):
-            return None
+        """An `s3://<this bucket>/<this prefix>…` location, its path decoded as a URI path is;
+        a malformed location names nothing."""
         try:
+            parts = urlsplit(uri)
+            name = unquote(parts.path).removeprefix("/")
+            if parts.scheme != "s3" or parts.netloc != self._bucket:
+                return None
+            if not name.startswith(self._base):
+                return None
             return ObjectKey.parse(name.removeprefix(self._base))
-        except ValidationError:
+        except (ValueError, ValidationError):
             return None
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:

@@ -103,3 +103,17 @@ def test_uris_are_every_rows_location(uow: SqlTraustUnitOfWork, seed: Seed) -> N
     assert {imported.uri, held.uri} <= uris
     assert imported.digest not in uris  # a digest verifies bytes, it never locates them
     assert "artifacts/repo-liveness/unnamed.json" not in uris
+
+
+def test_uris_locating_reads_only_the_rows_that_could_locate_the_keys(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    by_key = _imported(seed, "artifacts/repo_liveness/one.json")
+    absolute = seed.artifact(
+        assessment_id=None, kind=KIND, digest="a" * 64, uri="file:///srv/artifacts/x/two.json"
+    )
+    _imported(seed, "artifacts/repoXliveness/one.json")  # `_` is never a wildcard
+    asked = ["artifacts/repo_liveness/one.json", "artifacts/x/two.json", "artifacts/x/none.json"]
+
+    assert uow.artifacts.uris_locating(asked) == {by_key.uri, absolute.uri}
+    assert uow.artifacts.uris_locating([]) == set()

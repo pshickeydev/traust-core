@@ -341,7 +341,7 @@ class OrphanedObjects:
                 unnamed[str(key)] = OrphanAge.YOUNG if written > cutoff else OrphanAge.ORPHANED
             if unnamed:
                 # rows are append-only: one committed during the walk names its bytes still
-                _, later = self._rows.identified_uris()
+                _, later = self._rows.identified_uris(among=unnamed)
                 located = _located(later, self._objects)
                 tally.update(age.value for key, age in unnamed.items() if key not in located)
         except (RepositoryError, ValidationError) as e:

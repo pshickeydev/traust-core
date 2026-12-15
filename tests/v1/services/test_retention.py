@@ -740,6 +740,57 @@ def test_an_s3_location_names_its_key_only_in_that_bucket_and_prefix(
         assert later.sweep().orphaned == 1  # `other` is located under another prefix
 
 
+@pytest.mark.parametrize(
+    "uri", ["file://[unclosed/artifacts/x/y.json", "s3://[unclosed/artifacts/x/y.json"]
+)
+def test_a_malformed_location_names_nothing_and_never_stops_the_count(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, uri: str
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    seed.artifact(kind="verification", digest=_hex(2), uri=uri)
+
+    assert _bound(uow, seed, store).sweep().orphaned == 1
+
+
+def test_a_location_through_the_configured_symlinked_root_names_its_key(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """The store is configured through a directory symlink and a row's `file://` location
+    uses that configured path: it still names the key."""
+    real = tmp_path / "real"
+    real.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+    store = LocalObjectStore(linked)
+    key = ObjectKey.parse(f"artifacts/verification/{_hex(1)}.json")
+    _age(real, store.put(key, b"{}").key, OLD)
+    seed.artifact(kind="verification", digest=_hex(1), uri=f"file://{linked}/{key}")
+
+    assert _bound(uow, seed, store).sweep().orphaned == 0
+
+
+def test_the_recheck_reads_only_the_candidates_rows(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole table is read once per count; the recheck after the walk reads only the rows
+    that could locate its candidates."""
+    store = LocalObjectStore(tmp_path)
+    _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    orphans = _bound(uow, seed, store)
+    whole = type(uow.artifacts).uris
+    reads: list[str] = []
+
+    def counted(self: object) -> set[str]:
+        reads.append("whole table")
+        return whole(self)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(type(uow.artifacts), "uris", counted)
+
+    assert orphans.sweep().orphaned == 1
+    assert reads == ["whole table"]
+
+
 def test_an_unbound_store_is_counted_and_reported_unbound(
     uow: SqlTraustUnitOfWork, tmp_path: Path
 ) -> None:
