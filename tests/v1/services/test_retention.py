@@ -989,6 +989,71 @@ def test_a_restore_after_the_pass_began_stops_the_batch(
     assert store.exists(key)
 
 
+def test_a_restore_that_loses_a_newer_passs_witness_stops_an_older_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An overlapping pass moved the witness on; a restore then keeps the witness this pass
+    started with but loses the newer one. The batch checks the witness the marker holds now."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    database = tmp_path / "contract.db"
+    with contract_db("sqlite", tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
+        _insert(engine, "artifacts/verification/one.json", _hex(2))
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).sweep(apply=True)  # the witness: the first row
+        key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+        engine.dispose()
+        shutil.copyfile(database, tmp_path / "backup.db")
+        older = _orphans(SqlTraustUnitOfWork(engine), store)
+        named = older._rows.named
+
+        def a_newer_pass_then_a_restore() -> set[str]:
+            _insert(engine, str(key), _hex(1))  # only this row names the bytes
+            _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)  # witness moves on
+            engine.dispose()
+            shutil.copyfile(tmp_path / "backup.db", database)  # keeps the first row only
+            return named()
+
+        monkeypatch.setattr(older._rows, "named", a_newer_pass_then_a_restore)
+        with pytest.raises(IncompletePass, match="earlier point"):
+            older.sweep(apply=True)
+    assert store.exists(key)
+
+
+def test_a_restore_before_the_witness_is_recorded_is_never_masked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restore after the last batch: recording the witness rechecks the one the marker
+    holds, instead of overwriting it with a row from the restored database."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    database = tmp_path / "contract.db"
+    with contract_db("sqlite", tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
+        _insert(engine, "artifacts/verification/one.json", _hex(1))
+        engine.dispose()
+        shutil.copyfile(database, tmp_path / "backup.db")
+        _insert(engine, "artifacts/verification/two.json", _hex(2))
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).sweep(apply=True)
+        witness = _seen(store)
+        orphans = _orphans(SqlTraustUnitOfWork(engine), store)
+        exclusive = orphans._rows.bytes_exclusive
+
+        def restored_then_locked(identity: str) -> AbstractContextManager[object]:
+            engine.dispose()
+            shutil.copyfile(tmp_path / "backup.db", database)  # loses the witness
+            return exclusive(identity)
+
+        monkeypatch.setattr(orphans._rows, "bytes_exclusive", restored_then_locked)
+        with pytest.raises(IncompletePass, match="earlier point"):
+            orphans.sweep(apply=True)
+    assert _seen(store) == witness
+
+
 def test_an_apply_pass_inside_an_open_write_refuses_and_records_nothing(tmp_path: Path) -> None:
     """A pass run inside a caller's uncommitted write would read rows that may roll back:
     the apply refuses before it reads or records anything."""

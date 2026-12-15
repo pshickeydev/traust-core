@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import warnings
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -304,19 +305,44 @@ def libpq_target(url: sa.URL) -> tuple[str, dict[str, str]]:
 
 @contextmanager
 def postgres_logical_copy(engine: Engine) -> Generator[Engine]:
-    """`engine`'s rows copied into a new database provisioned from the contracts DDL, with
-    triggers off as a restore loads them: a logical restore with no client tools (CI's server
-    may be newer than any pg_dump on the runner)."""
+    """`engine`'s rows, every schema's, inserted into a new database provisioned from the
+    contracts DDL: a logical restore with no client tools (CI's server may be newer than any
+    pg_dump on the runner). Rows the provisioning already wrote (the channel's stamps) are
+    kept, never written twice, so no trigger needs lifting and no setting a database owner
+    may lack is asked for."""
+    # reflected with only pg_catalog on the search path, so every foreign key names its
+    # table's schema (a role named like a schema would otherwise see it unqualified)
+    plain = sa.create_engine(engine.url, connect_args={"options": "-c search_path=pg_catalog"})
+    source = sa.MetaData()
+    for schema in sa.inspect(plain).get_schema_names():
+        if schema != "information_schema" and not schema.startswith("pg_"):
+            source.reflect(plain, schema=schema)
     with _postgres_copy() as copied:
-        source = sa.MetaData()
-        source.reflect(engine, schema="traust")
-        with engine.connect() as src, copied.begin() as dst:
-            dst.exec_driver_sql("SET LOCAL session_replication_role = replica")
-            for table in reversed(source.sorted_tables):
-                dst.execute(table.delete())
-            for table in source.sorted_tables:
-                if rows := [dict(row) for row in src.execute(sa.select(table)).mappings()]:
-                    dst.execute(table.insert(), rows)
+        with plain.connect() as src, copied.begin() as dst:
+            pending: list[tuple[sa.Table, dict[str, Any]]] = []
+            with warnings.catch_warnings():  # the schema's foreign keys form cycles
+                warnings.simplefilter("ignore", sa.exc.SAWarning)
+                tables = source.sorted_tables
+            for table in tables:
+                key = list(table.primary_key.columns) or list(table.columns)
+                held = {tuple(row) for row in dst.execute(sa.select(*key))}
+                pending += [
+                    (table, dict(row))
+                    for row in src.execute(sa.select(table)).mappings()
+                    if tuple(row[column.name] for column in key) not in held
+                ]
+            while pending:  # a row whose parent is still pending waits for a later round
+                waiting = []
+                for table, row in pending:
+                    try:
+                        with dst.begin_nested():
+                            dst.execute(table.insert(), [row])
+                    except sa.exc.IntegrityError:
+                        waiting.append((table, row))
+                if len(waiting) == len(pending):
+                    raise AssertionError(f"rows no order can insert: {waiting[:3]}")
+                pending = waiting
+        plain.dispose()
         yield copied
 
 

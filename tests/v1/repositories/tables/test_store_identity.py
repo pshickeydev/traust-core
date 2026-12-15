@@ -20,6 +20,7 @@ from tests.v1.conftest import (
     contract_db,
     libpq_target,
     postgres_clone,
+    postgres_logical_copy,
     postgres_restore,
     postgres_role_without,
 )
@@ -123,6 +124,35 @@ def test_no_operator_on_the_search_path_can_pick_another_databases_oid(tmp_path:
 
 
 @pytest.mark.integration
+def test_a_logical_copy_carries_every_schemas_rows_with_no_privileged_setting(
+    tmp_path: Path,
+) -> None:
+    """The restore case's fallback copies what a dump would (the operations and ledger rows
+    too) and asks for nothing a database owner may lack (`session_replication_role`)."""
+    issued: list[str] = []
+
+    def record(_conn: object, _cursor: object, sql: str, *_: object) -> None:
+        issued.append(sql)
+
+    with contract_db("postgres", tmp_path) as engine:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO traust_ops.run_batch (kind, period) VALUES ('scan', '2026-12')"
+            )
+        sa.event.listen(sa.Engine, "before_cursor_execute", record)
+        try:
+            with postgres_logical_copy(engine) as copied, copied.connect() as connection:
+                batches = connection.exec_driver_sql(
+                    "SELECT kind, period FROM traust_ops.run_batch"
+                ).all()
+        finally:
+            sa.event.remove(sa.Engine, "before_cursor_execute", record)
+
+    assert [tuple(row) for row in batches] == [("scan", "2026-12")]
+    assert not any("session_replication_role" in sql for sql in issued)
+
+
+@pytest.mark.integration
 def test_a_role_that_cannot_read_the_system_identifier_is_refused(tmp_path: Path) -> None:
     with (
         contract_db("postgres", tmp_path) as engine,
@@ -180,3 +210,18 @@ def test_a_dump_or_restore_target_carries_its_password_in_the_environment_alone(
 
     assert "s3cret-test" not in target and target.startswith("postgresql://traust@")
     assert target.endswith("/source") and env["PGPASSWORD"] == "s3cret-test"
+
+
+def test_a_relative_sqlite_path_has_no_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative path names whatever file the working directory holds when a connection
+    opens, so the store it names can change under a running process."""
+    monkeypatch.chdir(tmp_path)
+    for url in ("sqlite:///relative.db", "sqlite:///file:relative.db?uri=true"):
+        relative = create_database_engine(url)
+        try:
+            with pytest.raises(ConfigError, match="relative"):
+                _identity(relative)
+        finally:
+            relative.dispose()

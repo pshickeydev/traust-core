@@ -333,7 +333,6 @@ class OrphanedObjects:
                 identity = None
             binding = self._binding()
             bound = identity is not None and binding is not None and binding.identity == identity
-            seen = None if binding is None else binding.seen
             if apply and not bound:
                 raise ConfigError(
                     "the store is not bound to this catalog's identity: run the pass with --bind "
@@ -360,12 +359,9 @@ class OrphanedObjects:
                         tally,
                         apply=apply,
                         identity=identity,
-                        seen=seen,
                     )
                     batch = []
-            self._collect(
-                self._objects, batch, cutoff, tally, apply=apply, identity=identity, seen=seen
-            )
+            self._collect(self._objects, batch, cutoff, tally, apply=apply, identity=identity)
             if apply:
                 assert identity is not None
                 self._record_seen(identity)
@@ -391,7 +387,6 @@ class OrphanedObjects:
         *,
         apply: bool,
         identity: str | None,
-        seen: UUID | None,
     ) -> None:
         if not batch:
             return
@@ -402,13 +397,9 @@ class OrphanedObjects:
             else nullcontext(HeldBytes(self._rows.named_among, lambda: None, lambda _: True))
         )
         with guard as held:
-            if apply and seen is not None and not held.holds(seen):
-                # restored to before the witness since the pass checked it: on the connection
-                # that decides what goes, the rows lost with it judge nothing
-                raise RepositoryError("the database was restored to an earlier point mid-pass")
-            if apply and self._bound_to() != identity:
-                # a takeover since the pass began: this catalog no longer judges the store
-                raise RepositoryError("the store was re-bound to another catalog during the pass")
+            if apply:
+                assert identity is not None
+                self._still_bound(held, identity)
             # Under the lock no new row can be admitted: those committed since the pass read
             # every uri are seen here, and a writer that comes after finds its bytes gone.
             taken = held.named_among([name for key in batch for name in _names(key)])
@@ -442,15 +433,25 @@ class OrphanedObjects:
                 "Reconcile the store, then re-bind deliberately (--rebind)"
             )
 
+    def _still_bound(self, held: HeldBytes, identity: str) -> _Binding:
+        """Under the bytes lock, the marker as it is now: still bound here (a takeover since
+        means this catalog no longer judges the store), and its witness, which an overlapping
+        pass may have moved on, still held on the connection that decides what goes (a
+        restore since the pass began lost it, and the rows lost with it judge nothing)."""
+        binding = self._binding()
+        if binding is None or binding.identity != identity:
+            raise RepositoryError("the store was re-bound to another catalog during the pass")
+        if binding.seen is not None and not held.holds(binding.seen):
+            raise RepositoryError("the database was restored to an earlier point mid-pass")
+        return binding
+
     def _record_seen(self, identity: str) -> None:
         """Record the last committed row for the next pass's check, under the bytes lock: on
         SQLite writers take turns there, so overlapping passes each record the row committed
         last when they write, and the witness never moves back. Only while the store is still
         bound here (a takeover since is never undone); nothing on PostgreSQL."""
         with self._rows.bytes_exclusive(identity) as held:
-            binding = self._binding()
-            if binding is None or binding.identity != identity:
-                raise RepositoryError("the store was re-bound to another catalog during the pass")
+            binding = self._still_bound(held, identity)
             seen = held.last_written()
             if seen is not None and seen != binding.seen:
                 self._objects.put(ObjectKey.parse(_CATALOG), _payload(identity, seen))

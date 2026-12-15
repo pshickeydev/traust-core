@@ -287,6 +287,20 @@ def store_identity(connection: Connection) -> str:
     raise ConfigError(f"a {dialect} store has no identity core can read")
 
 
+def _relative_sqlite(url: sa.URL) -> bool:
+    """Whether a SQLite URL's filename is relative, so resolved against the working directory
+    each time a connection opens (read as `in_memory` reads it; its forms are refused there)."""
+    if url.get_backend_name() != "sqlite":
+        return False
+    path = url.database or ""
+    if asbool(url.query.get("uri", False)):
+        path = path.removeprefix("file:")
+        if path.startswith("//"):  # file://authority/path: the path is absolute
+            return False
+        path = unquote(path)
+    return not Path(path).is_absolute()
+
+
 def _file_identity(file: str) -> str:
     """`sqlite:<st_dev>:<st_ino>:<path>` of the file `file` names now, resolved."""
     try:
@@ -435,6 +449,11 @@ class SqlUnitOfWork:
         plainly durable (`in_memory`) has none."""
         if self.in_memory():
             raise ConfigError("an in-memory SQLite store has no identity")
+        if _relative_sqlite(self._engine.url):
+            raise ConfigError(
+                "a relative SQLite path has no identity: it names whatever file the working "
+                "directory holds when a connection opens; configure an absolute path"
+            )
         with self as uow:
             return store_identity(uow.connection)
 
