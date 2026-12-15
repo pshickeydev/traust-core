@@ -1133,10 +1133,16 @@ class ContainerFindingsView:
             )
             for occurrence in self._findings.occurrences(assessment_id=run.id):
                 occurrences[occurrence.finding_id].append(occurrence)
-        views = self._findings.all(
-            FindingFilter(repository_id=ref.repository_id, as_of=filter.as_of)
-        )
+        # the views and the stored build's statements, read at one build: a view's vendor
+        # scopes show only what matched, so each image re-selects from the build itself
+        with self._findings.shared():
+            views = self._findings.all(
+                FindingFilter(repository_id=ref.repository_id, as_of=filter.as_of)
+            )
+            named = {a for v in views if (a := v.finding.advisory_id)}
+            authority = self._findings.authority(named)
         categories = set(filter.categories)
+        packages = self._findings.packages([v.finding for v in views if v.finding.advisory_id])
         rows = []
         for view in views:
             finding_id = view.finding.id
@@ -1149,13 +1155,14 @@ class ContainerFindingsView:
             latest = held[-1]
             assert latest.id is not None
             # the same authority statements, selected against this image's report
-            authority = [s.stated() for s in view.cvss.authority_scores] if view.cvss else []
+            advisory_id = view.finding.advisory_id
             picked = selection(
-                authority,
+                authority.get(advisory_id, ()) if advisory_id is not None else (),
                 latest.cvss_vector,
                 latest.cvss_score,
                 reported=True,
                 document=f"occurrence:{latest.id}",
+                package=packages.get(finding_id),
             )
             advisory = view.finding.advisory_id is not None
             label = self._rating.severity_label(
