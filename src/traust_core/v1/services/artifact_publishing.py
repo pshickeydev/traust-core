@@ -17,6 +17,7 @@ from traust_core.v1.errors import (
     Issue,
     NotFoundError,
     RemovedSecretError,
+    RepositoryError,
     ValidationError,
 )
 from traust_core.v1.models.analysis_results import ResultKind
@@ -237,12 +238,16 @@ class ArtifactLane:
     def identified_uris(self) -> tuple[str | None, set[str]]:
         """This store's identity and every row's uri, read together on one scope of their own
         (`identified`: on SQLite a new connection on the file the path names, so the rows come
-        from the database the identity names), never in a caller's open transaction. The
-        identity is None, the rows read all the same, when it can't be read whole."""
+        from the database the identity names), never in a caller's open transaction. When a
+        server refuses only its identity (PostgreSQL), the identity is None and its rows read
+        all the same; a SQLite file without one is a `RepositoryError`, never a read through a
+        pooled connection that may hold a removed file."""
         try:
             with self._uow.identified() as (uow, identity):
                 return identity, uow.artifacts.uris()
         except ConfigError as e:
+            if self._uow.file_backed():
+                raise RepositoryError(f"the store's rows can't be tied to its file: {e}") from e
             log.warning("orphan count runs unbound, the store can't be bound: %s", e)
         with self._uow.independent() as uow:
             return None, uow.artifacts.uris()

@@ -323,8 +323,9 @@ def _file_identity(file: str) -> str:
     try:
         path = Path(file).resolve(strict=True)
         found = path.stat()
-    except OSError as e:
-        raise RepositoryError(f"the SQLite store's file is gone or unreadable: {e.strerror}") from e
+    except (OSError, RuntimeError) as e:  # 3.11/3.12 raise RuntimeError for a symlink loop
+        reason = e.strerror if isinstance(e, OSError) else "a symlink loop"
+        raise RepositoryError(f"the SQLite store's file is gone or unreadable: {reason}") from e
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in str(path)):
         raise ConfigError("a SQLite store whose path holds a control character has no identity")
     return f"sqlite:{found.st_dev}:{found.st_ino}:{path}"
@@ -502,6 +503,10 @@ class SqlUnitOfWork:
                 raise RepositoryError("the database changed while it was read")
         finally:
             engine.dispose()
+
+    def file_backed(self) -> bool:
+        """Whether the store is a SQLite file (no server answers for its identity)."""
+        return self._engine.url.get_backend_name() == "sqlite"
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so

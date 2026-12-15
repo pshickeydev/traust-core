@@ -301,3 +301,23 @@ def test_the_identity_is_the_file_the_engines_own_connections_open(tmp_path: Pat
             pass
     finally:
         engine.dispose()
+
+
+def test_a_symlink_loop_at_the_path_is_a_store_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.11 and 3.12 raise RuntimeError for a symlink loop in a strict resolve, 3.13
+    OSError: either is a store failure, never a traceback."""
+    from traust_core.v1.errors import RepositoryError
+
+    with contract_db("sqlite", tmp_path) as engine:
+        resolve = Path.resolve
+
+        def looped(self: Path, strict: bool = False) -> Path:
+            if strict and self.name == "contract.db":
+                raise RuntimeError(f"Symlink loop from {str(self)!r}")
+            return resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", looped)
+        with pytest.raises(RepositoryError, match="gone or unreadable"):
+            _identity(engine)

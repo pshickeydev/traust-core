@@ -20,6 +20,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from enum import StrEnum
 from uuid import UUID
 
 from traust_core.v1.errors import (
@@ -238,6 +239,13 @@ class UnreadableBinding(RepositoryError):
     replaces it (a failed or racing read never is)."""
 
 
+class OrphanAge(StrEnum):
+    """How old unnamed staged bytes are; each is a tally `Orphans` reports."""
+
+    ORPHANED = "orphaned"  # past ORPHAN_GRACE
+    YOUNG = "young"  # inside it: an upload may still be publishing
+
+
 class Orphans(Dto):
     """One orphan count: artifact objects listed, staged bytes no row names past the grace
     period, those still inside it, and whether the store is bound to this database's
@@ -319,7 +327,7 @@ class OrphanedObjects:
             identity, uris = self._rows.identified_uris()
             bound = identity is not None and self._bound_to() == identity
             named = _located(uris, self._objects)
-            unnamed: dict[str, str] = {}  # key -> "orphaned" or "young"
+            unnamed: dict[str, OrphanAge] = {}
             for key in self._objects.list(_ARTIFACTS):
                 tally["listed"] += 1
                 if not staged_key(str(key)) or str(key) in named:
@@ -330,12 +338,12 @@ class OrphanedObjects:
                     continue  # a key that resolves outside the store is never touched
                 if written is None:
                     continue
-                unnamed[str(key)] = "young" if written > cutoff else "orphaned"
+                unnamed[str(key)] = OrphanAge.YOUNG if written > cutoff else OrphanAge.ORPHANED
             if unnamed:
                 # rows are append-only: one committed during the walk names its bytes still
                 _, later = self._rows.identified_uris()
                 located = _located(later, self._objects)
-                tally.update(age for key, age in unnamed.items() if key not in located)
+                tally.update(age.value for key, age in unnamed.items() if key not in located)
         except (RepositoryError, ValidationError) as e:
             raise IncompletePass(Orphans(**tally, bound=bound), e) from e
         found = Orphans(**tally, bound=bound)

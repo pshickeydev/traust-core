@@ -60,6 +60,7 @@ from traust_core.v1.services.retention import (
     ArtifactRetention,
     IncompletePass,
     OrphanedObjects,
+    Orphans,
 )
 
 engine, uow, seed = table_fixtures.engine, table_fixtures.uow, table_fixtures.seed
@@ -752,6 +753,15 @@ def test_an_unbound_store_is_counted_and_reported_unbound(
     assert store.exists(orphan)
 
 
+def test_every_age_class_is_a_tally_the_count_reports() -> None:
+    """The ages unnamed bytes are counted under are a closed set, each one a field of the
+    result, so a count can never land under a name the result drops."""
+    from traust_core.v1.services.retention import OrphanAge
+
+    assert {age.value for age in OrphanAge} == {"orphaned", "young"}
+    assert {age.value for age in OrphanAge} <= set(Orphans.model_fields)
+
+
 def test_the_orphan_pass_has_no_way_to_delete() -> None:
     """This release counts orphans only: deleting them is a follow-up."""
     import inspect
@@ -925,9 +935,14 @@ def test_an_unreadable_identity_refuses_a_bind_but_still_counts(
 
     with pytest.raises(ConfigError, match="permission denied"):
         orphans.bind()
-    counted = orphans.sweep()
-
-    assert (counted.orphaned, counted.bound) == (1, False)
+    if uow.connection.dialect.name == "sqlite":
+        # no server answers for a SQLite file: without its identity the rows read could be a
+        # removed file's (a pooled connection outlives it), so the count stops instead
+        with pytest.raises(IncompletePass, match="permission denied"):
+            orphans.sweep()
+    else:  # the server refused only the identity; its rows are the database's own
+        counted = orphans.sweep()
+        assert (counted.orphaned, counted.bound) == (1, False)
     assert store.exists(orphan)
 
 
