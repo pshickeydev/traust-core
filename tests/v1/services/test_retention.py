@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
@@ -902,31 +903,108 @@ def test_a_postgres_pass_records_no_witness(tmp_path: Path) -> None:
     assert _seen(store) is None
 
 
-def test_a_sweep_on_a_connection_to_a_replaced_file_never_deletes(tmp_path: Path) -> None:
-    """A pooled connection still open on the file a replacement unlinked: the path names the
-    replacement, so its identity matches a deliberate re-bind, while the connection reads the
-    old rows. The batch proves its lock holds the path's file before trusting them."""
+def _stale_pool(tmp_path: Path, engine: Engine, store: LocalObjectStore, key: ObjectKey) -> Path:
+    """`engine` keeps one pooled connection on its file, then a replacement naming `key` (which
+    the old file doesn't) takes the path; the store is re-bound to the path's identity."""
+    database = tmp_path / "contract.db"
+    engine.dispose()
+    shutil.copyfile(database, tmp_path / "replacement.db")
+    replacement = create_database_engine(f"sqlite:///{tmp_path / 'replacement.db'}")
+    try:
+        _insert(replacement, str(key), _hex(1))
+    finally:
+        replacement.dispose()
+    with engine.connect() as connection:  # one pooled connection, on the old file
+        connection.exec_driver_sql("SELECT 1")
+    (tmp_path / "replacement.db").replace(database)
+    with SqlTraustUnitOfWork(engine) as uow:
+        _orphans(uow, store).bind(rebind=True)  # the path's identity: the replacement's
+    return database
+
+
+def test_a_sweep_never_judges_by_a_pooled_connection_to_a_replaced_file(tmp_path: Path) -> None:
+    """A pooled connection still open on the file a replacement unlinked reads the old rows
+    while the path (so the identity) names the replacement. Each batch opens its own
+    connection, on the file the path names, and checks it is the identity the pass bound."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    with contract_db("sqlite", tmp_path) as engine:
+        _stale_pool(tmp_path, engine, store, key)
+        found = _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
+    assert (found.orphaned, found.deleted) == (0, 0)  # the replacement names the bytes
+    assert store.exists(key)
+
+
+def test_another_writers_lock_never_stands_in_for_the_batch_holding_the_file(
+    tmp_path: Path,
+) -> None:
+    """An unrelated writer holds the replacement's write lock while the pooled connection
+    holds the old file: the batch waits for the path's own lock, and gives up, deleting
+    nothing."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    with contract_db("sqlite", tmp_path) as engine:
+        database = _stale_pool(tmp_path, engine, store, key)
+        writer = sqlite3.connect(database, timeout=0, isolation_level=None)
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(IncompletePass):
+                _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+    assert store.exists(key)
+
+
+def test_a_restore_after_the_pass_began_stops_the_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backup restored into the same file after the pass checked the witness: the batch
+    rechecks it on the connection that decides what to delete."""
     root = tmp_path / "objects"
     store = LocalObjectStore(root)
     database = tmp_path / "contract.db"
     key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
     with contract_db("sqlite", tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
         engine.dispose()
-        shutil.copyfile(database, tmp_path / "replacement.db")
-        replacement = create_database_engine(f"sqlite:///{tmp_path / 'replacement.db'}")
-        try:
-            _insert(replacement, str(key), _hex(1))  # only the replacement names the bytes
-        finally:
-            replacement.dispose()
-        with engine.connect() as connection:  # one pooled connection, on the old file
-            connection.exec_driver_sql("SELECT 1")
-        (tmp_path / "replacement.db").replace(database)
-
+        shutil.copyfile(database, tmp_path / "backup.db")
+        _insert(engine, str(key), _hex(1))
+        with SqlTraustUnitOfWork(engine) as uow:
+            assert _orphans(uow, store).sweep(apply=True).deleted == 0  # records the row
         orphans = _orphans(SqlTraustUnitOfWork(engine), store)
-        orphans.bind(rebind=True)  # the path's identity: the replacement's
-        with pytest.raises(IncompletePass, match="replaced"):
+        named = orphans._rows.named
+
+        def restored_then_read() -> set[str]:
+            engine.dispose()
+            shutil.copyfile(tmp_path / "backup.db", database)  # in place: the same inode
+            return named()
+
+        monkeypatch.setattr(orphans._rows, "named", restored_then_read)
+        with pytest.raises(IncompletePass, match="earlier point"):
             orphans.sweep(apply=True)
     assert store.exists(key)
+
+
+def test_an_apply_pass_inside_an_open_write_refuses_and_records_nothing(tmp_path: Path) -> None:
+    """A pass run inside a caller's uncommitted write would read rows that may roll back:
+    the apply refuses before it reads or records anything."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    with contract_db("sqlite", tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
+        with SqlTraustUnitOfWork(engine) as uow:
+            Seed(uow).artifact(kind="verification", digest=_hex(1), uri="artifacts/x/1.json")
+            with pytest.raises(ConfigError, match="open write"):
+                _orphans(uow, store).sweep(apply=True)
+            uow.rollback()
+        assert _seen(store) is None
+        with SqlTraustUnitOfWork(engine) as uow:
+            assert _orphans(uow, store).sweep(apply=True).deleted == 0  # never disabled
 
 
 def test_a_sqlite_file_restored_in_place_is_refused_until_rebound(tmp_path: Path) -> None:
@@ -1050,6 +1128,7 @@ def test_the_binding_holds_however_many_rows_the_catalog_gains(
     orphans = _bound(uow, seed, store)
     for n in range(3):
         seed.artifact(kind="verification", digest=_hex(100 + n), uri=f"artifacts/x/{n}.json")
+    uow.commit()
 
     assert orphans.sweep(apply=True).bound
     assert orphans.bind() == uow.store_identity()
@@ -1110,6 +1189,7 @@ def test_a_row_committed_after_the_pass_read_every_uri_keeps_its_bytes(
     def then_published() -> set[str]:
         seen = named()
         seed.artifact(kind="verification", digest=_hex(1), uri=str(late))
+        uow.commit()  # another writer's row, committed before the batch takes the lock
         return seen
 
     monkeypatch.setattr(orphans._rows, "named", then_published)

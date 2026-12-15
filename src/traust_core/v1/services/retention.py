@@ -333,6 +333,7 @@ class OrphanedObjects:
                 identity = None
             binding = self._binding()
             bound = identity is not None and binding is not None and binding.identity == identity
+            seen = None if binding is None else binding.seen
             if apply and not bound:
                 raise ConfigError(
                     "the store is not bound to this catalog's identity: run the pass with --bind "
@@ -341,6 +342,7 @@ class OrphanedObjects:
                 )
             if apply:
                 assert binding is not None
+                self._rows.require_no_open_write()
                 self._require_seen(binding)
                 if isinstance(self._objects, ReclamationCheck):
                     self._objects.check_reclamation()
@@ -352,10 +354,18 @@ class OrphanedObjects:
                     batch.append(key)
                 if len(batch) == _ORPHAN_BATCH:
                     self._collect(
-                        self._objects, batch, cutoff, tally, apply=apply, identity=identity
+                        self._objects,
+                        batch,
+                        cutoff,
+                        tally,
+                        apply=apply,
+                        identity=identity,
+                        seen=seen,
                     )
                     batch = []
-            self._collect(self._objects, batch, cutoff, tally, apply=apply, identity=identity)
+            self._collect(
+                self._objects, batch, cutoff, tally, apply=apply, identity=identity, seen=seen
+            )
             if apply:
                 assert identity is not None
                 self._record_seen(identity)
@@ -381,20 +391,21 @@ class OrphanedObjects:
         *,
         apply: bool,
         identity: str | None,
+        seen: UUID | None,
     ) -> None:
         if not batch:
             return
         # Counting deletes nothing, so it never holds writers back with the lock.
         guard = (
-            self._rows.bytes_exclusive()
-            if apply
-            else nullcontext(HeldBytes(self._rows.named_among, identity or "", lambda: None))
+            self._rows.bytes_exclusive(identity)
+            if apply and identity is not None
+            else nullcontext(HeldBytes(self._rows.named_among, lambda: None, lambda _: True))
         )
         with guard as held:
-            if apply and held.identity != identity:
-                # the batch's own connection opened another database (a SQLite file replaced
-                # since the pass read the identity): its rows judge nothing here
-                raise RepositoryError("the database changed during the pass")
+            if apply and seen is not None and not held.holds(seen):
+                # restored to before the witness since the pass checked it: on the connection
+                # that decides what goes, the rows lost with it judge nothing
+                raise RepositoryError("the database was restored to an earlier point mid-pass")
             if apply and self._bound_to() != identity:
                 # a takeover since the pass began: this catalog no longer judges the store
                 raise RepositoryError("the store was re-bound to another catalog during the pass")
@@ -436,9 +447,7 @@ class OrphanedObjects:
         SQLite writers take turns there, so overlapping passes each record the row committed
         last when they write, and the witness never moves back. Only while the store is still
         bound here (a takeover since is never undone); nothing on PostgreSQL."""
-        with self._rows.bytes_exclusive() as held:
-            if held.identity != identity:
-                raise RepositoryError("the database changed during the pass")
+        with self._rows.bytes_exclusive(identity) as held:
             binding = self._binding()
             if binding is None or binding.identity != identity:
                 raise RepositoryError("the store was re-bound to another catalog during the pass")

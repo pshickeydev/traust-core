@@ -223,13 +223,21 @@ def stored_bytes(objects: ObjectStore, row: Artifact) -> bytes:
     return objects.read(ObjectKey.parse(row.uri), row.digest)
 
 
+def _holds(uow: AssessmentsUnitOfWork, artifact_id: UUID) -> bool:
+    try:
+        uow.artifacts.get(artifact_id)
+    except NotFoundError:
+        return False
+    return True
+
+
 class HeldBytes(NamedTuple):
-    """What a holder of the bytes lock reads: which of some names rows name, the identity of
-    the database those rows come from, and its last committed row (`last_written_id`)."""
+    """What a holder of the bytes lock reads, on the connection holding it: which of some
+    names rows name, the last committed row (`last_written_id`), and whether a row exists."""
 
     named_among: Callable[[Collection[str]], set[str]]
-    identity: str
     last_written: Callable[[], UUID | None]
+    holds: Callable[[UUID], bool]
 
 
 class ArtifactLane:
@@ -269,9 +277,9 @@ class ArtifactLane:
 
     def identity(self) -> str:
         """The database engine's identity of this store (`repositories.sql.store_identity`),
-        read on a connection of its own, never in a caller's open transaction (a refused read
-        can't leave it rollback-only); `ConfigError` when it can't be read whole."""
-        with self._uow.independent() as uow:
+        read on a `fresh` connection of its own, never in a caller's open transaction (a
+        refused read can't leave it rollback-only); `ConfigError` when it can't be read whole."""
+        with self._uow.fresh() as uow:
             return uow.store_identity()
 
     def require_durable(self) -> None:
@@ -286,28 +294,34 @@ class ArtifactLane:
 
     def last_written(self) -> UUID | None:
         """The last committed artifact row's id on SQLite (`last_written_id`), read on a
-        connection of its own; None on PostgreSQL or while the table is empty."""
-        with self._uow.independent() as uow:
+        `fresh` connection of its own; None on PostgreSQL or while the table is empty."""
+        with self._uow.fresh() as uow:
             return uow.artifacts.last_written_id()
 
     def holds(self, artifact_id: UUID) -> bool:
-        """Whether a committed row has this id, read on a connection of its own."""
-        with self._uow.independent() as uow:
-            try:
-                uow.artifacts.get(artifact_id)
-            except NotFoundError:
-                return False
-            return True
+        """Whether a committed row has this id, read on a `fresh` connection of its own."""
+        with self._uow.fresh() as uow:
+            return _holds(uow, artifact_id)
+
+    def require_no_open_write(self) -> None:
+        """Refuse inside a caller's uncommitted SQLite write: the pass's own connections would
+        wait on it, and rows read from it may yet roll back."""
+        if self._uow.pending_write():
+            raise ConfigError(
+                "the apply pass runs on its own connections: commit or roll back the open write "
+                "first"
+            )
 
     @contextmanager
-    def bytes_exclusive(self) -> Iterator[HeldBytes]:
-        """Hold the bytes lock exclusively for one batch: the rows it reads, on the connection
-        holding it, and that connection's database identity, proved under the lock
-        (`locked_identity`)."""
-        with self._uow.write() as uow:
+    def bytes_exclusive(self, identity: str) -> Iterator[HeldBytes]:
+        """Hold the bytes lock exclusively for one batch, on a scope pinned to the store whose
+        identity is `identity` (`pinned`: a `RepositoryError` otherwise); yields its reads."""
+        with self._uow.pinned(identity) as uow:
             uow.artifacts.lock_bytes(exclusive=True)
             yield HeldBytes(
-                uow.artifacts.names_among, uow.locked_identity(), uow.artifacts.last_written_id
+                uow.artifacts.names_among,
+                uow.artifacts.last_written_id,
+                lambda artifact_id: _holds(uow, artifact_id),
             )
 
 

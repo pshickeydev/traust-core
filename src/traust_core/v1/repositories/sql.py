@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -10,14 +9,15 @@ from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self, TypeVar
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.pool import SingletonThreadPool, StaticPool
+from sqlalchemy.pool import NullPool, SingletonThreadPool, StaticPool
 from sqlalchemy.util import asbool
 
 from traust_core.v1.errors import ConfigError, ConflictError, NotFoundError, RepositoryError
@@ -41,10 +41,12 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def create_database_engine(url: str | sa.URL) -> Engine:
+def create_database_engine(url: str | sa.URL, *, pooled: bool = True) -> Engine:
+    """The engine core runs on; `pooled=False` opens a new connection for every checkout."""
     postgres = sa.make_url(url).get_backend_name() == "postgresql"
     engine = sa.create_engine(
         url,
+        **({} if pooled else {"poolclass": NullPool}),
         json_serializer=_compact_json,
         hide_parameters=True,
         # The audit's 1.24 GB sort spill guard (work_mem) and the contract schemas on the
@@ -281,36 +283,24 @@ def store_identity(connection: Connection) -> str:
         file = next((row[2] for row in listed if row[1] == "main"), "")
         if not file:
             raise ConfigError("an in-memory or temporary SQLite store has no identity")
-        try:
-            path = Path(file).resolve(strict=True)
-            found = path.stat()
-        except OSError as e:
-            raise ConfigError(
-                f"the SQLite store's file can't be read for its identity: {e.strerror}"
-            ) from e
-        return f"sqlite:{found.st_dev}:{found.st_ino}:{path}"
+        return _file_identity(file)
     raise ConfigError(f"a {dialect} store has no identity core can read")
 
 
-def _write_locked(path: str) -> bool:
-    """Whether SQLite's write lock on the file at `path` is taken: a probe connection asks for
-    it and must be told busy. Anything else (it gets the lock, or can't open the file) is not
-    proof, and reads as unlocked."""
+def _file_identity(file: str) -> str:
+    """`sqlite:<st_dev>:<st_ino>:<path>` of the file `file` names now, resolved."""
     try:
-        probe = sqlite3.connect(
-            f"file:{quote(path)}?mode=rw", uri=True, timeout=0, isolation_level=None
-        )
-    except sqlite3.Error:
-        return False
-    try:
-        probe.execute("BEGIN IMMEDIATE")
-    except sqlite3.OperationalError as e:
-        return e.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-    else:
-        probe.execute("ROLLBACK")
-        return False
-    finally:
-        probe.close()
+        path = Path(file).resolve(strict=True)
+        found = path.stat()
+    except OSError as e:
+        raise ConfigError(
+            f"the SQLite store's file can't be read for its identity: {e.strerror}"
+        ) from e
+    return f"sqlite:{found.st_dev}:{found.st_ino}:{path}"
+
+
+# Each engine's unpooled twin (`SqlUnitOfWork.fresh`), made once
+_UNPOOLED: WeakKeyDictionary[Engine, Engine] = WeakKeyDictionary()
 
 
 class SqlUnitOfWork:
@@ -448,22 +438,44 @@ class SqlUnitOfWork:
         with self as uow:
             return store_identity(uow.connection)
 
-    def locked_identity(self) -> str:
-        """`store_identity` read under this scope's write lock. On SQLite it also proves the
-        lock holds the file the path names now: a pooled connection can outlive a replacement
-        of its file, and then reads the old rows while the path (so the identity) names the
-        new one. A second connection to the path must find the write lock taken."""
-        identity = self.store_identity()
-        connection = self.connection
-        if connection.dialect.name != "sqlite":
-            return identity
-        if not connection.info.get(_WRITE_INTENT):
-            raise RepositoryError("locked_identity needs the scope's write lock (uow.write())")
-        if not _write_locked(identity.split(":", 3)[3]):
-            raise RepositoryError(
-                "the database file was replaced under this connection: its lock holds another file"
+    def fresh(self) -> SqlUnitOfWork:
+        """A sibling scope whose connection is opened anew for each use, never taken from the
+        pool: on SQLite a pooled connection can outlive a replacement of its file and keep
+        reading the old one, while a new one opens the file the path names now. Elsewhere,
+        `independent()`."""
+        if self._engine.url.get_backend_name() != "sqlite":
+            return self.independent()
+        unpooled = _UNPOOLED.get(self._engine)
+        if unpooled is None:
+            unpooled = _UNPOOLED[self._engine] = create_database_engine(
+                self._engine.url, pooled=False
             )
-        return identity
+        return type(self)(unpooled)
+
+    @contextmanager
+    def pinned(self, identity: str) -> Iterator[Self]:
+        """A write scope on the store whose identity is `identity`, or a `RepositoryError`. On
+        SQLite it is a `fresh` connection, and the path names that file both before it opens
+        and once it holds the write lock, so the connection opened it; on PostgreSQL the
+        identity is the server's own, read on the scope's connection."""
+        if self._engine.url.get_backend_name() != "sqlite":
+            with self.write() as uow:
+                if uow.store_identity() != identity:
+                    raise RepositoryError("the database changed during the pass")
+                yield uow
+            return
+        before = _file_identity(identity.split(":", 3)[3])
+        with self.fresh().write() as uow:
+            if before != identity or uow.store_identity() != identity:
+                raise RepositoryError("the database changed during the pass")
+            yield uow  # type: ignore[misc]
+
+    def pending_write(self) -> bool:
+        """Whether this open scope holds uncommitted SQLite writes (another connection's
+        write would wait on them, and a read of them may yet roll back)."""
+        if self._connection is None or self._connection.dialect.name != "sqlite":
+            return False
+        return bool(self._connection.connection.driver_connection.in_transaction)
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so
