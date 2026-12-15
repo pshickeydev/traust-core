@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -668,6 +668,75 @@ def test_a_matching_digest_elsewhere_never_names_a_staged_key(
     seed.artifact(kind="verification", digest=_hex(1), uri=f"s3://bucket/elsewhere/{_hex(1)}.json")
 
     assert _bound(uow, seed, store).sweep().orphaned == 1
+
+
+def test_bytes_published_during_the_walk_are_not_counted(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """A row committed while the walk runs names bytes the pass already read as unnamed: the
+    candidates are checked against the rows again once the walk is done."""
+    key = ObjectKey.parse(f"artifacts/verification/{_hex(1)}.json")
+
+    class PublishedDuringTheWalk(LocalObjectStore):
+        def list(self, prefix: str = "") -> Iterator[ObjectKey]:
+            for listed in super().list(prefix):
+                if listed == key:
+                    seed.artifact(kind="verification", digest=_hex(1), uri=str(key))
+                    uow.commit()  # a publisher's row, committed mid-walk
+                yield listed
+
+    store = PublishedDuringTheWalk(tmp_path)
+    _age(tmp_path, store.put(key, b"{}").key, OLD)
+
+    found = _bound(uow, seed, store).sweep()
+
+    assert (found.listed, found.orphaned) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("located", "orphaned"),
+    [
+        ("file://{root}/{key}", 0),  # this store's own location for the key
+        ("file://localhost{root}/{key}", 0),
+        ("file://{root}/{encoded}", 0),  # percent-encoded, decoded as a URI path is
+        ("file://{root}/elsewhere/{key}", 1),  # the same key under another root
+        ("s3://bucket/{key}", 1),  # another store altogether
+    ],
+)
+def test_only_this_stores_own_location_names_a_staged_key(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, located: str, orphaned: int
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    uri = located.format(
+        root=tmp_path.resolve(),
+        key=key,
+        encoded=str(key).replace("verification", "verific%61tion"),
+    )
+    seed.artifact(kind="verification", digest=_hex(2), uri=uri)
+
+    assert _bound(uow, seed, store).sweep().orphaned == orphaned
+
+
+def test_an_s3_location_names_its_key_only_in_that_bucket_and_prefix(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="traust")
+        store = S3ObjectStore("traust", client=client, prefix="prod")
+        mine = ObjectKey.parse(f"artifacts/verification/{_hex(1)}.json")
+        other = ObjectKey.parse(f"artifacts/verification/{_hex(2)}.json")
+        for key in (mine, other):
+            store.put(key, b"{}")
+        seed.artifact(kind="verification", digest=_hex(3), uri=f"s3://traust/prod/{mine}")
+        seed.artifact(kind="verification", digest=_hex(4), uri=f"s3://traust/staging/{other}")
+        written = store.written_at(mine)
+        assert written is not None
+        later = OrphanedObjects(store, uow, FixedClock(written + ORPHAN_GRACE + DAY))
+        uow.commit()
+
+        assert later.sweep().orphaned == 1  # `other` is located under another prefix
 
 
 def test_an_unbound_store_is_counted_and_reported_unbound(

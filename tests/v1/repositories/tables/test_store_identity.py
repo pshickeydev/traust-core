@@ -230,3 +230,74 @@ def test_a_relative_sqlite_path_has_no_identity(
                 _identity(relative)
         finally:
             relative.dispose()
+
+
+def test_a_relative_path_is_refused_without_entering_the_callers_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal comes before any scope opens, so a caller's pending write stays
+    committable."""
+    monkeypatch.chdir(tmp_path)
+    relative = create_database_engine("sqlite:///relative.db")
+    try:
+        with SqlTraustUnitOfWork(relative) as uow:
+            uow.connection.exec_driver_sql("CREATE TABLE pending (x INTEGER)")
+            with pytest.raises(ConfigError, match="relative"), uow.identified():
+                pass
+            uow.commit()  # never made rollback-only
+    finally:
+        relative.dispose()
+
+
+def test_a_path_with_a_control_character_has_no_identity(tmp_path: Path) -> None:
+    """A marker never names one (it would be echoed), so the store has none to bind."""
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+    odd = tmp_path / "tab\tname.db"
+    shutil.copyfile(tmp_path / "contract.db", odd)
+    engine = create_database_engine(f"sqlite:///{odd}")
+    try:
+        with pytest.raises(ConfigError, match="control character"):
+            _identity(engine)
+    finally:
+        engine.dispose()
+
+
+def test_a_removed_database_file_stops_the_read_rather_than_falling_back(
+    tmp_path: Path,
+) -> None:
+    """A pooled connection can keep a removed file open: its rows never stand in."""
+    from traust_core.v1.errors import RepositoryError
+    from traust_core.v1.services.artifact_publishing import ArtifactLane
+
+    with contract_db("sqlite", tmp_path) as engine:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")  # pooled, on the file
+        (tmp_path / "contract.db").unlink()
+        with pytest.raises(RepositoryError, match="gone"):
+            ArtifactLane(SqlTraustUnitOfWork(engine)).identified_uris()
+        assert not (tmp_path / "contract.db").exists()  # never recreated empty
+
+
+def test_the_identity_is_the_file_the_engines_own_connections_open(tmp_path: Path) -> None:
+    """An engine whose creator opens another file than its URL names: the identity read never
+    swaps in the URL's file; it refuses."""
+    import sqlite3
+
+    from traust_core.v1.errors import RepositoryError
+
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+    shutil.copyfile(tmp_path / "contract.db", tmp_path / "other.db")
+    other = str(tmp_path / "other.db")
+    engine = sa.create_engine(
+        f"sqlite:///{tmp_path / 'contract.db'}", creator=lambda: sqlite3.connect(other)
+    )
+    try:
+        with (
+            pytest.raises(RepositoryError, match="changed"),
+            SqlTraustUnitOfWork(engine).identified(),
+        ):
+            pass
+    finally:
+        engine.dispose()

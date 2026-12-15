@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Protocol, runtime_checkable
+from urllib.parse import unquote, urlsplit
 
 from traust_core.v1.errors import IntegrityError, NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.integrity import sha256_hex
@@ -77,6 +78,15 @@ class CreateOnly(Protocol):
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
         """Write `data` at `key` unless something is there; whether this call wrote it."""
+        ...
+
+
+@runtime_checkable
+class Locates(Protocol):
+    """Optional: which of this store's keys an absolute location (a row's `uri`) names."""
+
+    def key_at(self, uri: str) -> ObjectKey | None:
+        """The key `uri` locates in this store; None when it names somewhere else."""
         ...
 
 
@@ -220,6 +230,18 @@ class LocalObjectStore:
             return False
         except OSError as e:  # a denied probe is not an absent key
             raise RepositoryError(f"LocalObjectStore: stat {key} failed") from e
+
+    def key_at(self, uri: str) -> ObjectKey | None:
+        """A `file://` location (no host, or `localhost`) under this store's root, its path
+        decoded as a URI path is."""
+        parts = urlsplit(uri)
+        if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
+            return None
+        try:
+            relative = Path(unquote(parts.path)).relative_to(self._rooted(missing_ok=True))
+            return ObjectKey.parse(relative.as_posix())
+        except (ValueError, ValidationError):
+            return None
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
         path = self._path(self._rooted(create=True), key)

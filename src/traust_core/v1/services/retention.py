@@ -34,6 +34,7 @@ from traust_core.v1.models.base import Dto
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.repositories.objects.store import (
     CreateOnly,
+    Locates,
     ObjectKey,
     ObjectStore,
     ReclamationCheck,
@@ -317,7 +318,8 @@ class OrphanedObjects:
             self._objects.ready()
             identity, uris = self._rows.identified_uris()
             bound = identity is not None and self._bound_to() == identity
-            named = _located(uris)
+            named = _located(uris, self._objects)
+            unnamed: dict[str, str] = {}  # key -> "orphaned" or "young"
             for key in self._objects.list(_ARTIFACTS):
                 tally["listed"] += 1
                 if not staged_key(str(key)) or str(key) in named:
@@ -328,7 +330,12 @@ class OrphanedObjects:
                     continue  # a key that resolves outside the store is never touched
                 if written is None:
                     continue
-                tally["young" if written > cutoff else "orphaned"] += 1
+                unnamed[str(key)] = "young" if written > cutoff else "orphaned"
+            if unnamed:
+                # rows are append-only: one committed during the walk names its bytes still
+                _, later = self._rows.identified_uris()
+                located = _located(later, self._objects)
+                tally.update(age for key, age in unnamed.items() if key not in located)
         except (RepositoryError, ValidationError) as e:
             raise IncompletePass(Orphans(**tally, bound=bound), e) from e
         found = Orphans(**tally, bound=bound)
@@ -364,8 +371,11 @@ class OrphanedObjects:
             raise UnreadableBinding("the store's catalog binding is unreadable") from e
 
 
-def _located(uris: set[str]) -> set[str]:
-    """The staged keys rows locate: a uri that is the key itself, or an absolute location
-    (`file://…`, `s3://…`) ending in it (staged keys are three segments). A digest only
+def _located(uris: set[str], objects: ObjectStore) -> set[str]:
+    """The keys rows locate in `objects`: a uri that is the key itself, or an absolute location
+    the store says is its own (`Locates.key_at`: this root, bucket and prefix). A digest only
     verifies the bytes at a row's own location, so it never names a key."""
-    return uris | {"/".join(uri.split("/")[-3:]) for uri in uris if "://" in uri}
+    located = {uri for uri in uris if "://" not in uri}
+    if isinstance(objects, Locates):
+        located |= {str(key) for uri in uris if "://" in uri if (key := objects.key_at(uri))}
+    return located

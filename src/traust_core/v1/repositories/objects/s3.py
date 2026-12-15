@@ -9,6 +9,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import closing
 from datetime import datetime
 from typing import Literal, Protocol, TypedDict
+from urllib.parse import unquote, urlsplit
 
 from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.integrity import sha256_hex
@@ -170,6 +171,17 @@ class S3ObjectStore:
         except BotoCoreError as e:
             raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
         return True
+
+    def key_at(self, uri: str) -> ObjectKey | None:
+        """An `s3://<this bucket>/<this prefix>…` location, its path decoded as a URI path is."""
+        parts = urlsplit(uri)
+        name = unquote(parts.path).removeprefix("/")
+        if parts.scheme != "s3" or parts.netloc != self._bucket or not name.startswith(self._base):
+            return None
+        try:
+            return ObjectKey.parse(name.removeprefix(self._base))
+        except ValidationError:
+            return None
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
         for attempt in range(_CONDITIONAL_TRIES):
