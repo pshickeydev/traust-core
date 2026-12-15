@@ -774,6 +774,42 @@ def test_a_database_file_replaced_under_a_held_batch_deletes_nothing(tmp_path: P
     assert store.exists(key)
 
 
+def test_a_symlink_retargeted_under_a_held_batch_deletes_nothing(tmp_path: Path) -> None:
+    """The configured path is a symlink, retargeted to another database while the batch holds
+    the first (which stays in place): the path is resolved again before each delete."""
+    root = tmp_path / "objects"
+    database = tmp_path / "contract.db"
+    link = tmp_path / "link.db"
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+        shutil.copyfile(database, tmp_path / "other.db")
+        key = _aged(LocalObjectStore(root), root, f"artifacts/verification/{_hex(1)}.json", OLD)
+        other = create_database_engine(f"sqlite:///{tmp_path / 'other.db'}")
+        try:
+            _insert(other, str(key), _hex(1))  # only the other database names the bytes
+        finally:
+            other.dispose()
+    link.symlink_to(database)
+
+    class RetargetedWhileHeld(LocalObjectStore):
+        def written_at(self, key: ObjectKey) -> datetime | None:
+            if link.resolve() == database.resolve():  # the batch holds the first database
+                (tmp_path / "next.db").symlink_to(tmp_path / "other.db")
+                (tmp_path / "next.db").replace(link)  # an atomic retarget
+            return super().written_at(key)
+
+    store = RetargetedWhileHeld(root)
+    linked = create_database_engine(f"sqlite:///{link}")
+    try:
+        with SqlTraustUnitOfWork(linked) as uow:
+            _orphans(uow, store).bind()
+        with pytest.raises(IncompletePass, match="database changed during the pass"):
+            _orphans(SqlTraustUnitOfWork(linked), store).sweep(apply=True)
+    finally:
+        linked.dispose()
+    assert store.exists(key)
+
+
 def test_a_database_file_replaced_mid_pass_stops_the_apply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

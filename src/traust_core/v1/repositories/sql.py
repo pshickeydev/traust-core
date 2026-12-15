@@ -287,20 +287,23 @@ def store_identity(connection: Connection) -> str:
     raise ConfigError(f"a {dialect} store has no identity core can read")
 
 
-def _relative_sqlite(url: sa.URL) -> bool:
-    """Whether a SQLite URL's filename is relative, so resolved against the working directory
-    each time a connection opens (read as `in_memory` reads it; its forms are refused there)."""
-    if url.get_backend_name() != "sqlite":
-        return False
+def _sqlite_filename(url: sa.URL) -> str:
+    """The filename a SQLite URL hands SQLite, as SQLite reads it (the forms `in_memory`
+    refuses aside): decoded only in URI mode and only when it begins with `file:`, any other
+    filename taken literally, percent signs and all."""
     path = url.database or ""
-    # SQLite decodes a filename only in URI mode and only when it begins with `file:`;
-    # any other filename is taken literally, percent signs and all
     if asbool(url.query.get("uri", False)) and path.startswith("file:"):
         path = path.removeprefix("file:")
-        if path.startswith("//"):  # file://authority/path: the path is absolute
-            return False
+        if path.startswith("//"):  # file://authority/path
+            path = "/" + path[2:].partition("/")[2]
         path = unquote(path)
-    return not Path(path).is_absolute()
+    return path
+
+
+def _relative_sqlite(url: sa.URL) -> bool:
+    """Whether a SQLite URL's filename is relative, so resolved against the working directory
+    each time a connection opens."""
+    return url.get_backend_name() == "sqlite" and not Path(_sqlite_filename(url)).is_absolute()
 
 
 def _file_identity(file: str) -> str:
@@ -485,21 +488,22 @@ class SqlUnitOfWork:
                     raise RepositoryError("the database changed during the pass")
                 yield uow
             return
-        before = _file_identity(identity.split(":", 3)[3])
+        before = _file_identity(_sqlite_filename(self._engine.url))
         with self.fresh().write() as uow:
             if before != identity or uow.store_identity() != identity:
                 raise RepositoryError("the database changed during the pass")
             yield uow  # type: ignore[misc]
 
     def pins(self, identity: str) -> bool:
-        """Whether the path still names the SQLite file `identity` names: a write lock holds
-        the opened file, not its directory entry, so a replacement renamed in under a held
-        scope shows only here (checked just before each irreversible step). Always true on
+        """Whether the configured path, resolved again (through any symlink), still names the
+        SQLite file `identity` names: a write lock holds the opened file, not its directory
+        entry, so a replacement renamed in or a symlink retargeted under a held scope shows
+        only here (checked just before each irreversible step). Always true on
         PostgreSQL, whose identity is the server's."""
         if self._engine.url.get_backend_name() != "sqlite":
             return True
         try:
-            return _file_identity(identity.split(":", 3)[3]) == identity
+            return _file_identity(_sqlite_filename(self._engine.url)) == identity
         except ConfigError:
             return False
 
