@@ -67,9 +67,9 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         row (never pruned) and every row published at or after `since`."""
         ...
 
-    def names(self) -> set[str]:
-        """Every row's `uri` and `digest`: the bytes some row names, by key or by content (a
-        row may locate them absolutely); one read of the whole table."""
+    def uris(self) -> set[str]:
+        """Every row's `uri`: where the bytes rows name live (a key, or an absolute location);
+        one read of the whole table."""
         ...
 
     def list_for_assessment(
@@ -198,10 +198,9 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         stmt = sa.select(c.uri).where(c.kind == kind, kept)
         return set(self._execute(f"uris kept for {kind}", stmt).scalars())
 
-    def names(self) -> set[str]:
+    def uris(self) -> set[str]:
         # No DISTINCT, as for uris_kept: the caller builds a set.
-        rows = self._execute("every name", sa.select(self.table.c.uri, self.table.c.digest))
-        return {name for row in rows for name in row}
+        return set(self._execute("every uri", sa.select(self.table.c.uri)).scalars())
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""

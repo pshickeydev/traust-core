@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -11,12 +12,13 @@ from types import TracebackType
 from typing import Any, Self, TypeVar
 from urllib.parse import unquote
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.pool import SingletonThreadPool, StaticPool
+from sqlalchemy.pool import NullPool, SingletonThreadPool, StaticPool
 from sqlalchemy.util import asbool
 
 from traust_core.v1.errors import ConfigError, ConflictError, NotFoundError, RepositoryError
@@ -40,10 +42,12 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def create_database_engine(url: str | sa.URL) -> Engine:
+def create_database_engine(url: str | sa.URL, *, pooled: bool = True) -> Engine:
+    """The engine core runs on; `pooled=False` opens a new connection for every checkout."""
     postgres = sa.make_url(url).get_backend_name() == "postgresql"
     engine = sa.create_engine(
         url,
+        **({} if pooled else {"poolclass": NullPool}),
         json_serializer=_compact_json,
         hide_parameters=True,
         # The audit's 1.24 GB sort spill guard (work_mem) and the contract schemas on the
@@ -297,10 +301,26 @@ def _sqlite_filename(url: sa.URL) -> str:
     return path
 
 
+def _opened_filename(engine: Engine) -> str:
+    """The filename SQLite is handed when `engine` connects, as SQLite reads it: the dialect's
+    own connect argument (SQLAlchemy makes a plain path absolute and collapses `..`, and
+    appends the URL's SQLite options to a `file:` URI), ending where SQLite's filename ends."""
+    (target, *_), params = engine.dialect.create_connect_args(engine.url)
+    target = str(target)
+    if params.get("uri") and target.startswith("file:"):
+        target = "file:" + re.split(r"[?#]", target.removeprefix("file:"), maxsplit=1)[0]
+    query = {"uri": "true"} if params.get("uri") else {}
+    return _sqlite_filename(sa.URL.create("sqlite", database=target, query=query))
+
+
 def _relative_sqlite(url: sa.URL) -> bool:
     """Whether a SQLite URL's filename is relative, so resolved against the working directory
     each time a connection opens."""
     return url.get_backend_name() == "sqlite" and not Path(_sqlite_filename(url)).is_absolute()
+
+
+# Each engine's unpooled twin (`SqlUnitOfWork.identified`), made once
+_UNPOOLED: WeakKeyDictionary[Engine, Engine] = WeakKeyDictionary()
 
 
 def _file_identity(file: str) -> str:
@@ -454,6 +474,36 @@ class SqlUnitOfWork:
             )
         with self as uow:
             return store_identity(uow.connection)
+
+    @contextmanager
+    def identified(self) -> Iterator[tuple[Self, str]]:
+        """A scope of its own and the identity of the store it reads, so what it reads comes
+        from the database that identity names. On PostgreSQL the identity is the server's, read
+        on the scope's connection. On SQLite a pooled connection can outlive a replacement of
+        its file and keep reading the old one, so the scope is a connection opened anew (never
+        from the pool), and the path SQLite is handed names the same file before it opens and
+        after the scope's reads (`RepositoryError` otherwise)."""
+        if self._engine.url.get_backend_name() != "sqlite":
+            with self.independent() as uow:
+                yield uow, uow.store_identity()  # type: ignore[misc]
+            return
+        if self.in_memory() or _relative_sqlite(self._engine.url):
+            with self as uow:
+                yield uow, uow.store_identity()  # refuses: no identity
+            return
+        unpooled = _UNPOOLED.get(self._engine)
+        if unpooled is None:
+            unpooled = _UNPOOLED[self._engine] = create_database_engine(
+                self._engine.url, pooled=False
+            )
+        before = _file_identity(_opened_filename(self._engine))
+        with type(self)(unpooled) as uow:
+            identity = uow.store_identity()
+            if identity != before:
+                raise RepositoryError("the database changed while it was read")
+            yield uow, identity
+        if _file_identity(_opened_filename(self._engine)) != identity:
+            raise RepositoryError("the database changed while it was read")
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so

@@ -646,16 +646,28 @@ def test_staged_bytes_no_row_names_are_counted_once_past_the_grace_period(
     assert all(store.exists(key) for key in (orphan, patch, young, named, *kept))  # counted only
 
 
-def test_bytes_a_row_names_by_digest_from_an_absolute_uri_are_kept(
+def test_bytes_a_row_locates_by_an_absolute_uri_are_kept(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
-    """Contracts let a row locate its bytes absolutely (`file://`, `s3://`); its digest still
-    names the content-addressed key, so the bytes are not an orphan."""
+    """Contracts let a row locate its bytes absolutely (`file://`, `s3://`): a location ending
+    in the staged key still names it, so the bytes are not an orphan."""
     store = LocalObjectStore(tmp_path)
     key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
     seed.artifact(kind="verification", digest=_hex(1), uri=f"file://{tmp_path}/{key}")
 
     assert _bound(uow, seed, store).sweep().orphaned == 0
+
+
+def test_a_matching_digest_elsewhere_never_names_a_staged_key(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """A digest verifies the bytes at a row's own location: identical bytes the row doesn't
+    locate (left here by a rolled-back upload) are still an orphan."""
+    store = LocalObjectStore(tmp_path)
+    _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    seed.artifact(kind="verification", digest=_hex(1), uri=f"s3://bucket/elsewhere/{_hex(1)}.json")
+
+    assert _bound(uow, seed, store).sweep().orphaned == 1
 
 
 def test_an_unbound_store_is_counted_and_reported_unbound(
@@ -779,8 +791,37 @@ def test_a_role_that_cannot_read_the_system_identifier_never_binds(
     assert not store.exists(ObjectKey.parse("state/orphans/catalog.json"))
 
 
+def test_a_count_never_judges_by_a_pooled_connection_to_a_replaced_file(tmp_path: Path) -> None:
+    """A pooled connection still open on the file a replacement unlinked reads the old rows,
+    while the path (so the identity) names the replacement the store is bound to. The count
+    reads the identity and the rows together, on a connection opened on the path's file."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    database = tmp_path / "contract.db"
+    key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+        shutil.copyfile(database, tmp_path / "replacement.db")
+        replacement = create_database_engine(f"sqlite:///{tmp_path / 'replacement.db'}")
+        try:
+            with SqlTraustUnitOfWork(replacement) as uow:  # only the replacement names the bytes
+                Seed(uow).artifact(kind="verification", digest=_hex(1), uri=str(key))
+                uow.commit()
+        finally:
+            replacement.dispose()
+        with engine.connect() as connection:  # one pooled connection, on the old file
+            connection.exec_driver_sql("SELECT 1")
+        (tmp_path / "replacement.db").replace(database)
+        orphans = _orphans(SqlTraustUnitOfWork(engine), store)
+        orphans.bind(rebind=True)  # the path's identity: the replacement's
+
+        found = orphans.sweep()
+
+    assert (found.orphaned, found.bound) == (0, True)
+
+
 def test_racing_binds_never_both_win(uow: SqlTraustUnitOfWork, tmp_path: Path) -> None:
-    rival = uuid4()
+    rival = "postgresql:7301234567890123456:16384"  # another database's identity
 
     class Raced(LocalObjectStore):
         """Another catalog's marker lands between this bind's read and its create."""
@@ -845,7 +886,18 @@ def test_a_store_that_cannot_create_only_is_never_bound(uow: SqlTraustUnitOfWork
 
 
 @pytest.mark.parametrize(
-    "marker", [b'{"identity": 1}', b'{"identity": ""}', b"not json", b'{"catalog_id": "x"}']
+    "marker",
+    [
+        b'{"identity": 1}',
+        b'{"identity": ""}',
+        b"not json",
+        b'{"catalog_id": "x"}',
+        # not an identity core writes: never echoed into a refusal or a log line
+        b'{"identity": "sqlite:1:2:/x\\n[warning] forged"}',
+        b'{"identity": "postgresql:1:2\\u001b[2K"}',
+        b'{"identity": "anything"}',
+        pytest.param(b"[" * 100_000, id="nested-past-the-recursion-limit"),
+    ],
 )
 def test_an_unreadable_binding_stops_the_pass_and_refuses_a_bind(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, marker: bytes
@@ -857,10 +909,12 @@ def test_an_unreadable_binding_stops_the_pass_and_refuses_a_bind(
 
     with pytest.raises(IncompletePass) as stopped:
         orphans.sweep()
-    with pytest.raises(RepositoryError, match="binding is unreadable"):
+    with pytest.raises(RepositoryError, match="binding is unreadable") as refused:
         orphans.bind()
 
     assert (stopped.value.stopped, stopped.value.found.bound) == ("UnreadableBinding", False)
+    assert "forged" not in str(refused.value) and "forged" not in str(stopped.value)
+    assert orphans.bind(rebind=True) == uow.store_identity()  # a deliberate rebind repairs it
 
 
 def _triage_publisher(uow: SqlTraustUnitOfWork, store: ObjectStore) -> ArtifactPublisher:
@@ -1002,7 +1056,7 @@ def test_a_failed_takeover_is_never_logged_as_done(
         def put(self, key: ObjectKey, data: bytes) -> ObjectRef:
             raise RepositoryError("store unavailable")
 
-    _marker(LocalObjectStore(tmp_path), uuid4())
+    _marker(LocalObjectStore(tmp_path), "postgresql:7301234567890123456:16384")
     uow.commit()
     with caplog.at_level(logging.WARNING), pytest.raises(RepositoryError):
         _orphans(uow, Refusing(tmp_path)).bind(rebind=True)
@@ -1107,7 +1161,7 @@ def test_a_rebind_never_overwrites_a_marker_it_could_not_read(
             written.append(key)
             return super().put(key, data)
 
-    _marker(LocalObjectStore(tmp_path), uuid4())
+    _marker(LocalObjectStore(tmp_path), "postgresql:7301234567890123456:16384")
     uow.commit()
 
     with pytest.raises(RepositoryError, match="read denied"):
@@ -1119,7 +1173,7 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     uow: SqlTraustUnitOfWork, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = LocalObjectStore(tmp_path)
-    _marker(store, uuid4())
+    _marker(store, "postgresql:7301234567890123456:16384")
     uow.commit()
     stat = Path.stat
 

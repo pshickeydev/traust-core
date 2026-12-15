@@ -234,17 +234,25 @@ class ArtifactLane:
         with self._uow as uow:
             return uow.artifacts.uris_kept(kind, cutoff)
 
-    def named(self) -> set[str]:
-        """Every uri and digest some row names."""
-        with self._uow as uow:
-            return uow.artifacts.names()
+    def identified_uris(self) -> tuple[str | None, set[str]]:
+        """This store's identity and every row's uri, read together on one scope of their own
+        (`identified`: on SQLite a new connection on the file the path names, so the rows come
+        from the database the identity names), never in a caller's open transaction. The
+        identity is None, the rows read all the same, when it can't be read whole."""
+        try:
+            with self._uow.identified() as (uow, identity):
+                return identity, uow.artifacts.uris()
+        except ConfigError as e:
+            log.warning("orphan count runs unbound, the store can't be bound: %s", e)
+        with self._uow.independent() as uow:
+            return None, uow.artifacts.uris()
 
     def identity(self) -> str:
         """The database engine's identity of this store (`repositories.sql.store_identity`),
-        read on a connection of its own, never in a caller's open transaction (a refused read
-        can't leave it rollback-only); `ConfigError` when it can't be read whole."""
-        with self._uow.independent() as uow:
-            return uow.store_identity()
+        read on a scope of its own (`identified`), never in a caller's open transaction (a
+        refused read can't leave it rollback-only); `ConfigError` when it can't be read whole."""
+        with self._uow.identified() as (_, identity):
+            return identity
 
     def require_durable(self) -> None:
         """Refuse an in-memory store: a scope this pass opened could share, and on release

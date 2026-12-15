@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -49,6 +50,8 @@ ORPHAN_GRACE = timedelta(days=7)
 _ARTIFACTS = "artifacts"
 # The database the store's orphans are judged against: {"identity": "<store_identity>"}
 _CATALOG = "state/orphans/catalog.json"
+# What `store_identity` writes, and so all a marker may name (no control characters)
+_IDENTITY = re.compile(r"postgresql:[0-9]+:[0-9]+|sqlite:[0-9]+:[0-9]+:/[^\x00-\x1f\x7f]*")
 
 
 class Pruned(Dto):
@@ -312,16 +315,12 @@ class OrphanedObjects:
         cutoff = self._clock.now() - ORPHAN_GRACE
         try:
             self._objects.ready()
-            try:
-                identity: str | None = self._rows.identity()
-            except ConfigError as e:
-                log.warning("orphan count runs unbound, the store can't be bound: %s", e)
-                identity = None
+            identity, uris = self._rows.identified_uris()
             bound = identity is not None and self._bound_to() == identity
-            named = self._rows.named()
+            named = _located(uris)
             for key in self._objects.list(_ARTIFACTS):
                 tally["listed"] += 1
-                if not staged_key(str(key)) or _names(key) & named:
+                if not staged_key(str(key)) or str(key) in named:
                     continue
                 try:
                     written = self._objects.written_at(key)
@@ -357,13 +356,16 @@ class OrphanedObjects:
                     raise RepositoryError("the store's catalog binding changed while read") from e
         try:
             identity = json.loads(raw)["identity"]
-            if not isinstance(identity, str) or not identity:
-                raise TypeError("identity is not a non-empty string")
+            if not isinstance(identity, str) or not _IDENTITY.fullmatch(identity):
+                # never an identity core writes: never echoed into a refusal or a log line
+                raise TypeError("identity is not a store identity")
             return identity
-        except (ValueError, KeyError, TypeError) as e:
+        except (ValueError, KeyError, TypeError, RecursionError) as e:
             raise UnreadableBinding("the store's catalog binding is unreadable") from e
 
 
-def _names(key: ObjectKey) -> set[str]:
-    """How a row may name a staged key: the key itself, or the digest its name begins with."""
-    return {str(key), str(key).rsplit("/", 1)[1][:64]}
+def _located(uris: set[str]) -> set[str]:
+    """The staged keys rows locate: a uri that is the key itself, or an absolute location
+    (`file://…`, `s3://…`) ending in it (staged keys are three segments). A digest only
+    verifies the bytes at a row's own location, so it never names a key."""
+    return uris | {"/".join(uri.split("/")[-3:]) for uri in uris if "://" in uri}

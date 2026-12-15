@@ -94,11 +94,12 @@ def test_uris_kept_is_the_rows_retention_would_not_remove(
     assert expired.uri not in kept
 
 
-def test_names_are_every_rows_uri_and_digest(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+def test_uris_are_every_rows_location(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
     imported = _imported(seed, "artifacts/repo-liveness/imported.json")
     held = _held(seed, "artifacts/security-audit/held.json", kind="security-audit")
 
-    names = uow.artifacts.names()
+    uris = uow.artifacts.uris()
 
-    assert {imported.uri, imported.digest, held.uri, held.digest} <= names
-    assert "artifacts/repo-liveness/unnamed.json" not in names
+    assert {imported.uri, held.uri} <= uris
+    assert imported.digest not in uris  # a digest verifies bytes, it never locates them
+    assert "artifacts/repo-liveness/unnamed.json" not in uris
