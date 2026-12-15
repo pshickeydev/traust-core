@@ -12,8 +12,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import boto3
 import pytest
@@ -22,7 +21,6 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import (
     contract_db,
-    lift_append_only_guards,
     postgres_clone,
     postgres_restore,
     postgres_role_without,
@@ -30,7 +28,6 @@ from tests.v1.conftest import (
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
 from tests.v1.services import test_artifact_publishing as publishing
-from tests.v1.services.test_remediation import REPORT as REMEDIATION
 from traust_core.v1.errors import (
     ConfigError,
     IntegrityError,
@@ -39,7 +36,7 @@ from traust_core.v1.errors import (
     ValidationError,
 )
 from traust_core.v1.models.analysis_results import ResultKind
-from traust_core.v1.models.artifacts import RemediationArtifact, TriageArtifact
+from traust_core.v1.models.artifacts import TriageArtifact
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.providers.clock import FixedClock
@@ -579,7 +576,6 @@ def test_a_cursor_the_store_refuses_costs_a_full_walk_and_never_a_failure(
 
 def _has_memdb() -> bool:
     """Whether this SQLite build ships the memdb VFS (3.36+, and it can be compiled out)."""
-    import sqlite3
 
     try:
         sqlite3.connect("file:/traust-memdb-probe?vfs=memdb", uri=True).close()
@@ -627,9 +623,8 @@ def _marker(store: ObjectStore, identity: object) -> None:
     store.put(ObjectKey.parse("state/orphans/catalog.json"), payload)
 
 
-@pytest.mark.parametrize("apply", [False, True])
-def test_staged_bytes_no_row_names_go_once_past_the_grace_period(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, apply: bool
+def test_staged_bytes_no_row_names_are_counted_once_past_the_grace_period(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
     store = LocalObjectStore(tmp_path)
     orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
@@ -645,12 +640,10 @@ def test_staged_bytes_no_row_names_go_once_past_the_grace_period(
         _aged(store, tmp_path, "state/retention/repo-liveness.json", OLD),
     ]
 
-    found = _bound(uow, seed, store).sweep(apply=apply)
+    found = _bound(uow, seed, store).sweep()
 
-    assert (found.listed, found.orphaned, found.young) == (7, 2, 1)
-    assert found.deleted == (2 if apply else 0)
-    assert store.exists(orphan) is not apply and store.exists(patch) is not apply
-    assert all(store.exists(key) for key in (young, named, *kept))
+    assert (found.listed, found.orphaned, found.young, found.bound) == (7, 2, 1, True)
+    assert all(store.exists(key) for key in (orphan, patch, young, named, *kept))  # counted only
 
 
 def test_bytes_a_row_names_by_digest_from_an_absolute_uri_are_kept(
@@ -662,33 +655,35 @@ def test_bytes_a_row_names_by_digest_from_an_absolute_uri_are_kept(
     key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
     seed.artifact(kind="verification", digest=_hex(1), uri=f"file://{tmp_path}/{key}")
 
-    found = _bound(uow, seed, store).sweep(apply=True)
-
-    assert (found.orphaned, found.deleted) == (0, 0)
-    assert store.exists(key)
+    assert _bound(uow, seed, store).sweep().orphaned == 0
 
 
-def test_an_unbound_store_is_counted_but_never_swept(
+def test_an_unbound_store_is_counted_and_reported_unbound(
     uow: SqlTraustUnitOfWork, tmp_path: Path
 ) -> None:
     store = LocalObjectStore(tmp_path)
     orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
     uow.commit()
-    orphans = _orphans(uow, store)
 
-    counted = orphans.sweep(apply=False)
-    with pytest.raises(ConfigError, match="not bound to this catalog's identity"):
-        orphans.sweep(apply=True)
+    counted = _orphans(uow, store).sweep()
 
     assert (counted.orphaned, counted.bound) == (1, False)
     assert store.exists(orphan)
 
 
+def test_the_orphan_pass_has_no_way_to_delete() -> None:
+    """This release counts orphans only: deleting them is a follow-up."""
+    import inspect
+
+    assert list(inspect.signature(OrphanedObjects.sweep).parameters) == ["self"]
+    assert not {"apply", "delete", "collect"} & set(vars(OrphanedObjects))
+
+
 def test_a_store_bound_to_another_database_is_refused_until_rebound(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
-    """The store is bound to another database's identity: it is neither swept nor silently
-    taken over, however many of that database's rows this one holds."""
+    """The store is bound to another database's identity: it is never silently taken over,
+    however many of that database's rows this one holds."""
     store = LocalObjectStore(tmp_path)
     original = "postgresql:7301234567890123456:16384"
     _marker(store, original)
@@ -700,26 +695,24 @@ def test_a_store_bound_to_another_database_is_refused_until_rebound(
 
     with pytest.raises(ConfigError, match=f"bound to catalog {original}"):
         orphans.bind()
-    with pytest.raises(ConfigError, match="not bound to this catalog's identity"):
-        orphans.sweep(apply=True)
-    assert store.exists(orphan)
+    assert not orphans.sweep().bound
 
     assert orphans.bind(rebind=True) == copy  # the deliberate take-over
-    assert orphans.sweep(apply=True).deleted == 1
+    assert orphans.sweep().bound
+    assert store.exists(orphan)
 
 
 def _refused_by(engine: Engine, store: ObjectStore) -> None:
-    """A database that isn't the one the store is bound to: no bind, no delete."""
+    """A database that isn't the one the store is bound to: no bind, and its count says so."""
     with SqlTraustUnitOfWork(engine) as copy:
         orphans = _orphans(copy, store)
         with pytest.raises(ConfigError, match="the store is bound to catalog"):
             orphans.bind()
-        with pytest.raises(ConfigError, match="not bound to this catalog's identity"):
-            orphans.sweep(apply=True)
-        assert orphans.sweep(apply=False).orphaned == 1  # counting is still allowed
+        counted = orphans.sweep()
+        assert (counted.orphaned, counted.bound) == (1, False)
 
 
-def test_a_copied_sqlite_file_refuses_the_originals_store_and_the_original_still_sweeps(
+def test_a_copied_sqlite_file_refuses_the_originals_store_and_the_original_stays_bound(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "objects"
@@ -739,487 +732,10 @@ def test_a_copied_sqlite_file_refuses_the_originals_store_and_the_original_still
     reopened = create_database_engine(f"sqlite:///{tmp_path / 'contract.db'}")
     try:
         with SqlTraustUnitOfWork(reopened) as uow:  # the same file: the same database
-            assert _orphans(uow, store).sweep(apply=True).deleted == 1
+            assert _orphans(uow, store).sweep().bound
     finally:
         reopened.dispose()
-    assert not store.exists(orphan)
-
-
-def test_a_database_file_replaced_under_a_held_batch_deletes_nothing(tmp_path: Path) -> None:
-    """The write lock holds the opened file, not the path: a replacement renamed in while the
-    batch holds it is caught by checking the path again just before each delete."""
-    root = tmp_path / "objects"
-    database = tmp_path / "contract.db"
-    with contract_db("sqlite", tmp_path) as engine:
-        engine.dispose()
-        shutil.copyfile(database, tmp_path / "replacement.db")
-        key = _aged(LocalObjectStore(root), root, f"artifacts/verification/{_hex(1)}.json", OLD)
-        replacement = create_database_engine(f"sqlite:///{tmp_path / 'replacement.db'}")
-        try:
-            _insert(replacement, str(key), _hex(1))  # only the replacement names the bytes
-        finally:
-            replacement.dispose()
-
-        class ReplacedWhileHeld(LocalObjectStore):
-            def written_at(self, key: ObjectKey) -> datetime | None:
-                if (tmp_path / "replacement.db").exists():  # the batch holds the old file
-                    (tmp_path / "replacement.db").replace(database)
-                return super().written_at(key)
-
-        store = ReplacedWhileHeld(root)
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        with pytest.raises(IncompletePass, match="database changed during the pass"):
-            _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
-    assert store.exists(key)
-
-
-def test_a_symlink_retargeted_under_a_held_batch_deletes_nothing(tmp_path: Path) -> None:
-    """The configured path is a symlink, retargeted to another database while the batch holds
-    the first (which stays in place): the path is resolved again before each delete."""
-    root = tmp_path / "objects"
-    database = tmp_path / "contract.db"
-    link = tmp_path / "link.db"
-    with contract_db("sqlite", tmp_path) as engine:
-        engine.dispose()
-        shutil.copyfile(database, tmp_path / "other.db")
-        key = _aged(LocalObjectStore(root), root, f"artifacts/verification/{_hex(1)}.json", OLD)
-        other = create_database_engine(f"sqlite:///{tmp_path / 'other.db'}")
-        try:
-            _insert(other, str(key), _hex(1))  # only the other database names the bytes
-        finally:
-            other.dispose()
-    link.symlink_to(database)
-
-    class RetargetedWhileHeld(LocalObjectStore):
-        def written_at(self, key: ObjectKey) -> datetime | None:
-            if link.resolve() == database.resolve():  # the batch holds the first database
-                (tmp_path / "next.db").symlink_to(tmp_path / "other.db")
-                (tmp_path / "next.db").replace(link)  # an atomic retarget
-            return super().written_at(key)
-
-    store = RetargetedWhileHeld(root)
-    linked = create_database_engine(f"sqlite:///{link}")
-    try:
-        with SqlTraustUnitOfWork(linked) as uow:
-            _orphans(uow, store).bind()
-        with pytest.raises(IncompletePass, match="database changed during the pass"):
-            _orphans(SqlTraustUnitOfWork(linked), store).sweep(apply=True)
-    finally:
-        linked.dispose()
-    assert store.exists(key)
-
-
-def test_the_pin_checks_follow_the_filename_sqlite_is_handed(tmp_path: Path) -> None:
-    """`d/../contract.db` with `d` a directory symlink: SQLAlchemy collapses `..` before SQLite
-    opens the file, so the checks must follow that normalized path, never the raw one (which
-    walks through `d` and reaches the same database by another entry)."""
-    root = tmp_path / "objects"
-    real, other = tmp_path / "real.db", tmp_path / "other.db"
-    with contract_db("sqlite", tmp_path) as engine:
-        engine.dispose()
-        shutil.copyfile(tmp_path / "contract.db", real)
-        shutil.copyfile(tmp_path / "contract.db", other)
-    key = _aged(LocalObjectStore(root), root, f"artifacts/verification/{_hex(1)}.json", OLD)
-    others = create_database_engine(f"sqlite:///{other}")
-    try:
-        _insert(others, str(key), _hex(1))  # only the other database names the bytes
-    finally:
-        others.dispose()
-    (tmp_path / "x" / "y").mkdir(parents=True)
-    (tmp_path / "d").symlink_to(tmp_path / "x" / "y", target_is_directory=True)
-    (tmp_path / "x" / "store.db").symlink_to(real)  # the raw path's way to the database
-    normalized = tmp_path / "store.db"
-    normalized.symlink_to(real)  # the way SQLite is handed
-
-    class RetargetedWhileHeld(LocalObjectStore):
-        def written_at(self, key: ObjectKey) -> datetime | None:
-            if normalized.resolve() == real.resolve():
-                (tmp_path / "next.db").symlink_to(other)
-                (tmp_path / "next.db").replace(normalized)
-            return super().written_at(key)
-
-    store = RetargetedWhileHeld(root)
-    configured = create_database_engine(f"sqlite:///{tmp_path / 'd' / '..' / 'store.db'}")
-    try:
-        with SqlTraustUnitOfWork(configured) as uow:
-            _orphans(uow, store).bind()
-        with pytest.raises(IncompletePass, match="database changed during the pass"):
-            _orphans(SqlTraustUnitOfWork(configured), store).sweep(apply=True)
-    finally:
-        configured.dispose()
-    assert store.exists(key)
-
-
-def test_a_uri_store_with_an_explicit_vfs_sweeps(tmp_path: Path) -> None:
-    """`file:…?vfs=unix` is a durable store: SQLAlchemy hands SQLite the URI with its query,
-    and the filename the pin checks stat ends where SQLite's does, at the query."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    with contract_db("sqlite", tmp_path) as engine:
-        engine.dispose()
-    uri = create_database_engine(f"sqlite:///file:{tmp_path / 'contract.db'}?uri=true&vfs=unix")
-    try:
-        with SqlTraustUnitOfWork(uri) as uow:
-            _orphans(uow, store).bind()
-        key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-        assert _orphans(SqlTraustUnitOfWork(uri), store).sweep(apply=True).deleted == 1
-    finally:
-        uri.dispose()
-    assert not store.exists(key)
-
-
-def test_a_database_file_replaced_mid_pass_stops_the_apply(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The pass checked the identity, then the path opens another file: each batch reads its
-    rows on its own connection, so it checks that connection's identity under the lock."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    database = tmp_path / "contract.db"
-    with contract_db("sqlite", tmp_path) as engine:
-        engine.dispose()
-        shutil.copyfile(database, tmp_path / "other.db")  # another catalog, without the row
-        key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-        with SqlTraustUnitOfWork(engine) as uow:
-            Seed(uow).artifact(kind="verification", digest=_hex(1), uri=str(key))
-            uow.commit()
-            _orphans(uow, store).bind()
-        orphans = _orphans(SqlTraustUnitOfWork(engine), store)  # each scope its own connection
-        named = orphans._rows.named
-
-        def replaced_then_read() -> set[str]:
-            engine.dispose()
-            (tmp_path / "other.db").replace(database)  # the path now opens another file
-            return named()
-
-        monkeypatch.setattr(orphans._rows, "named", replaced_then_read)
-
-        with pytest.raises(IncompletePass, match="database changed during the pass") as stopped:
-            orphans.sweep(apply=True)
-
-    assert stopped.value.found.deleted == 0
-    assert store.exists(key)
-
-
-def _lose(engine: Engine, row: Artifact) -> None:
-    """The database back to before `row`: what a restored backup or a recovery to an earlier
-    point leaves (rows are append-only, so nothing else removes one)."""
-    with SqlTraustUnitOfWork(engine) as uow:
-        lift_append_only_guards(uow.connection, "artifact")
-        table = uow.artifacts.table
-        uow.connection.execute(table.delete().where(table.c.id == row.id))
-        uow.commit()
-
-
-def test_a_database_without_a_row_the_last_pass_saw_is_refused_until_rebound(
-    tmp_path: Path,
-) -> None:
-    """The last row the store's last apply pass saw committed is gone: the database went back
-    to an earlier point, so bytes its lost rows named look orphaned. --apply refuses until a
-    deliberate --rebind, made once the store is reconciled."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        lost = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-        with SqlTraustUnitOfWork(engine) as uow:
-            row = Seed(uow).artifact(kind="verification", digest=_hex(1), uri=str(lost))
-            uow.commit()
-        with SqlTraustUnitOfWork(engine) as uow:
-            assert _orphans(uow, store).sweep(apply=True).deleted == 0  # it saw the row
-        _lose(engine, row)
-
-        with SqlTraustUnitOfWork(engine) as uow:
-            orphans = _orphans(uow, store)
-            with pytest.raises(ConfigError, match="earlier point"):
-                orphans.sweep(apply=True)
-            assert orphans.sweep(apply=False).orphaned == 1  # counting is still allowed
-            orphans.bind()  # an ordinary bind changes nothing
-            with pytest.raises(ConfigError, match="earlier point"):
-                orphans.sweep(apply=True)
-            assert store.exists(lost)
-
-            orphans.bind(rebind=True)
-            assert orphans.sweep(apply=True).deleted == 1
-
-
-def _insert(engine: Engine, uri: str, digest: str, created_at: str | None = None) -> UUID:
-    """A row, its creation time set by hand when given (a long transaction's statement time)."""
-    row = uuid4()
-    with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "INSERT INTO artifact (id, digest, kind, uri, created_at) VALUES (?, ?, ?, ?, "
-            "COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ','now')))",
-            (str(row), digest, "verification", uri, created_at),
-        )
-    return row
-
-
-def _seen(store: ObjectStore) -> str | None:
-    return json.loads(store.get(store.stat(ObjectKey.parse("state/orphans/catalog.json")))).get(
-        "seen"
-    )
-
-
-def test_the_witness_is_the_last_row_committed_not_the_latest_creation_time(
-    tmp_path: Path,
-) -> None:
-    """A row's creation time is when its statement ran, not when it committed: the witness is
-    the row SQLite committed last (rowid order: one writer at a time, rows never deleted)."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    lost = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        _insert(engine, "artifacts/verification/early.json", _hex(2), "2999-01-01T00:00:00.000Z")
-        last = _insert(engine, str(lost), _hex(1))
-        with SqlTraustUnitOfWork(engine) as uow:
-            assert _orphans(uow, store).sweep(apply=True).deleted == 0
-        assert _seen(store) == str(last)
-
-        with engine.begin() as connection:  # back to before the last commit
-            lift_append_only_guards(connection, "artifact")
-            connection.exec_driver_sql("DELETE FROM artifact WHERE id = ?", (str(last),))
-        with SqlTraustUnitOfWork(engine) as uow, pytest.raises(ConfigError, match="earlier point"):
-            _orphans(uow, store).sweep(apply=True)
-    assert store.exists(lost)
-
-
-def test_an_older_pass_finishing_last_never_moves_the_witness_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        _insert(engine, "artifacts/verification/one.json", _hex(1))
-        older = _orphans(SqlTraustUnitOfWork(engine), store)
-        named = older._rows.named
-        newer: list[UUID] = []
-
-        def a_newer_pass_finishes_meanwhile() -> set[str]:
-            newer.append(_insert(engine, "artifacts/verification/two.json", _hex(2)))
-            _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
-            return named()
-
-        monkeypatch.setattr(older._rows, "named", a_newer_pass_finishes_meanwhile)
-        older.sweep(apply=True)
-
-    assert _seen(store) == str(newer[0])
-
-
-@pytest.mark.integration
-def test_a_postgres_pass_records_no_witness(tmp_path: Path) -> None:
-    """PostgreSQL rows carry no commit order (a creation time is the statement's, an id is
-    random), so no row can stand for everything a pass saw: none is recorded, and a recovery
-    to an earlier point is the operator's to reconcile (README)."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    with contract_db("postgres", tmp_path) as engine, SqlTraustUnitOfWork(engine) as uow:
-        Seed(uow).artifact(kind="verification", digest=_hex(1), uri="artifacts/x/1.json")
-        uow.commit()
-        _orphans(uow, store).bind()
-        _orphans(uow, store).sweep(apply=True)
-    assert _seen(store) is None
-
-
-def _stale_pool(tmp_path: Path, engine: Engine, store: LocalObjectStore, key: ObjectKey) -> Path:
-    """`engine` keeps one pooled connection on its file, then a replacement naming `key` (which
-    the old file doesn't) takes the path; the store is re-bound to the path's identity."""
-    database = tmp_path / "contract.db"
-    engine.dispose()
-    shutil.copyfile(database, tmp_path / "replacement.db")
-    replacement = create_database_engine(f"sqlite:///{tmp_path / 'replacement.db'}")
-    try:
-        _insert(replacement, str(key), _hex(1))
-    finally:
-        replacement.dispose()
-    with engine.connect() as connection:  # one pooled connection, on the old file
-        connection.exec_driver_sql("SELECT 1")
-    (tmp_path / "replacement.db").replace(database)
-    with SqlTraustUnitOfWork(engine) as uow:
-        _orphans(uow, store).bind(rebind=True)  # the path's identity: the replacement's
-    return database
-
-
-def test_a_sweep_never_judges_by_a_pooled_connection_to_a_replaced_file(tmp_path: Path) -> None:
-    """A pooled connection still open on the file a replacement unlinked reads the old rows
-    while the path (so the identity) names the replacement. Each batch opens its own
-    connection, on the file the path names, and checks it is the identity the pass bound."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-    with contract_db("sqlite", tmp_path) as engine:
-        _stale_pool(tmp_path, engine, store, key)
-        found = _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
-    assert (found.orphaned, found.deleted) == (0, 0)  # the replacement names the bytes
-    assert store.exists(key)
-
-
-def test_another_writers_lock_never_stands_in_for_the_batch_holding_the_file(
-    tmp_path: Path,
-) -> None:
-    """An unrelated writer holds the replacement's write lock while the pooled connection
-    holds the old file: the batch waits for the path's own lock, and gives up, deleting
-    nothing."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-    with contract_db("sqlite", tmp_path) as engine:
-        database = _stale_pool(tmp_path, engine, store, key)
-        writer = sqlite3.connect(database, timeout=0, isolation_level=None)
-        writer.execute("BEGIN IMMEDIATE")
-        try:
-            with pytest.raises(IncompletePass):
-                _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
-        finally:
-            writer.execute("ROLLBACK")
-            writer.close()
-    assert store.exists(key)
-
-
-def test_a_restore_after_the_pass_began_stops_the_batch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A backup restored into the same file after the pass checked the witness: the batch
-    rechecks it on the connection that decides what to delete."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    database = tmp_path / "contract.db"
-    key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        engine.dispose()
-        shutil.copyfile(database, tmp_path / "backup.db")
-        _insert(engine, str(key), _hex(1))
-        with SqlTraustUnitOfWork(engine) as uow:
-            assert _orphans(uow, store).sweep(apply=True).deleted == 0  # records the row
-        orphans = _orphans(SqlTraustUnitOfWork(engine), store)
-        named = orphans._rows.named
-
-        def restored_then_read() -> set[str]:
-            engine.dispose()
-            shutil.copyfile(tmp_path / "backup.db", database)  # in place: the same inode
-            return named()
-
-        monkeypatch.setattr(orphans._rows, "named", restored_then_read)
-        with pytest.raises(IncompletePass, match="earlier point"):
-            orphans.sweep(apply=True)
-    assert store.exists(key)
-
-
-def test_a_restore_that_loses_a_newer_passs_witness_stops_an_older_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An overlapping pass moved the witness on; a restore then keeps the witness this pass
-    started with but loses the newer one. The batch checks the witness the marker holds now."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    database = tmp_path / "contract.db"
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        _insert(engine, "artifacts/verification/one.json", _hex(2))
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).sweep(apply=True)  # the witness: the first row
-        key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-        engine.dispose()
-        shutil.copyfile(database, tmp_path / "backup.db")
-        older = _orphans(SqlTraustUnitOfWork(engine), store)
-        named = older._rows.named
-
-        def a_newer_pass_then_a_restore() -> set[str]:
-            _insert(engine, str(key), _hex(1))  # only this row names the bytes
-            _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)  # witness moves on
-            engine.dispose()
-            shutil.copyfile(tmp_path / "backup.db", database)  # keeps the first row only
-            return named()
-
-        monkeypatch.setattr(older._rows, "named", a_newer_pass_then_a_restore)
-        with pytest.raises(IncompletePass, match="earlier point"):
-            older.sweep(apply=True)
-    assert store.exists(key)
-
-
-def test_a_restore_before_the_witness_is_recorded_is_never_masked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A restore after the last batch: recording the witness rechecks the one the marker
-    holds, instead of overwriting it with a row from the restored database."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    database = tmp_path / "contract.db"
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        _insert(engine, "artifacts/verification/one.json", _hex(1))
-        engine.dispose()
-        shutil.copyfile(database, tmp_path / "backup.db")
-        _insert(engine, "artifacts/verification/two.json", _hex(2))
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).sweep(apply=True)
-        witness = _seen(store)
-        orphans = _orphans(SqlTraustUnitOfWork(engine), store)
-        exclusive = orphans._rows.bytes_exclusive
-
-        def restored_then_locked(identity: str) -> AbstractContextManager[object]:
-            engine.dispose()
-            shutil.copyfile(tmp_path / "backup.db", database)  # loses the witness
-            return exclusive(identity)
-
-        monkeypatch.setattr(orphans._rows, "bytes_exclusive", restored_then_locked)
-        with pytest.raises(IncompletePass, match="earlier point"):
-            orphans.sweep(apply=True)
-    assert _seen(store) == witness
-
-
-def test_an_apply_pass_inside_an_open_write_refuses_and_records_nothing(tmp_path: Path) -> None:
-    """A pass run inside a caller's uncommitted write would read rows that may roll back:
-    the apply refuses before it reads or records anything."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        with SqlTraustUnitOfWork(engine) as uow:
-            Seed(uow).artifact(kind="verification", digest=_hex(1), uri="artifacts/x/1.json")
-            with pytest.raises(ConfigError, match="open write"):
-                _orphans(uow, store).sweep(apply=True)
-            uow.rollback()
-        assert _seen(store) is None
-        with SqlTraustUnitOfWork(engine) as uow:
-            assert _orphans(uow, store).sweep(apply=True).deleted == 0  # never disabled
-
-
-def test_a_sqlite_file_restored_in_place_is_refused_until_rebound(tmp_path: Path) -> None:
-    """A backup copied over the live file keeps its path, device and inode, so its identity:
-    the row the last pass saw, written after the backup, is what tells it apart."""
-    root = tmp_path / "objects"
-    store = LocalObjectStore(root)
-    database = tmp_path / "contract.db"
-    with contract_db("sqlite", tmp_path) as engine:
-        with SqlTraustUnitOfWork(engine) as uow:
-            _orphans(uow, store).bind()
-        engine.dispose()
-        shutil.copyfile(database, tmp_path / "backup.db")
-        lost = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
-        with SqlTraustUnitOfWork(engine) as uow:
-            Seed(uow).artifact(kind="verification", digest=_hex(1), uri=str(lost))
-            uow.commit()
-            assert _orphans(uow, store).sweep(apply=True).deleted == 0
-        engine.dispose()
-        inode = database.stat().st_ino
-        shutil.copyfile(tmp_path / "backup.db", database)  # restored in place
-        assert database.stat().st_ino == inode
-
-        with SqlTraustUnitOfWork(engine) as uow, pytest.raises(ConfigError, match="earlier point"):
-            _orphans(uow, store).sweep(apply=True)
-    assert store.exists(lost)
+    assert store.exists(orphan)
 
 
 @pytest.mark.integration
@@ -1228,7 +744,7 @@ def test_a_cloned_or_restored_postgres_store_refuses_the_originals_store(
     tmp_path: Path, copy: Callable[[Engine], AbstractContextManager[Engine]]
 ) -> None:
     """A TEMPLATE clone and a pg_dump restore carry every row and a new database OID: the
-    copy's sweep can never delete the original's newer bytes."""
+    copy can never bind the original's store."""
     root = tmp_path / "objects"
     store = LocalObjectStore(root)
     with contract_db("postgres", tmp_path) as engine:
@@ -1241,11 +757,11 @@ def test_a_cloned_or_restored_postgres_store_refuses_the_originals_store(
         assert store.exists(orphan)
 
         with SqlTraustUnitOfWork(engine) as uow:
-            assert _orphans(uow, store).sweep(apply=True).deleted == 1
+            assert _orphans(uow, store).sweep().bound
 
 
 @pytest.mark.integration
-def test_a_role_that_cannot_read_the_system_identifier_never_binds_or_deletes(
+def test_a_role_that_cannot_read_the_system_identifier_never_binds(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "objects"
@@ -1259,8 +775,6 @@ def test_a_role_that_cannot_read_the_system_identifier_never_binds_or_deletes(
         orphans = _orphans(uow, store)
         with pytest.raises(ConfigError, match="pg_control_system"):
             orphans.bind()
-        with pytest.raises(ConfigError, match="pg_control_system"):
-            orphans.sweep(apply=True)
     assert store.exists(orphan)
     assert not store.exists(ObjectKey.parse("state/orphans/catalog.json"))
 
@@ -1280,14 +794,13 @@ def test_racing_binds_never_both_win(uow: SqlTraustUnitOfWork, tmp_path: Path) -
 
     with pytest.raises(ConfigError, match="another catalog bound the store first"):
         orphans.bind()
-    with pytest.raises(ConfigError, match="not bound to this catalog's identity"):
-        orphans.sweep(apply=True)
+    assert not orphans.sweep().bound
 
 
-def test_an_unreadable_identity_refuses_a_bind_and_an_apply_but_still_counts(
+def test_an_unreadable_identity_refuses_a_bind_but_still_counts(
     uow: SqlTraustUnitOfWork, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Without the whole identity nothing is bound or deleted: never a partial one."""
+    """Without the whole identity nothing is bound: never a partial one."""
     store = LocalObjectStore(tmp_path)
     orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
     uow.commit()
@@ -1302,9 +815,7 @@ def test_an_unreadable_identity_refuses_a_bind_and_an_apply_but_still_counts(
 
     with pytest.raises(ConfigError, match="permission denied"):
         orphans.bind()
-    with pytest.raises(ConfigError, match="permission denied"):
-        orphans.sweep(apply=True)
-    counted = orphans.sweep(apply=False)
+    counted = orphans.sweep()
 
     assert (counted.orphaned, counted.bound) == (1, False)
     assert store.exists(orphan)
@@ -1319,7 +830,7 @@ def test_the_binding_holds_however_many_rows_the_catalog_gains(
         seed.artifact(kind="verification", digest=_hex(100 + n), uri=f"artifacts/x/{n}.json")
     uow.commit()
 
-    assert orphans.sweep(apply=True).bound
+    assert orphans.sweep().bound
     assert orphans.bind() == uow.store_identity()
 
 
@@ -1345,71 +856,18 @@ def test_an_unreadable_binding_stops_the_pass_and_refuses_a_bind(
     orphans = _orphans(uow, store)
 
     with pytest.raises(IncompletePass) as stopped:
-        orphans.sweep(apply=False)
+        orphans.sweep()
     with pytest.raises(RepositoryError, match="binding is unreadable"):
         orphans.bind()
 
     assert (stopped.value.stopped, stopped.value.found.bound) == ("UnreadableBinding", False)
 
 
-def test_counting_orphans_never_takes_the_bytes_lock(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = LocalObjectStore(tmp_path)
-    _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
-    orphans = _bound(uow, seed, store)
-    monkeypatch.setattr(
-        orphans._rows, "bytes_exclusive", Mock(side_effect=AssertionError("lock taken"))
-    )
-
-    assert orphans.sweep(apply=False).orphaned == 1
-
-
-def test_a_row_committed_after_the_pass_read_every_uri_keeps_its_bytes(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A staged value published long after staging lands between the pass's read of every uri
-    and its batch: the batch rereads under the bytes lock and spares it."""
-    store = LocalObjectStore(tmp_path)
-    late = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
-    orphans = _bound(uow, seed, store)
-    named = orphans._rows.named
-
-    def then_published() -> set[str]:
-        seen = named()
-        seed.artifact(kind="verification", digest=_hex(1), uri=str(late))
-        uow.commit()  # another writer's row, committed before the batch takes the lock
-        return seen
-
-    monkeypatch.setattr(orphans._rows, "named", then_published)
-
-    found = orphans.sweep(apply=True)
-
-    assert (found.orphaned, found.deleted) == (0, 0)
-    assert store.exists(late)
-
-
-def test_bytes_rewritten_since_they_were_listed_are_spared(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
-) -> None:
-    store = LocalObjectStore(tmp_path)
-    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
-
-    class Restaged(LocalObjectStore):
-        def written_at(self, key: ObjectKey) -> datetime | None:
-            return NOW  # the identical document was staged again after the listing
-
-    found = _bound(uow, seed, Restaged(tmp_path)).sweep(apply=True)
-
-    assert (found.orphaned, found.young, found.deleted) == (0, 1, 0)
-    assert store.exists(key)
-
-
 def _triage_publisher(uow: SqlTraustUnitOfWork, store: ObjectStore) -> ArtifactPublisher:
     return ArtifactPublisher(PublishSpecs(PublishSpec(TriageArtifact)), store, uow)
 
 
-def test_a_rolled_back_publication_is_what_the_orphan_pass_reclaims(
+def test_a_rolled_back_publication_is_what_the_orphan_pass_counts(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
     store = LocalObjectStore(tmp_path)
@@ -1420,52 +878,9 @@ def test_a_rolled_back_publication_is_what_the_orphan_pass_reclaims(
     _age(tmp_path, written.key, OLD)
     assert store.exists(written.key)  # the transaction that would name it never committed
 
-    found = _bound(uow, seed, store).sweep(apply=True)
+    found = _bound(uow, seed, store).sweep()
 
-    assert found.deleted == 1 and not store.exists(written.key)
-
-
-def test_a_staged_value_published_after_its_bytes_were_reclaimed_is_refused(
-    engine: Engine, tmp_path: Path
-) -> None:
-    """A writer that comes after the pass finds its bytes gone and admits no row for them."""
-    store = LocalObjectStore(tmp_path)
-    with SqlTraustUnitOfWork(engine) as setup:
-        _bound(setup, Seed(setup), store)
-        setup.commit()
-    publisher = _triage_publisher(SqlTraustUnitOfWork(engine), store)
-    staged = publisher.stage(TriageArtifact.parse(publishing.triage_with(publishing.FINDING)))
-    (written,) = staged.objects
-    _age(tmp_path, written.key, OLD)
-    with SqlTraustUnitOfWork(engine) as unit:
-        assert _orphans(unit, store).sweep(apply=True).deleted == 1
-
-    with pytest.raises(IntegrityError, match="its bytes are gone"):
-        publisher.publish_staged(staged)
-
-    with SqlTraustUnitOfWork(engine) as unit:
-        assert unit.artifacts.names_among([str(written.key)]) == set()
-    assert publisher.publish_staged(publisher.stage(staged.artifact)).artifact_id is not None
-
-
-def test_a_recorded_companion_whose_bytes_were_reclaimed_is_refused(
-    engine: Engine, tmp_path: Path
-) -> None:
-    store = LocalObjectStore(tmp_path)
-    publisher = ArtifactPublisher(
-        PublishSpecs(PublishSpec(RemediationArtifact)), store, SqlTraustUnitOfWork(engine)
-    )
-    raw = json.loads(json.dumps(REMEDIATION))
-    raw["patch"]["diff_sha256"] = sha256_hex(PATCH)
-    doc = RemediationArtifact.parse(json.dumps(raw).encode())
-    staged = publisher.stage_companion(doc, ResultKind.REMEDIATION_PATCH, PATCH)
-    store.delete(staged.primary.key)
-
-    with pytest.raises(IntegrityError, match="its bytes are gone"):
-        publisher.record_companion(staged)
-
-    with SqlTraustUnitOfWork(engine) as unit:
-        assert unit.artifacts.names_among([str(staged.primary.key)]) == set()
+    assert found.orphaned == 1 and store.exists(written.key)
 
 
 def test_a_renderer_never_writes_a_recorded_companions_kind() -> None:
@@ -1479,25 +894,7 @@ def test_a_renderer_never_writes_a_recorded_companions_kind() -> None:
 
 def test_a_store_that_cannot_tell_write_times_is_refused(uow: SqlTraustUnitOfWork) -> None:
     with pytest.raises(ConfigError, match="when bytes were written"):
-        _orphans(uow, InMemoryObjectStore()).sweep(apply=True)
-
-
-def test_a_store_failure_stops_the_orphan_pass(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
-) -> None:
-    store = LocalObjectStore(tmp_path)
-    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
-
-    class Refusing(LocalObjectStore):
-        def delete(self, key: ObjectKey) -> None:
-            raise RepositoryError("store unavailable")
-
-    with pytest.raises(IncompletePass) as stopped:
-        _bound(uow, seed, Refusing(tmp_path)).sweep(apply=True)
-
-    found = stopped.value.found
-    assert (stopped.value.stopped, found.orphaned, found.deleted) == ("RepositoryError", 1, 0)
-    assert store.exists(key)
+        _orphans(uow, InMemoryObjectStore()).sweep()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads every directory")
@@ -1511,7 +908,7 @@ def test_a_directory_the_pass_cannot_read_stops_it(
     locked.chmod(0)
     try:
         with pytest.raises(IncompletePass) as stopped:
-            orphans.sweep(apply=False)
+            orphans.sweep()
     finally:
         locked.chmod(0o755)
 
@@ -1531,7 +928,7 @@ def test_an_artifacts_prefix_outside_the_store_stops_the_pass(
     (root / "artifacts").symlink_to(outside, target_is_directory=True)
 
     with pytest.raises(IncompletePass) as stopped:
-        orphans.sweep(apply=False)
+        orphans.sweep()
 
     assert stopped.value.stopped == "ValidationError"
     assert (outside / "verification" / f"{_hex(1)}.json").exists()
@@ -1557,7 +954,7 @@ def test_local_write_times_follow_the_last_write_and_a_missing_key_has_none(
     assert store.written_at(ObjectKey.parse("artifacts/verification/gone.json")) is None
 
 
-def test_s3_orphan_pass_reads_write_times_and_deletes_only_unnamed_staged_bytes(
+def test_s3_orphan_pass_reads_write_times_and_counts_only_unnamed_staged_bytes(
     uow: SqlTraustUnitOfWork, seed: Seed
 ) -> None:
     bucket = "orphaned-artifacts"
@@ -1578,10 +975,10 @@ def test_s3_orphan_pass_reads_write_times_and_deletes_only_unnamed_staged_bytes(
         later.bind()
         assert not store.put_new(ObjectKey.parse("state/orphans/catalog.json"), b"{}")
 
-        found = later.sweep(apply=True)
+        found = later.sweep()
 
-        assert (found.orphaned, found.deleted) == (1, 1)
-        assert not store.exists(orphan) and store.exists(named)
+        assert (found.orphaned, found.bound) == (1, True)
+        assert store.exists(orphan) and store.exists(named)
 
 
 def test_a_rebind_replaces_an_unreadable_marker_a_bind_refuses(
@@ -1595,7 +992,7 @@ def test_a_rebind_replaces_an_unreadable_marker_a_bind_refuses(
     with pytest.raises(RepositoryError, match="binding is unreadable"):
         orphans.bind()
     assert orphans.bind(rebind=True) == uow.store_identity()
-    assert orphans.sweep(apply=False).bound
+    assert orphans.sweep().bound
 
 
 def test_a_failed_takeover_is_never_logged_as_done(
@@ -1610,28 +1007,6 @@ def test_a_failed_takeover_is_never_logged_as_done(
     with caplog.at_level(logging.WARNING), pytest.raises(RepositoryError):
         _orphans(uow, Refusing(tmp_path)).bind(rebind=True)
     assert "re-bound" not in caplog.text
-
-
-def test_an_apply_pass_stops_when_the_store_is_taken_over_mid_pass(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = LocalObjectStore(tmp_path)
-    orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
-    orphans = _bound(uow, seed, store)
-    checked = orphans._binding
-
-    def taken_over_after_the_first_check() -> object:
-        owner = checked()
-        _marker(store, uuid4())  # another catalog's --rebind lands now
-        return owner
-
-    monkeypatch.setattr(orphans, "_binding", taken_over_after_the_first_check)
-
-    with pytest.raises(IncompletePass) as stopped:
-        orphans.sweep(apply=True)
-
-    assert (stopped.value.stopped, stopped.value.found.deleted) == ("RepositoryError", 0)
-    assert store.exists(orphan)
 
 
 @pytest.mark.parametrize("changes", [1, 2])
@@ -1666,7 +1041,7 @@ def test_a_fresh_local_store_binds_before_its_first_upload(
     orphans = _orphans(uow, LocalObjectStore(root))
 
     with pytest.raises(IncompletePass) as stopped:
-        orphans.sweep(apply=False)
+        orphans.sweep()
     # a root never written is indistinguishable from an unmounted volume: the count stops
     # rather than report no orphans, and never creates the store
     assert (stopped.value.stopped, stopped.value.found.bound) == ("RepositoryError", False)
@@ -1756,7 +1131,7 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
     monkeypatch.setattr(Path, "stat", denied)
 
     with pytest.raises(IncompletePass) as stopped:
-        _orphans(uow, store).sweep(apply=False)
+        _orphans(uow, store).sweep()
     assert stopped.value.stopped == "RepositoryError"
 
 
@@ -1775,7 +1150,7 @@ def test_a_denied_marker_probe_stops_the_pass_rather_than_reading_as_unbound(
 def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
     tmp_path: Path, url: str
 ) -> None:
-    """Counting, binding and sweeping are refused on an in-memory store, before any scope is
+    """Counting and binding are refused on an in-memory store, before any scope is
     opened: another scope's pending writes survive, and no binding outlives the store."""
     from traust_core.v1.repositories import create_database_engine
 
@@ -1787,8 +1162,7 @@ def test_the_orphan_pass_refuses_an_in_memory_store_and_leaves_its_writes_alone(
         writer.connection.exec_driver_sql("INSERT INTO pending VALUES (1)")
         orphans = _orphans(SqlTraustUnitOfWork(memory), store)
         for attempt in (
-            lambda: orphans.sweep(apply=False),
-            lambda: orphans.sweep(apply=True),
+            orphans.sweep,
             orphans.bind,
         ):
             with pytest.raises(ConfigError, match="for durable stores"):

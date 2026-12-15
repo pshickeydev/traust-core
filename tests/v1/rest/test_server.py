@@ -192,27 +192,18 @@ def test_sweep_passes_full_through_to_the_pass(
 
 
 @pytest.mark.parametrize(
-    ("argv", "applied", "found", "status"),
-    [
-        (["--orphans"], False, Orphans(listed=9, orphaned=2, young=1), None),
-        (["--orphans", "--apply"], True, Orphans(listed=9, orphaned=2, deleted=2), None),
-        (["--orphans", "--apply"], True, Orphans(listed=4, orphaned=1), 1),
-    ],
+    ("found", "status"),
+    [(Orphans(listed=9, orphaned=2, young=1), None), (Orphans(listed=4, orphaned=1), 1)],
 )
-def test_sweep_orphans_runs_the_orphan_pass_without_a_retention_window(
+def test_sweep_orphans_counts_without_a_retention_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    argv: list[str],
-    applied: bool,
     found: Orphans,
     status: int | None,
 ) -> None:
-    asked: list[bool] = []
-
-    def sweep(*, apply: bool) -> Orphans:
-        asked.append(apply)
-        if status is not None:  # a failed pass raises, carrying what it did
+    def sweep() -> Orphans:
+        if status is not None:  # a failed count raises, carrying what it counted
             raise IncompletePass(found, RepositoryError("store unavailable"))
         return found
 
@@ -221,17 +212,16 @@ def test_sweep_orphans_runs_the_orphan_pass_without_a_retention_window(
     )
 
     if status is None:
-        server.main(["--config", str(local(tmp_path)), "sweep", *argv])
+        server.main(["--config", str(local(tmp_path)), "sweep", "--orphans"])
     else:
         with pytest.raises(SystemExit) as raised:
-            server.main(["--config", str(local(tmp_path)), "sweep", *argv])
+            server.main(["--config", str(local(tmp_path)), "sweep", "--orphans"])
         assert raised.value.code == status
 
     out = capsys.readouterr().out.strip()
-    assert asked == [applied]
     assert out.startswith(
         f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past 7 days, "
-        f"0:00:00, {found.deleted} deleted, {found.young} still inside it"
+        f"0:00:00, {found.young} still inside it; none deleted"
     )
     assert out.endswith("stopped on RepositoryError") is (status is not None)
 
@@ -249,27 +239,39 @@ def _orphan_in(tmp_path: Path) -> tuple[Path, Path]:
     return config, orphan
 
 
-def test_sweep_orphans_binds_then_deletes_an_old_orphan_from_the_configured_store(
+def test_sweep_orphans_binds_and_counts_an_old_orphan_without_deleting_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config, orphan = _orphan_in(tmp_path)
 
-    with pytest.raises(SystemExit, match="orphan sweep refused: the store is not bound"):
-        server.main(["--config", str(config), "sweep", "--orphans", "--apply"])
-    assert orphan.exists()
+    server.main(["--config", str(config), "sweep", "--orphans"])
+    assert "not bound to this catalog's identity (--bind)" in capsys.readouterr().out
 
-    server.main(["--config", str(config), "sweep", "--orphans", "--bind", "--apply"])
+    server.main(["--config", str(config), "sweep", "--orphans", "--bind"])
 
     out = capsys.readouterr().out
     assert "the store is bound to catalog" in out and "1 orphaned" in out
-    assert not orphan.exists()
+    assert "none deleted" in out and "not bound" not in out
+    assert orphan.exists()
+
+
+def test_sweep_orphans_has_no_apply(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """This release counts orphans only: deleting them is a follow-up, so there is no --apply."""
+    config, orphan = _orphan_in(tmp_path)
+
+    with pytest.raises(SystemExit) as raised:
+        server.main(["--config", str(config), "sweep", "--orphans", "--bind", "--apply"])
+
+    assert raised.value.code == 2
+    assert "unrecognized arguments: --apply" in capsys.readouterr().err
+    assert orphan.exists()
 
 
 def test_sweep_orphans_refuses_a_copy_of_the_database_against_the_same_store(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A `cp` of the SQLite file pointed at the same artifacts folder is a new database: it
-    neither deletes nor binds, and the original still sweeps."""
+    can't bind, its count says it isn't bound, and the original stays bound."""
     config, orphan = _orphan_in(tmp_path)
     server.main(["--config", str(config), "sweep", "--orphans", "--bind"])
     copy = tmp_path / "copy"
@@ -281,22 +283,24 @@ def test_sweep_orphans_refuses_a_copy_of_the_database_against_the_same_store(
         f"artifacts:\n  path: {tmp_path / 'artifacts'}\n"
     )
     assert Context(Config.from_file(copied)).config.artifacts_path() == orphan.parents[2]
+    capsys.readouterr()
 
-    for argv in (["--apply"], ["--bind"], ["--bind", "--apply"]):
-        with pytest.raises(SystemExit, match=r"orphan sweep refused: the store is (bound|not)"):
-            server.main(["--config", str(copied), "sweep", "--orphans", *argv])
+    with pytest.raises(SystemExit, match=r"orphan sweep refused: the store is bound"):
+        server.main(["--config", str(copied), "sweep", "--orphans", "--bind"])
+    server.main(["--config", str(copied), "sweep", "--orphans"])
+    assert "not bound to this catalog's identity" in capsys.readouterr().out
+
+    server.main(["--config", str(config), "sweep", "--orphans"])
+    out = capsys.readouterr().out
+    assert "1 orphaned" in out and "not bound" not in out
     assert orphan.exists()
-
-    server.main(["--config", str(config), "sweep", "--orphans", "--apply"])
-    assert "1 deleted" in capsys.readouterr().out
-    assert not orphan.exists()
 
 
 @pytest.mark.parametrize(
     ("argv", "error"),
     [
-        (["--apply"], "belong to --orphans"),
         (["--bind"], "belong to --orphans"),
+        (["--rebind"], "belong to --orphans"),
         (["--orphans", "--full"], "--full belongs to the retention pass"),
     ],
 )

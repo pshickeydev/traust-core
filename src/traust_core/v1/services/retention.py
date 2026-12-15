@@ -6,9 +6,10 @@ still reads. Kinds the config does not name are kept forever, and assessment-hel
 never pruned — they are the audit record, not a cadence's snapshot.
 
 A window bounds the bytes some artifact row names. Bytes no row names are what a recording left
-when its transaction rolled back after staging; `OrphanedObjects` removes those once they are
-older than a grace period, only from a store bound to this database's engine identity
-(`repositories.sql.store_identity`). Rendered companions, which never get a row, are left alone.
+when its transaction rolled back after staging; `OrphanedObjects` counts those older than a
+grace period (deleting them is a follow-up) and reports whether the store is bound to this
+database's engine identity (`repositories.sql.store_identity`). Rendered companions, which
+never get a row, are left alone.
 """
 
 from __future__ import annotations
@@ -17,9 +18,7 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import nullcontext
 from datetime import datetime, timedelta
-from typing import NamedTuple
 from uuid import UUID
 
 from traust_core.v1.errors import (
@@ -40,7 +39,7 @@ from traust_core.v1.repositories.objects.store import (
     WriteTimes,
 )
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
-from traust_core.v1.services.artifact_publishing import ArtifactLane, HeldBytes, staged_key
+from traust_core.v1.services.artifact_publishing import ArtifactLane, staged_key
 
 log = logging.getLogger(__name__)
 _BATCH = 500  # expired documents read per page of one kind's pass
@@ -48,9 +47,7 @@ _CURSOR = "state/retention/{kind}.json"  # where a kind's pass resumes, in the s
 # Staging and its transaction share one call; bytes younger than this may still be published.
 ORPHAN_GRACE = timedelta(days=7)
 _ARTIFACTS = "artifacts"
-_ORPHAN_BATCH = 50  # keys deleted per hold of the bytes lock: writers wait at most one batch
-# The database the store's orphans are judged against and, on SQLite, the last artifact row
-# committed when its last apply pass ended: {"identity": "<store_identity>", "seen": "<id>"}
+# The database the store's orphans are judged against: {"identity": "<store_identity>"}
 _CATALOG = "state/orphans/catalog.json"
 
 
@@ -238,38 +235,32 @@ class UnreadableBinding(RepositoryError):
 
 
 class Orphans(Dto):
-    """One orphan pass: artifact objects listed, unnamed bytes past the grace period (deleted
-    when applied), unnamed bytes still inside it, and whether the store is bound to this
-    database's identity."""
+    """One orphan count: artifact objects listed, staged bytes no row names past the grace
+    period, those still inside it, and whether the store is bound to this database's
+    identity."""
 
     listed: int = 0
     orphaned: int = 0
-    deleted: int = 0
     young: int = 0
     bound: bool = False
 
 
 class IncompletePass(RepositoryError):
-    """A store or database failure ended the orphan pass early. `found` is what it did before
-    (`found.deleted` bytes are gone), `stopped` the failure's type; the cause is chained."""
+    """A store or database failure ended the orphan count early. `found` is what it counted
+    before, `stopped` the failure's type; the cause is chained."""
 
     def __init__(self, found: Orphans, cause: Exception) -> None:
-        super().__init__(f"the orphan pass stopped after {found.deleted} deleted: {cause}")
+        super().__init__(f"the orphan count stopped after {found.listed} listed: {cause}")
         self.found = found
         self.stopped = type(cause).__name__
 
 
-class _Binding(NamedTuple):
-    identity: str
-    seen: UUID | None  # SQLite: the last row committed when the last apply pass (or bind) ended
-
-
 class OrphanedObjects:
-    """Delete the staged artifact bytes no row names once they are past `ORPHAN_GRACE`: what a
-    recording left when its transaction rolled back after staging. Deleting needs the store
-    bound to this database's engine identity (`bind`; `repositories.sql.store_identity`, which
-    a restored, cloned or copied database never shares), and each batch holds the bytes lock
-    writers of new rows take shared, so a row is never admitted for bytes this pass removed."""
+    """Count the staged artifact bytes no row names, past `ORPHAN_GRACE`: what a recording left
+    when its transaction rolled back after staging. This release only counts them; deleting
+    them is a follow-up. The store is bound to this database's engine identity (`bind`;
+    `repositories.sql.store_identity`, which a restored, cloned or copied database never
+    shares), so the count reports whether this database is the one the store belongs to."""
 
     def __init__(self, objects: ObjectStore, uow: AssessmentsUnitOfWork, clock: Clock) -> None:
         self._objects = objects
@@ -280,16 +271,14 @@ class OrphanedObjects:
         """Bind the store to this database's identity: an operator's call, made once. The
         marker is created only where none is, so racing binds never both win. A store bound to
         another identity (or whose marker is unreadable) is re-bound only with `rebind`: a
-        maintenance handoff, made after the former database's sweeps have stopped; on a store
-        already bound here it re-records the last committed row (SQLite), once a database
-        restored to an earlier point has had its store reconciled. Refused when the identity
-        can't be read whole."""
+        maintenance handoff, made after the former database stopped using the store. Refused
+        when the identity can't be read whole."""
         self._rows.require_durable()
         identity = self._rows.identity()
         if not isinstance(self._objects, CreateOnly):
             raise ConfigError("the object store cannot create a key only where none is")
         marker = ObjectKey.parse(_CATALOG)
-        payload = _payload(identity, self._rows.last_written())
+        payload = json.dumps({"identity": identity}).encode()
         try:
             bound = self._bound_to()
         except UnreadableBinding:
@@ -298,12 +287,12 @@ class OrphanedObjects:
             self._objects.put(marker, payload)
             log.warning("orphan store re-bound to catalog %s over an unreadable marker", identity)
             return identity
-        if bound == identity and not rebind:
+        if bound == identity:
             return identity
         if bound is not None and not rebind:
             raise ConfigError(
-                f"the store is bound to catalog {bound}, not {identity}: stop that catalog's "
-                "sweeps, then re-bind deliberately (--rebind) only if this catalog now owns it"
+                f"the store is bound to catalog {bound}, not {identity}: re-bind deliberately "
+                "(--rebind) only if this catalog now owns it"
             )
         if bound is not None:
             self._objects.put(marker, payload)
@@ -312,10 +301,9 @@ class OrphanedObjects:
             raise ConfigError("another catalog bound the store first")
         return identity
 
-    def sweep(self, *, apply: bool) -> Orphans:
-        """Count the orphans; delete them only when `apply`, the store is bound here and the
-        database still holds the row the last apply pass recorded (SQLite). A store or database
-        failure mid-pass raises `IncompletePass`, carrying what the pass did."""
+    def sweep(self) -> Orphans:
+        """Count the orphans; delete nothing. A store or database failure mid-count raises
+        `IncompletePass`, carrying what it counted."""
         self._rows.require_durable()
         if not isinstance(self._objects, WriteTimes):
             raise ConfigError("the object store cannot tell when bytes were written")
@@ -327,146 +315,34 @@ class OrphanedObjects:
             try:
                 identity: str | None = self._rows.identity()
             except ConfigError as e:
-                if apply:
-                    raise
-                log.warning("orphan sweep counts only, the store can't be bound: %s", e)
+                log.warning("orphan count runs unbound, the store can't be bound: %s", e)
                 identity = None
-            binding = self._binding()
-            bound = identity is not None and binding is not None and binding.identity == identity
-            if apply and not bound:
-                raise ConfigError(
-                    "the store is not bound to this catalog's identity: run the pass with --bind "
-                    "first (a restored or cloned catalog has a new identity and re-binds "
-                    "deliberately)"
-                )
-            if apply:
-                assert binding is not None
-                self._rows.require_no_open_write()
-                self._require_seen(binding)
-                if isinstance(self._objects, ReclamationCheck):
-                    self._objects.check_reclamation()
+            bound = identity is not None and self._bound_to() == identity
             named = self._rows.named()
-            batch: list[ObjectKey] = []
             for key in self._objects.list(_ARTIFACTS):
                 tally["listed"] += 1
-                if staged_key(str(key)) and not _names(key) & named:
-                    batch.append(key)
-                if len(batch) == _ORPHAN_BATCH:
-                    self._collect(
-                        self._objects,
-                        batch,
-                        cutoff,
-                        tally,
-                        apply=apply,
-                        identity=identity,
-                    )
-                    batch = []
-            self._collect(self._objects, batch, cutoff, tally, apply=apply, identity=identity)
-            if apply:
-                assert identity is not None
-                self._record_seen(identity)
+                if not staged_key(str(key)) or _names(key) & named:
+                    continue
+                try:
+                    written = self._objects.written_at(key)
+                except ValidationError:
+                    continue  # a key that resolves outside the store is never touched
+                if written is None:
+                    continue
+                tally["young" if written > cutoff else "orphaned"] += 1
         except (RepositoryError, ValidationError) as e:
             raise IncompletePass(Orphans(**tally, bound=bound), e) from e
         found = Orphans(**tally, bound=bound)
         if found.orphaned or found.young:
             log.info(
-                "orphan sweep listed=%d orphaned=%d deleted=%d young=%d",
+                "orphan count listed=%d orphaned=%d young=%d",
                 found.listed,
                 found.orphaned,
-                found.deleted,
                 found.young,
             )
         return found
 
-    def _collect(
-        self,
-        objects: WriteTimes,
-        batch: list[ObjectKey],
-        cutoff: datetime,
-        tally: Counter[str],
-        *,
-        apply: bool,
-        identity: str | None,
-    ) -> None:
-        if not batch:
-            return
-        # Counting deletes nothing, so it never holds writers back with the lock.
-        guard = (
-            self._rows.bytes_exclusive(identity)
-            if apply and identity is not None
-            else nullcontext(
-                HeldBytes(self._rows.named_among, lambda: None, lambda _: True, lambda: True)
-            )
-        )
-        with guard as held:
-            if apply:
-                assert identity is not None
-                self._still_bound(held, identity)
-            # Under the lock no new row can be admitted: those committed since the pass read
-            # every uri are seen here, and a writer that comes after finds its bytes gone.
-            taken = held.named_among([name for key in batch for name in _names(key)])
-            for key in batch:
-                if _names(key) & taken:
-                    continue
-                try:
-                    # a re-staged identical document rewrites its bytes: read just before deleting
-                    written = objects.written_at(key)
-                    if written is None:
-                        continue
-                    if written > cutoff:
-                        tally["young"] += 1
-                        continue
-                    tally["orphaned"] += 1
-                    if apply:
-                        if not held.still_pinned():
-                            # the lock holds the opened file, not the path: a replacement
-                            # renamed in since judges these bytes, never the old file's rows
-                            raise RepositoryError("the database changed during the pass")
-                        self._objects.delete(key)
-                        tally["deleted"] += 1
-                except ValidationError:
-                    continue  # a key that resolves outside the store is never touched
-
-    def _require_seen(self, binding: _Binding) -> None:
-        """Artifact rows are append-only, so a SQLite store's last committed row is gone only
-        when the database went back to before it (a backup restored in place): every row
-        committed after the restore point is lost, and bytes they named look orphaned. Nothing
-        is deleted until the store is reconciled and re-bound."""
-        if binding.seen is not None and not self._rows.holds(binding.seen):
-            raise ConfigError(
-                f"the database no longer holds artifact {binding.seen}, the last row committed "
-                "when the store's last pass ended: it was restored to an earlier point. "
-                "Reconcile the store, then re-bind deliberately (--rebind)"
-            )
-
-    def _still_bound(self, held: HeldBytes, identity: str) -> _Binding:
-        """Under the bytes lock, the marker as it is now: still bound here (a takeover since
-        means this catalog no longer judges the store), and its witness, which an overlapping
-        pass may have moved on, still held on the connection that decides what goes (a
-        restore since the pass began lost it, and the rows lost with it judge nothing)."""
-        binding = self._binding()
-        if binding is None or binding.identity != identity:
-            raise RepositoryError("the store was re-bound to another catalog during the pass")
-        if binding.seen is not None and not held.holds(binding.seen):
-            raise RepositoryError("the database was restored to an earlier point mid-pass")
-        return binding
-
-    def _record_seen(self, identity: str) -> None:
-        """Record the last committed row for the next pass's check, under the bytes lock: on
-        SQLite writers take turns there, so overlapping passes each record the row committed
-        last when they write, and the witness never moves back. Only while the store is still
-        bound here (a takeover since is never undone); nothing on PostgreSQL."""
-        with self._rows.bytes_exclusive(identity) as held:
-            binding = self._still_bound(held, identity)
-            seen = held.last_written()
-            if seen is not None and seen != binding.seen:
-                self._objects.put(ObjectKey.parse(_CATALOG), _payload(identity, seen))
-
     def _bound_to(self) -> str | None:
-        binding = self._binding()
-        return None if binding is None else binding.identity
-
-    def _binding(self) -> _Binding | None:
         marker = ObjectKey.parse(_CATALOG)
         if not self._objects.exists(marker):  # a never-written local root holds no marker
             return None
@@ -480,20 +356,12 @@ class OrphanedObjects:
                 if attempt:
                     raise RepositoryError("the store's catalog binding changed while read") from e
         try:
-            document = json.loads(raw)
-            identity, seen = document["identity"], document.get("seen")
+            identity = json.loads(raw)["identity"]
             if not isinstance(identity, str) or not identity:
                 raise TypeError("identity is not a non-empty string")
-            if seen is not None and not isinstance(seen, str):
-                raise TypeError("seen is not a string")
-            return _Binding(identity, None if seen is None else UUID(seen))
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            return identity
+        except (ValueError, KeyError, TypeError) as e:
             raise UnreadableBinding("the store's catalog binding is unreadable") from e
-
-
-def _payload(identity: str, seen: UUID | None) -> bytes:
-    document = {"identity": identity} | ({} if seen is None else {"seen": str(seen)})
-    return json.dumps(document).encode()
 
 
 def _names(key: ObjectKey) -> set[str]:

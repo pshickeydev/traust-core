@@ -72,21 +72,6 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         row may locate them absolutely); one read of the whole table."""
         ...
 
-    def names_among(self, names: Collection[str]) -> set[str]:
-        """Those of `names` some row's `uri` or `digest` is."""
-        ...
-
-    def last_written_id(self) -> UUID | None:
-        """On SQLite, the id of the row committed last: rowid order is commit order there (one
-        writer at a time, rows never deleted). None on PostgreSQL, whose rows carry no commit
-        order (a creation time is its statement's, an id is random), or while empty."""
-        ...
-
-    def lock_bytes(self, *, exclusive: bool) -> None:
-        """Writers of new rows hold it shared, the orphan pass exclusive, until the transaction
-        ends; on SQLite the caller's write intent is the lock (needs uow.write())."""
-        ...
-
     def list_for_assessment(
         self,
         assessment_id: UUID,
@@ -217,28 +202,6 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         # No DISTINCT, as for uris_kept: the caller builds a set.
         rows = self._execute("every name", sa.select(self.table.c.uri, self.table.c.digest))
         return {name for row in rows for name in row}
-
-    def names_among(self, names: Collection[str]) -> set[str]:
-        if not names:
-            return set()
-        c = self.table.c
-        stmt = sa.select(c.uri, c.digest).where(sa.or_(c.uri.in_(names), c.digest.in_(names)))
-        rows = self._execute(f"names among {len(names)}", stmt)
-        return {name for row in rows for name in row} & set(names)
-
-    def last_written_id(self) -> UUID | None:
-        if self._connection.dialect.name != "sqlite":
-            return None
-        stmt = sa.select(self.table.c.id).order_by(sa.text("rowid DESC")).limit(1)
-        return self._execute("last written artifact", stmt).scalar_one_or_none()
-
-    def lock_bytes(self, *, exclusive: bool) -> None:
-        if self._connection.dialect.name == "postgresql":
-            take = (
-                sa.func.pg_advisory_xact_lock if exclusive else sa.func.pg_advisory_xact_lock_shared
-            )
-            lock = take(sa.func.hashtext("traust.artifact.bytes"), 0)
-            self._execute("lock artifact bytes", sa.select(lock))
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""

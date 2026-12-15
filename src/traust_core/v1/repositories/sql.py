@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -12,13 +11,12 @@ from types import TracebackType
 from typing import Any, Self, TypeVar
 from urllib.parse import unquote
 from uuid import UUID, uuid4
-from weakref import WeakKeyDictionary
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.pool import NullPool, SingletonThreadPool, StaticPool
+from sqlalchemy.pool import SingletonThreadPool, StaticPool
 from sqlalchemy.util import asbool
 
 from traust_core.v1.errors import ConfigError, ConflictError, NotFoundError, RepositoryError
@@ -42,12 +40,10 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def create_database_engine(url: str | sa.URL, *, pooled: bool = True) -> Engine:
-    """The engine core runs on; `pooled=False` opens a new connection for every checkout."""
+def create_database_engine(url: str | sa.URL) -> Engine:
     postgres = sa.make_url(url).get_backend_name() == "postgresql"
     engine = sa.create_engine(
         url,
-        **({} if pooled else {"poolclass": NullPool}),
         json_serializer=_compact_json,
         hide_parameters=True,
         # The audit's 1.24 GB sort spill guard (work_mem) and the contract schemas on the
@@ -294,22 +290,11 @@ def _sqlite_filename(url: sa.URL) -> str:
     literally, percent signs and all."""
     path = url.database or ""
     if asbool(url.query.get("uri", False)) and path.startswith("file:"):
-        # SQLite's filename ends at the URI's query or fragment (SQLAlchemy appends the
-        # URL's SQLite options, `?vfs=unix`, to the URI it hands over)
-        path = re.split(r"[?#]", path.removeprefix("file:"), maxsplit=1)[0]
+        path = path.removeprefix("file:")
         if path.startswith("//"):  # file://authority/path
             path = "/" + path[2:].partition("/")[2]
         path = unquote(path)
     return path
-
-
-def _opened_filename(engine: Engine) -> str:
-    """The filename SQLite is handed when `engine` connects, as SQLite reads it: the dialect's
-    own connect argument (SQLAlchemy makes a plain path absolute and collapses `..` first, so
-    the raw URL's path can reach a file by another entry)."""
-    (target, *_), params = engine.dialect.create_connect_args(engine.url)
-    query = {"uri": "true"} if params.get("uri") else {}
-    return _sqlite_filename(sa.URL.create("sqlite", database=str(target), query=query))
 
 
 def _relative_sqlite(url: sa.URL) -> bool:
@@ -328,10 +313,6 @@ def _file_identity(file: str) -> str:
             f"the SQLite store's file can't be read for its identity: {e.strerror}"
         ) from e
     return f"sqlite:{found.st_dev}:{found.st_ino}:{path}"
-
-
-# Each engine's unpooled twin (`SqlUnitOfWork.fresh`), made once
-_UNPOOLED: WeakKeyDictionary[Engine, Engine] = WeakKeyDictionary()
 
 
 class SqlUnitOfWork:
@@ -473,58 +454,6 @@ class SqlUnitOfWork:
             )
         with self as uow:
             return store_identity(uow.connection)
-
-    def fresh(self) -> SqlUnitOfWork:
-        """A sibling scope whose connection is opened anew for each use, never taken from the
-        pool: on SQLite a pooled connection can outlive a replacement of its file and keep
-        reading the old one, while a new one opens the file the path names now. Elsewhere,
-        `independent()`."""
-        if self._engine.url.get_backend_name() != "sqlite":
-            return self.independent()
-        unpooled = _UNPOOLED.get(self._engine)
-        if unpooled is None:
-            unpooled = _UNPOOLED[self._engine] = create_database_engine(
-                self._engine.url, pooled=False
-            )
-        return type(self)(unpooled)
-
-    @contextmanager
-    def pinned(self, identity: str) -> Iterator[Self]:
-        """A write scope on the store whose identity is `identity`, or a `RepositoryError`. On
-        SQLite it is a `fresh` connection, and the path names that file both before it opens
-        and once it holds the write lock, so the connection opened it; on PostgreSQL the
-        identity is the server's own, read on the scope's connection."""
-        if self._engine.url.get_backend_name() != "sqlite":
-            with self.write() as uow:
-                if uow.store_identity() != identity:
-                    raise RepositoryError("the database changed during the pass")
-                yield uow
-            return
-        before = _file_identity(_opened_filename(self._engine))
-        with self.fresh().write() as uow:
-            if before != identity or uow.store_identity() != identity:
-                raise RepositoryError("the database changed during the pass")
-            yield uow  # type: ignore[misc]
-
-    def pins(self, identity: str) -> bool:
-        """Whether the configured path, resolved again (through any symlink), still names the
-        SQLite file `identity` names: a write lock holds the opened file, not its directory
-        entry, so a replacement renamed in or a symlink retargeted under a held scope shows
-        only here (checked just before each irreversible step). Always true on
-        PostgreSQL, whose identity is the server's."""
-        if self._engine.url.get_backend_name() != "sqlite":
-            return True
-        try:
-            return _file_identity(_opened_filename(self._engine)) == identity
-        except ConfigError:
-            return False
-
-    def pending_write(self) -> bool:
-        """Whether this open scope holds uncommitted SQLite writes (another connection's
-        write would wait on them, and a read of them may yet roll back)."""
-        if self._connection is None or self._connection.dialect.name != "sqlite":
-            return False
-        return bool(self._connection.connection.driver_connection.in_transaction)
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so

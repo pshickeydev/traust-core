@@ -35,8 +35,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "sweep":
-        if not args.orphans and (args.apply or args.bind or args.rebind):
-            parser.error("--apply, --bind and --rebind belong to --orphans")
+        if not args.orphans and (args.bind or args.rebind):
+            parser.error("--bind and --rebind belong to --orphans")
         if args.orphans and args.full:
             parser.error("--full belongs to the retention pass, not --orphans")
     config = Config.from_file(args.config) if args.config else Config()
@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "sweep":
         if args.orphans:
-            _sweep_orphans(config, apply=args.apply, bind=args.bind, rebind=args.rebind)
+            _sweep_orphans(config, bind=args.bind, rebind=args.rebind)
         else:
             _sweep(config, full=args.full)
         return
@@ -161,19 +161,19 @@ def _sweep(config: Config, *, full: bool = False) -> None:
         raise SystemExit(1)
 
 
-def _sweep_orphans(config: Config, *, apply: bool, bind: bool, rebind: bool) -> None:
-    """The one-shot orphan pass: staged artifact bytes no row names, past the grace period.
-    It only counts them unless `apply`; `bind` first binds the store to this catalog's
+def _sweep_orphans(config: Config, *, bind: bool, rebind: bool) -> None:
+    """The one-shot orphan count: staged artifact bytes no row names, past the grace period;
+    nothing is deleted (that is a follow-up). `bind` first binds the store to this catalog's
     identity, `rebind` takes it over from another identity. A refusal or a store failure fails
-    the command with its reason, never a traceback; a pass a failure ended early also prints
-    what it did before."""
+    the command with its reason, never a traceback; a count a failure ended early also prints
+    what it counted before."""
     context = Context(config)
     context.configure_logging()
     try:
         orphans = context.orphans(context.unit_of_work(SqlTraustUnitOfWork))
         if bind or rebind:
             print(f"the store is bound to catalog {orphans.bind(rebind=rebind)}")
-        found = orphans.sweep(apply=apply)
+        found = orphans.sweep()
     except IncompletePass as e:
         print(f"{_orphan_tally(e.found)}, stopped on {e.stopped}")
         raise SystemExit(1) from e
@@ -186,7 +186,7 @@ def _sweep_orphans(config: Config, *, apply: bool, bind: bool, rebind: bool) -> 
 def _orphan_tally(found: Orphans) -> str:
     return (
         f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past "
-        f"{ORPHAN_GRACE}, {found.deleted} deleted, {found.young} still inside it"
+        f"{ORPHAN_GRACE}, {found.young} still inside it; none deleted"
         + ("" if found.bound else "; the store is not bound to this catalog's identity (--bind)")
     )
 
@@ -337,16 +337,14 @@ def _parser() -> argparse.ArgumentParser:
     sweep.add_argument(
         "--orphans",
         action="store_true",
-        help="instead, count the staged artifact bytes no row names, past the grace period",
-    )
-    sweep.add_argument(
-        "--apply", action="store_true", help="with --orphans, delete the bytes it counts"
+        help="instead, count the staged artifact bytes no row names, past the grace period "
+        "(it deletes nothing)",
     )
     sweep.add_argument(
         "--bind",
         action="store_true",
         help="with --orphans, first bind the store to this catalog's identity (once, by the "
-        "catalog that wrote it); --apply refuses an unbound store",
+        "catalog that wrote it)",
     )
     sweep.add_argument(
         "--rebind",

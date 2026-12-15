@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import Any, Generic, NamedTuple, Protocol, TypeVar
+from typing import Any, Generic, Protocol, TypeVar
 from uuid import UUID
 
 from traust_core.v1.errors import (
@@ -147,15 +146,10 @@ class PublishSpecs:
         return sorted(self._specs)
 
 
-def record_artifact(
-    uow: AssessmentsUnitOfWork, artifact: Artifact, objects: ObjectStore | None = None
-) -> Artifact:
-    """One writer for artifact metadata; the aggregate's caller commits. Pass the store the
-    caller just wrote the bytes to: a new row is admitted only while they are still there."""
+def record_artifact(uow: AssessmentsUnitOfWork, artifact: Artifact) -> Artifact:
+    """One writer for artifact metadata; the aggregate's caller commits."""
     if artifact.assessment_id is None:
-        return _record_imported_with_status(uow, artifact, objects=objects)[0]
-    if objects is not None:
-        return _record_artifact_with_status(uow, artifact, objects)[0]
+        return _record_imported_with_status(uow, artifact)[0]
     known = uow.artifacts.get_or_add(artifact)
     if known.kind != artifact.kind:
         raise IntegrityError(f"artifact {known.id}: digest already recorded as {known.kind}")
@@ -163,17 +157,11 @@ def record_artifact(
 
 
 def _record_artifact_with_status(
-    uow: AssessmentsUnitOfWork, artifact: Artifact, objects: ObjectStore | None = None
+    uow: AssessmentsUnitOfWork, artifact: Artifact
 ) -> tuple[Artifact, bool]:
-    guarded = objects is not None and staged_key(artifact.uri)
-    if guarded:
-        uow.artifacts.lock_bytes(exclusive=False)
     known, created = uow.artifacts.get_or_add_with_status(artifact)
     if known.kind != artifact.kind:
         raise IntegrityError(f"artifact {known.id}: digest already recorded as {known.kind}")
-    if guarded and created and not objects.exists(ObjectKey.parse(known.uri)):  # type: ignore[union-attr]
-        # the orphan pass reclaimed the bytes between staging and this row: stage them again
-        raise IntegrityError(f"artifact {artifact.kind} {artifact.digest}: its bytes are gone")
     return known, created
 
 
@@ -202,8 +190,6 @@ def _record_imported_with_status(
     artifact: Artifact,
     successor: _Successor | None = None,
     head: Callable[[Artifact | None], Artifact | None] | None = None,
-    *,
-    objects: ObjectStore | None = None,
 ) -> tuple[Artifact, bool]:
     """Serialize a kind's prior check and time-gated insert; the caller commits."""
     with uow.write():
@@ -211,7 +197,7 @@ def _record_imported_with_status(
         latest = uow.artifacts.latest_imported(artifact.kind)
         if successor is not None:
             successor.require_latest(artifact.kind, latest if head is None else head(latest))
-        row, created = _record_artifact_with_status(uow, artifact, objects)
+        row, created = _record_artifact_with_status(uow, artifact)
         if successor is not None:
             successor.require_newest(artifact.kind, row, latest, created)
         return row, created
@@ -221,25 +207,6 @@ def stored_bytes(objects: ObjectStore, row: Artifact) -> bytes:
     """An artifact row's bytes, checked against the digest it was recorded with: one read of
     the object (a `stat` first would read it all again on the local and S3 stores)."""
     return objects.read(ObjectKey.parse(row.uri), row.digest)
-
-
-def _holds(uow: AssessmentsUnitOfWork, artifact_id: UUID) -> bool:
-    try:
-        uow.artifacts.get(artifact_id)
-    except NotFoundError:
-        return False
-    return True
-
-
-class HeldBytes(NamedTuple):
-    """What a holder of the bytes lock reads, on the connection holding it: which of some
-    names rows name, the last committed row (`last_written_id`), whether a row exists, and
-    whether the store still names the database the scope is pinned to (`pins`)."""
-
-    named_among: Callable[[Collection[str]], set[str]]
-    last_written: Callable[[], UUID | None]
-    holds: Callable[[UUID], bool]
-    still_pinned: Callable[[], bool]
 
 
 class ArtifactLane:
@@ -272,16 +239,11 @@ class ArtifactLane:
         with self._uow as uow:
             return uow.artifacts.names()
 
-    def named_among(self, names: Collection[str]) -> set[str]:
-        """Which of `names` some row names."""
-        with self._uow as uow:
-            return uow.artifacts.names_among(names)
-
     def identity(self) -> str:
         """The database engine's identity of this store (`repositories.sql.store_identity`),
-        read on a `fresh` connection of its own, never in a caller's open transaction (a
-        refused read can't leave it rollback-only); `ConfigError` when it can't be read whole."""
-        with self._uow.fresh() as uow:
+        read on a connection of its own, never in a caller's open transaction (a refused read
+        can't leave it rollback-only); `ConfigError` when it can't be read whole."""
+        with self._uow.independent() as uow:
             return uow.store_identity()
 
     def require_durable(self) -> None:
@@ -290,41 +252,7 @@ class ArtifactLane:
         if self._uow.in_memory():
             raise ConfigError(
                 "the orphan pass is for durable stores: an in-memory SQLite store can share one "
-                "connection across scopes and vanishes with them, so it never counts, binds or "
-                "sweeps one"
-            )
-
-    def last_written(self) -> UUID | None:
-        """The last committed artifact row's id on SQLite (`last_written_id`), read on a
-        `fresh` connection of its own; None on PostgreSQL or while the table is empty."""
-        with self._uow.fresh() as uow:
-            return uow.artifacts.last_written_id()
-
-    def holds(self, artifact_id: UUID) -> bool:
-        """Whether a committed row has this id, read on a `fresh` connection of its own."""
-        with self._uow.fresh() as uow:
-            return _holds(uow, artifact_id)
-
-    def require_no_open_write(self) -> None:
-        """Refuse inside a caller's uncommitted SQLite write: the pass's own connections would
-        wait on it, and rows read from it may yet roll back."""
-        if self._uow.pending_write():
-            raise ConfigError(
-                "the apply pass runs on its own connections: commit or roll back the open write "
-                "first"
-            )
-
-    @contextmanager
-    def bytes_exclusive(self, identity: str) -> Iterator[HeldBytes]:
-        """Hold the bytes lock exclusively for one batch, on a scope pinned to the store whose
-        identity is `identity` (`pinned`: a `RepositoryError` otherwise); yields its reads."""
-        with self._uow.pinned(identity) as uow:
-            uow.artifacts.lock_bytes(exclusive=True)
-            yield HeldBytes(
-                uow.artifacts.names_among,
-                uow.artifacts.last_written_id,
-                lambda artifact_id: _holds(uow, artifact_id),
-                lambda: uow.pins(identity),
+                "connection across scopes and vanishes with them, so it never counts or binds one"
             )
 
 
@@ -799,13 +727,14 @@ class ArtifactPublisher:
         if sha256_hex(payload) != expected_digest:
             raise IntegrityError(f"{artifact.name}: companion diff digest does not match report")
         self._check_companion(spec.name, kind, payload)
+        # NEED(artifacts: orphaned object GC): collect bytes left unreferenced by metadata rollback.
         stored = self._objects.put(
             ObjectKey.parse(f"artifacts/{artifact.schema}/{expected_digest}-{kind.value}"), payload
         )
         return StagedCompanion(kind, stored, started, self)
 
     def record_companion(self, staged: StagedCompanion) -> ArtifactRef:
-        """Index a staged companion in the caller's transaction; a new row checks its bytes."""
+        """Index a staged companion in the caller's transaction, without object I/O."""
         if staged._publisher is not self:
             raise ValidationError("staged companion belongs to a different publisher")
         with self._uow as uow:
@@ -816,7 +745,6 @@ class ArtifactPublisher:
                     kind=staged.kind.value,
                     uri=str(staged.primary.key),
                 ),
-                self._objects,
             )
             uow.commit()
         assert row.id is not None
@@ -849,7 +777,6 @@ class ArtifactPublisher:
                 ),
                 successor,
                 None if successor is None else lambda row: _live_head(self._objects, row),
-                objects=self._objects,
             )
             uow.commit()
         assert row.id is not None
