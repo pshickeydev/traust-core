@@ -487,12 +487,51 @@ class RiskRating(Model):
 
 
 class ExposureKey(Model):
-    """A finding a known advisory reaches is identified by (repository, advisory, package)."""
+    """A finding a known advisory reaches is identified by (repository, advisory, package), and
+    whether the package is forked or vendored code (`fork`): its fix differs from an import's.
+    A distro package's key names its distribution too, where its package URL does
+    (`distribution`, traust-contracts#214): one distribution's package is never another's."""
 
     advisory_id: UUID
     advisory: str
     ecosystem: str
     package: str
+    fork: bool = False
+    distribution: str | None = None
+
+
+class StatedPackage(Model):
+    """The package a filing's `finding.dependency` block names (contracts 0011): what intake
+    records the finding against, whether or not its advisory is stored."""
+
+    ecosystem: pydantic.StrictStr | None = None
+    module: pydantic.StrictStr
+    purl: pydantic.StrictStr | None = None
+    # as stated: None when the block doesn't say, which the contract reads as an import
+    fork: pydantic.StrictBool | None = None
+
+    @classmethod
+    def of(cls, dependency: SchemaView | None) -> StatedPackage | None:
+        """The block's package; None when it names no module. A block of another shape is
+        refused, never read as no package."""
+        if dependency is None:
+            return None
+        if not isinstance(dependency, SchemaView):
+            raise ValidationError("a finding's dependency is not an object")
+        if not dependency.module:
+            return None
+        try:
+            return cls(
+                ecosystem=dependency.ecosystem or None,
+                module=dependency.module,
+                purl=dependency.purl,
+                fork=dependency.fork,
+            )
+        except pydantic.ValidationError as e:
+            problems = e.error_count()
+            raise ValidationError(
+                f"a finding's dependency is malformed ({problems} problem(s))"
+            ) from e
 
 
 def _owasp_llm(entry: SchemaView) -> tuple[OwaspLlmCategory, ...]:
@@ -536,12 +575,19 @@ class FindingCandidate(Model):
     cvss_score: Decimal | None = None
     confidence: Confidence | None = None
     exposure: ExposureKey | None = None
+    package: StatedPackage | None = None
     # A policy check: identity is `rule` on `resources` (every resource the check names, located
     # or not), on the locations' paths only when it names none.
     policy: bool = False
     resources: tuple[str, ...] = ()
     finding_id: UUID | None = None  # the recorded finding this report confirms, not a new one
     suppression: Suppression | None = None
+
+    @property
+    def fork(self) -> bool:
+        """Whether the dependency is a fork: the one marker its identity, its row and the
+        rebaseline ladder read (unstated is an import)."""
+        return self.package is not None and self.package.fork is True
 
     @classmethod
     def parse_many(
@@ -651,6 +697,7 @@ class FindingCandidate(Model):
                 if entry.cvss and entry.cvss.score is not None
                 else None
             ),
+            package=StatedPackage.of(getattr(entry, "dependency", None)),
         )
 
     @classmethod
@@ -673,6 +720,7 @@ class FindingCandidate(Model):
                 cvss_score=(
                     Decimal(str(e.cvss.score)) if e.cvss and e.cvss.score is not None else None
                 ),
+                package=StatedPackage.of(getattr(e, "dependency", None)),
             )
             for e in entries
         ]
@@ -727,6 +775,11 @@ class Finding(Entity):
     fingerprint: str
     kind: FindingKind | str | None = Field(default=None, union_mode="left_to_right")
     title: str
+    # the un-hashed inputs of its exposure identity (contracts 0011): its package, a distro
+    # package's distribution (its package URL namespace) and the fork marker; no view carries them
+    package_id: UUID | None = Field(default=None, exclude=True)
+    distribution: str | None = Field(default=None, exclude=True)
+    fork: bool = Field(default=False, exclude=True)
 
 
 # A report's claims can't change after the fact: occurrence and location rows are append-only and
@@ -969,6 +1022,8 @@ class Restatement(Model):
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
 # core's own actor for a D18 re-application of an admitted challenged vector
 REAPPLIER = "machine:traust-core-rating"
+# core's own actor for a settled rebaseline's move (its `baseline_rewrite` from -> to)
+REBASELINER = "machine:traust-core-rebaseline"
 MOVE_FIELDS = (
     "from_fingerprint_algo",
     "from_fingerprint",
@@ -992,7 +1047,11 @@ def statement_key(decision: Decision) -> StatementKey:
     judged = {k: str(v) if (v := getattr(decision, k)) is not None else None for k in _JUDGED}
     if decision.challenged_cvss_vector is not None:  # only when set: historical keys never move
         judged["challenged_cvss_vector"] = decision.challenged_cvss_vector
-    if decision.actor == REAPPLIER:  # each re-application is its own transition, at its time
+    if decision.from_fingerprint is not None:  # a move, only when set: historical keys never move
+        judged |= {
+            k: str(v) if (v := getattr(decision, k)) is not None else None for k in MOVE_FIELDS
+        }
+    if decision.actor in (REAPPLIER, REBASELINER):  # each is its own transition, at its time
         judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
@@ -1797,6 +1856,8 @@ class TriageItem(Model):
     is None."""
 
     finding: Finding
+    # the finding's dependency is forked or vendored code, not an imported package
+    fork: bool = False
     occurrence: Occurrence
     locations: tuple[Location, ...] = ()
     precedents: tuple[Precedent, ...] = ()

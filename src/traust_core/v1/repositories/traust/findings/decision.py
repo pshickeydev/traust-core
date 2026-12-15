@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from heapq import merge
 from typing import Any, Protocol
 from uuid import UUID
@@ -92,6 +92,16 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
         ...
 
     def list_finding_ids_with_claims(self) -> list[UUID]: ...
+
+    def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
+        """These findings' recorded moves (a `baseline_rewrite` recording from and to), oldest
+        first, in bounded batches."""
+        ...
+
+    def newest_move_lead(self, finding_ids: Collection[UUID]) -> timedelta | None:
+        """How far these findings' newest recorded move is dated ahead of the database clock
+        (negative once the clock has passed it); None when they have none."""
+        ...
 
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
         """Findings any decision ever judged `validity`: the candidates for that folded answer."""
@@ -271,6 +281,42 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
             .distinct()
         )
         return list(self._execute("findings with retained claims", stmt).scalars())
+
+    def newest_move_lead(self, finding_ids: Collection[UUID]) -> timedelta | None:
+        c = self.table.c
+        postgres = self._connection.dialect.name == "postgresql"
+        now = sa.literal_column(
+            "clock_timestamp()" if postgres else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        )
+        lead: timedelta | None = None
+        for batch in self._batches(finding_ids):
+            stmt = sa.select(sa.func.max(c.created_at), now).where(
+                c.finding_id.in_(batch), c.from_fingerprint.is_not(None)
+            )
+            newest, clock = self._execute("newest move lead", stmt).one()
+            if newest is None:
+                continue
+            at = clock if postgres else datetime.fromisoformat(clock)
+            lead = newest - at if lead is None else max(lead, newest - at)
+        return lead
+
+    def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
+        c = self.table.c
+        found: list[Decision] = []
+        for batch in self._batches(finding_ids):
+            stmt = (
+                sa.select(self.table)
+                .where(
+                    c.finding_id.in_(batch),
+                    c.reason == DecisionReason.BASELINE_REWRITE,
+                    c.from_fingerprint.is_not(None),
+                )
+                .order_by(c.created_at, c.id)
+            )
+            found += [
+                self._to_record(r) for r in self._execute("rebaseline moves", stmt).mappings()
+            ]
+        return sorted(found, key=lambda d: (d.created_at, str(d.id)))
 
     def list_finding_ids_for_review(self) -> list[UUID]:
         c = self.table.c
