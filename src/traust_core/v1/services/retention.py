@@ -259,12 +259,13 @@ class Orphans(Dto):
 
 class IncompletePass(RepositoryError):
     """A store or database failure ended the orphan count early. `found` is what it counted
-    before, `stopped` the failure's type; the cause is chained."""
+    before, `stopped` the failure's type and `reason` its message; the cause is chained."""
 
     def __init__(self, found: Orphans, cause: Exception) -> None:
         super().__init__(f"the orphan count stopped after {found.listed} listed: {cause}")
         self.found = found
         self.stopped = type(cause).__name__
+        self.reason = str(cause)
 
 
 class OrphanedObjects:

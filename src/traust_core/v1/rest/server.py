@@ -175,7 +175,8 @@ def _sweep_orphans(config: Config, *, bind: bool, rebind: bool) -> None:
             print(f"the store is bound to catalog {orphans.bind(rebind=rebind)}")
         found = orphans.sweep()
     except IncompletePass as e:
-        print(f"{_orphan_tally(e.found)}, stopped on {e.stopped}")
+        # what it counted, and why it stopped (the reason, never just its type)
+        print(f"{_orphan_tally(e.found, hint=False)}, stopped on {e.stopped}: {e.reason}")
         raise SystemExit(1) from e
     except (ConfigError, RepositoryError, ValidationError) as e:
         # a string SystemExit prints only its message; the cause stays for whoever catches it
@@ -183,11 +184,14 @@ def _sweep_orphans(config: Config, *, bind: bool, rebind: bool) -> None:
     print(_orphan_tally(found))
 
 
-def _orphan_tally(found: Orphans) -> str:
+def _orphan_tally(found: Orphans, *, hint: bool = True) -> str:
+    """The count's line; `hint` adds the --bind hint for an unbound store (never on a count a
+    failure stopped, whose reason is what to act on)."""
+    unbound = "; the store is not bound to this catalog's identity (--bind)"
     return (
         f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past "
         f"{ORPHAN_GRACE}, {found.young} still inside it; none deleted"
-        + ("" if found.bound else "; the store is not bound to this catalog's identity (--bind)")
+        + ("" if found.bound or not hint else unbound)
     )
 
 

@@ -223,7 +223,9 @@ def test_sweep_orphans_counts_without_a_retention_window(
         f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past 7 days, "
         f"0:00:00, {found.young} still inside it; none deleted"
     )
-    assert out.endswith("stopped on RepositoryError") is (status is not None)
+    if status is not None:  # the reason, never just its type, and no misleading --bind hint
+        assert out.endswith("stopped on RepositoryError: store unavailable")
+        assert "--bind" not in out
 
 
 def _orphan_in(tmp_path: Path) -> tuple[Path, Path]:

@@ -237,7 +237,7 @@ class LocalObjectStore:
         through a symlink); a malformed location names nothing."""
         try:
             parts = urlsplit(uri)
-            if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
+            if parts.scheme != "file" or parts.netloc.lower() not in ("", "localhost"):
                 return None
             located = Path(unquote(parts.path)).resolve()
             relative = located.relative_to(self._rooted(missing_ok=True))

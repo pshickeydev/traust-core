@@ -699,6 +699,7 @@ def test_bytes_published_during_the_walk_are_not_counted(
     [
         ("file://{root}/{key}", 0),  # this store's own location for the key
         ("file://localhost{root}/{key}", 0),
+        ("file://LOCALHOST{root}/{key}", 0),  # a URI host is case-insensitive
         ("file://{root}/{encoded}", 0),  # percent-encoded, decoded as a URI path is
         ("file://{root}/elsewhere/{key}", 1),  # the same key under another root
         ("s3://bucket/{key}", 1),  # another store altogether
@@ -766,6 +767,28 @@ def test_a_location_through_the_configured_symlinked_root_names_its_key(
     key = ObjectKey.parse(f"artifacts/verification/{_hex(1)}.json")
     _age(real, store.put(key, b"{}").key, OLD)
     seed.artifact(kind="verification", digest=_hex(1), uri=f"file://{linked}/{key}")
+
+    assert _bound(uow, seed, store).sweep().orphaned == 0
+
+
+def test_a_row_published_mid_walk_at_an_encoded_location_is_not_counted(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """The recheck decides by the store's own reading of a location (decoded, query dropped),
+    never by matching its raw text."""
+    key = ObjectKey.parse(f"artifacts/verification/{_hex(1)}.json")
+    encoded = f"file://{tmp_path.resolve()}/{str(key).replace('verification', 'verific%61tion')}"
+
+    class PublishedDuringTheWalk(LocalObjectStore):
+        def list(self, prefix: str = "") -> Iterator[ObjectKey]:
+            for listed in super().list(prefix):
+                if listed == key:
+                    seed.artifact(kind="verification", digest=_hex(1), uri=f"{encoded}?v=1")
+                    uow.commit()
+                yield listed
+
+    store = PublishedDuringTheWalk(tmp_path)
+    _age(tmp_path, store.put(key, b"{}").key, OLD)
 
     assert _bound(uow, seed, store).sweep().orphaned == 0
 
