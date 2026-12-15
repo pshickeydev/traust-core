@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import boto3
 import pytest
@@ -20,11 +20,9 @@ from moto import mock_aws
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import (
-    SQL_BACKENDS,
     contract_db,
     lift_append_only_guards,
     postgres_clone,
-    postgres_logical_copy,
     postgres_restore,
     postgres_role_without,
 )
@@ -789,16 +787,15 @@ def _lose(engine: Engine, row: Artifact) -> None:
         uow.commit()
 
 
-@pytest.mark.parametrize("backend", SQL_BACKENDS)
 def test_a_database_without_a_row_the_last_pass_saw_is_refused_until_rebound(
-    backend: str, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
-    """The newest row the store's last apply pass saw is gone: the database went back to an
-    earlier point, so bytes its lost rows named look orphaned. --apply refuses until a
+    """The last row the store's last apply pass saw committed is gone: the database went back
+    to an earlier point, so bytes its lost rows named look orphaned. --apply refuses until a
     deliberate --rebind, made once the store is reconciled."""
     root = tmp_path / "objects"
     store = LocalObjectStore(root)
-    with contract_db(backend, tmp_path) as engine:
+    with contract_db("sqlite", tmp_path) as engine:
         with SqlTraustUnitOfWork(engine) as uow:
             _orphans(uow, store).bind()
         lost = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
@@ -821,6 +818,115 @@ def test_a_database_without_a_row_the_last_pass_saw_is_refused_until_rebound(
 
             orphans.bind(rebind=True)
             assert orphans.sweep(apply=True).deleted == 1
+
+
+def _insert(engine: Engine, uri: str, digest: str, created_at: str | None = None) -> UUID:
+    """A row, its creation time set by hand when given (a long transaction's statement time)."""
+    row = uuid4()
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO artifact (id, digest, kind, uri, created_at) VALUES (?, ?, ?, ?, "
+            "COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ','now')))",
+            (str(row), digest, "verification", uri, created_at),
+        )
+    return row
+
+
+def _seen(store: ObjectStore) -> str | None:
+    return json.loads(store.get(store.stat(ObjectKey.parse("state/orphans/catalog.json")))).get(
+        "seen"
+    )
+
+
+def test_the_witness_is_the_last_row_committed_not_the_latest_creation_time(
+    tmp_path: Path,
+) -> None:
+    """A row's creation time is when its statement ran, not when it committed: the witness is
+    the row SQLite committed last (rowid order: one writer at a time, rows never deleted)."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    lost = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    with contract_db("sqlite", tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
+        _insert(engine, "artifacts/verification/early.json", _hex(2), "2999-01-01T00:00:00.000Z")
+        last = _insert(engine, str(lost), _hex(1))
+        with SqlTraustUnitOfWork(engine) as uow:
+            assert _orphans(uow, store).sweep(apply=True).deleted == 0
+        assert _seen(store) == str(last)
+
+        with engine.begin() as connection:  # back to before the last commit
+            lift_append_only_guards(connection, "artifact")
+            connection.exec_driver_sql("DELETE FROM artifact WHERE id = ?", (str(last),))
+        with SqlTraustUnitOfWork(engine) as uow, pytest.raises(ConfigError, match="earlier point"):
+            _orphans(uow, store).sweep(apply=True)
+    assert store.exists(lost)
+
+
+def test_an_older_pass_finishing_last_never_moves_the_witness_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    with contract_db("sqlite", tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            _orphans(uow, store).bind()
+        _insert(engine, "artifacts/verification/one.json", _hex(1))
+        older = _orphans(SqlTraustUnitOfWork(engine), store)
+        named = older._rows.named
+        newer: list[UUID] = []
+
+        def a_newer_pass_finishes_meanwhile() -> set[str]:
+            newer.append(_insert(engine, "artifacts/verification/two.json", _hex(2)))
+            _orphans(SqlTraustUnitOfWork(engine), store).sweep(apply=True)
+            return named()
+
+        monkeypatch.setattr(older._rows, "named", a_newer_pass_finishes_meanwhile)
+        older.sweep(apply=True)
+
+    assert _seen(store) == str(newer[0])
+
+
+@pytest.mark.integration
+def test_a_postgres_pass_records_no_witness(tmp_path: Path) -> None:
+    """PostgreSQL rows carry no commit order (a creation time is the statement's, an id is
+    random), so no row can stand for everything a pass saw: none is recorded, and a recovery
+    to an earlier point is the operator's to reconcile (README)."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    with contract_db("postgres", tmp_path) as engine, SqlTraustUnitOfWork(engine) as uow:
+        Seed(uow).artifact(kind="verification", digest=_hex(1), uri="artifacts/x/1.json")
+        uow.commit()
+        _orphans(uow, store).bind()
+        _orphans(uow, store).sweep(apply=True)
+    assert _seen(store) is None
+
+
+def test_a_sweep_on_a_connection_to_a_replaced_file_never_deletes(tmp_path: Path) -> None:
+    """A pooled connection still open on the file a replacement unlinked: the path names the
+    replacement, so its identity matches a deliberate re-bind, while the connection reads the
+    old rows. The batch proves its lock holds the path's file before trusting them."""
+    root = tmp_path / "objects"
+    store = LocalObjectStore(root)
+    database = tmp_path / "contract.db"
+    key = _aged(store, root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+        shutil.copyfile(database, tmp_path / "replacement.db")
+        replacement = create_database_engine(f"sqlite:///{tmp_path / 'replacement.db'}")
+        try:
+            _insert(replacement, str(key), _hex(1))  # only the replacement names the bytes
+        finally:
+            replacement.dispose()
+        with engine.connect() as connection:  # one pooled connection, on the old file
+            connection.exec_driver_sql("SELECT 1")
+        (tmp_path / "replacement.db").replace(database)
+
+        orphans = _orphans(SqlTraustUnitOfWork(engine), store)
+        orphans.bind(rebind=True)  # the path's identity: the replacement's
+        with pytest.raises(IncompletePass, match="replaced"):
+            orphans.sweep(apply=True)
+    assert store.exists(key)
 
 
 def test_a_sqlite_file_restored_in_place_is_refused_until_rebound(tmp_path: Path) -> None:
@@ -850,7 +956,7 @@ def test_a_sqlite_file_restored_in_place_is_refused_until_rebound(tmp_path: Path
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("copy", [postgres_clone, postgres_logical_copy, postgres_restore])
+@pytest.mark.parametrize("copy", [postgres_clone, postgres_restore])
 def test_a_cloned_or_restored_postgres_store_refuses_the_originals_store(
     tmp_path: Path, copy: Callable[[Engine], AbstractContextManager[Engine]]
 ) -> None:

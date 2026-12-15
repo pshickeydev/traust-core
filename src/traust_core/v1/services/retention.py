@@ -40,7 +40,7 @@ from traust_core.v1.repositories.objects.store import (
     WriteTimes,
 )
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
-from traust_core.v1.services.artifact_publishing import ArtifactLane, staged_key
+from traust_core.v1.services.artifact_publishing import ArtifactLane, HeldBytes, staged_key
 
 log = logging.getLogger(__name__)
 _BATCH = 500  # expired documents read per page of one kind's pass
@@ -49,8 +49,8 @@ _CURSOR = "state/retention/{kind}.json"  # where a kind's pass resumes, in the s
 ORPHAN_GRACE = timedelta(days=7)
 _ARTIFACTS = "artifacts"
 _ORPHAN_BATCH = 50  # keys deleted per hold of the bytes lock: writers wait at most one batch
-# The database the store's orphans are judged against, and the newest artifact row its last
-# apply pass saw: {"identity": "<store_identity>", "seen": "<artifact id>"} ("seen" optional)
+# The database the store's orphans are judged against and, on SQLite, the last artifact row
+# committed when its last apply pass ended: {"identity": "<store_identity>", "seen": "<id>"}
 _CATALOG = "state/orphans/catalog.json"
 
 
@@ -261,7 +261,7 @@ class IncompletePass(RepositoryError):
 
 class _Binding(NamedTuple):
     identity: str
-    seen: UUID | None  # the newest artifact row the last apply pass (or the bind) saw
+    seen: UUID | None  # SQLite: the last row committed when the last apply pass (or bind) ended
 
 
 class OrphanedObjects:
@@ -281,14 +281,15 @@ class OrphanedObjects:
         marker is created only where none is, so racing binds never both win. A store bound to
         another identity (or whose marker is unreadable) is re-bound only with `rebind`: a
         maintenance handoff, made after the former database's sweeps have stopped; on a store
-        already bound here it re-records the newest row, once a database restored to an earlier
-        point has had its store reconciled. Refused when the identity can't be read whole."""
+        already bound here it re-records the last committed row (SQLite), once a database
+        restored to an earlier point has had its store reconciled. Refused when the identity
+        can't be read whole."""
         self._rows.require_durable()
         identity = self._rows.identity()
         if not isinstance(self._objects, CreateOnly):
             raise ConfigError("the object store cannot create a key only where none is")
         marker = ObjectKey.parse(_CATALOG)
-        payload = _payload(identity, self._rows.newest())
+        payload = _payload(identity, self._rows.last_written())
         try:
             bound = self._bound_to()
         except UnreadableBinding:
@@ -313,7 +314,7 @@ class OrphanedObjects:
 
     def sweep(self, *, apply: bool) -> Orphans:
         """Count the orphans; delete them only when `apply`, the store is bound here and the
-        database still holds the newest row the last apply pass saw. A store or database
+        database still holds the row the last apply pass recorded (SQLite). A store or database
         failure mid-pass raises `IncompletePass`, carrying what the pass did."""
         self._rows.require_durable()
         if not isinstance(self._objects, WriteTimes):
@@ -338,11 +339,9 @@ class OrphanedObjects:
                     "first (a restored or cloned catalog has a new identity and re-binds "
                     "deliberately)"
                 )
-            newest = None
             if apply:
-                assert binding is not None and identity is not None
+                assert binding is not None
                 self._require_seen(binding)
-                newest = self._rows.newest()  # committed before every row this pass reads
                 if isinstance(self._objects, ReclamationCheck):
                     self._objects.check_reclamation()
             named = self._rows.named()
@@ -357,8 +356,9 @@ class OrphanedObjects:
                     )
                     batch = []
             self._collect(self._objects, batch, cutoff, tally, apply=apply, identity=identity)
-            if apply and newest is not None and newest != binding.seen:
-                self._record_seen(identity, newest)
+            if apply:
+                assert identity is not None
+                self._record_seen(identity)
         except (RepositoryError, ValidationError) as e:
             raise IncompletePass(Orphans(**tally, bound=bound), e) from e
         found = Orphans(**tally, bound=bound)
@@ -388,10 +388,10 @@ class OrphanedObjects:
         guard = (
             self._rows.bytes_exclusive()
             if apply
-            else nullcontext((self._rows.named_among, identity))
+            else nullcontext(HeldBytes(self._rows.named_among, identity or "", lambda: None))
         )
-        with guard as (named, held):
-            if apply and held != identity:
+        with guard as held:
+            if apply and held.identity != identity:
                 # the batch's own connection opened another database (a SQLite file replaced
                 # since the pass read the identity): its rows judge nothing here
                 raise RepositoryError("the database changed during the pass")
@@ -400,7 +400,7 @@ class OrphanedObjects:
                 raise RepositoryError("the store was re-bound to another catalog during the pass")
             # Under the lock no new row can be admitted: those committed since the pass read
             # every uri are seen here, and a writer that comes after finds its bytes gone.
-            taken = named([name for key in batch for name in _names(key)])
+            taken = held.named_among([name for key in batch for name in _names(key)])
             for key in batch:
                 if _names(key) & taken:
                     continue
@@ -420,23 +420,31 @@ class OrphanedObjects:
                     continue  # a key that resolves outside the store is never touched
 
     def _require_seen(self, binding: _Binding) -> None:
-        """Artifact rows are append-only: a row the last apply pass saw is gone only when the
-        database went back to an earlier point (a backup restored in place, point-in-time
-        recovery). Bytes its lost rows named look orphaned, so nothing is deleted until the
-        store is reconciled and re-bound."""
+        """Artifact rows are append-only, so a SQLite store's last committed row is gone only
+        when the database went back to before it (a backup restored in place): every row
+        committed after the restore point is lost, and bytes they named look orphaned. Nothing
+        is deleted until the store is reconciled and re-bound."""
         if binding.seen is not None and not self._rows.holds(binding.seen):
             raise ConfigError(
-                f"the database no longer holds artifact {binding.seen}, the newest row the "
-                "store's last pass saw: it was restored to an earlier point. Reconcile the "
-                "store, then re-bind deliberately (--rebind)"
+                f"the database no longer holds artifact {binding.seen}, the last row committed "
+                "when the store's last pass ended: it was restored to an earlier point. "
+                "Reconcile the store, then re-bind deliberately (--rebind)"
             )
 
-    def _record_seen(self, identity: str, newest: UUID) -> None:
-        """The newest row this pass saw, for the next pass's check; only while the store is
-        still bound here (a takeover since is never undone)."""
-        if self._bound_to() != identity:
-            raise RepositoryError("the store was re-bound to another catalog during the pass")
-        self._objects.put(ObjectKey.parse(_CATALOG), _payload(identity, newest))
+    def _record_seen(self, identity: str) -> None:
+        """Record the last committed row for the next pass's check, under the bytes lock: on
+        SQLite writers take turns there, so overlapping passes each record the row committed
+        last when they write, and the witness never moves back. Only while the store is still
+        bound here (a takeover since is never undone); nothing on PostgreSQL."""
+        with self._rows.bytes_exclusive() as held:
+            if held.identity != identity:
+                raise RepositoryError("the database changed during the pass")
+            binding = self._binding()
+            if binding is None or binding.identity != identity:
+                raise RepositoryError("the store was re-bound to another catalog during the pass")
+            seen = held.last_written()
+            if seen is not None and seen != binding.seen:
+                self._objects.put(ObjectKey.parse(_CATALOG), _payload(identity, seen))
 
     def _bound_to(self) -> str | None:
         binding = self._binding()

@@ -150,11 +150,3 @@ def test_orphan_batch_rereads_its_candidates_in_one_statement(
         )
     (named,) = explained(lambda unit: unit.artifacts.names_among(uris))
     assert named.execution_ms < 2_000, named.plan
-
-
-def test_orphan_pass_reads_the_newest_row_in_one_statement(explained: Profile) -> None:
-    # Once per apply pass: the newest row by created_at, the witness the next pass checks by
-    # primary key. No index orders the whole table by time, so a top-1 over a scan is its plan,
-    # as for the pass's read of every uri; the budget bounds it.
-    (newest,) = explained(lambda unit: unit.artifacts.newest_id())
-    assert newest.execution_ms < 2_000, newest.plan

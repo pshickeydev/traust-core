@@ -20,7 +20,6 @@ from tests.v1.conftest import (
     contract_db,
     libpq_target,
     postgres_clone,
-    postgres_logical_copy,
     postgres_restore,
     postgres_role_without,
 )
@@ -91,16 +90,36 @@ def test_a_postgres_store_is_its_cluster_and_database(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("copy", [postgres_clone, postgres_logical_copy, postgres_restore])
+@pytest.mark.parametrize("copy", [postgres_clone, postgres_restore])
 def test_a_cloned_or_restored_postgres_store_is_a_new_store(tmp_path: Path, copy: object) -> None:
-    """A TEMPLATE clone, a logical copy of the rows and a pg_dump restore carry every row,
-    never the database's OID."""
+    """A TEMPLATE clone and a logical restore (pg_dump, or the rows loaded by SQL where no
+    client is new enough) carry every row, never the database's OID."""
     with contract_db("postgres", tmp_path) as engine:
         identity = _identity(engine)
         with copy(engine) as copied:  # type: ignore[operator]
             cloned = _identity(copied)
     assert cloned != identity
     assert cloned.rsplit(":", 1)[0] == identity.rsplit(":", 1)[0]  # the same cluster
+
+
+@pytest.mark.integration
+def test_no_operator_on_the_search_path_can_pick_another_databases_oid(tmp_path: Path) -> None:
+    """A schema ahead of pg_catalog may define its own `=` for names: the lookup still uses
+    pg_catalog's, so it never answers another database's OID."""
+    with contract_db("postgres", tmp_path) as engine:
+        identity = _identity(engine)
+        with engine.begin() as connection:
+            for statement in (
+                "CREATE SCHEMA shadow",
+                "CREATE FUNCTION shadow.other(name, name) RETURNS boolean LANGUAGE sql "
+                "AS $$ SELECT $1 OPERATOR(pg_catalog.=) 'template1'::name $$",
+                "CREATE OPERATOR shadow.= (LEFTARG = name, RIGHTARG = name, "
+                "FUNCTION = shadow.other)",
+            ):
+                connection.exec_driver_sql(statement)
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SET search_path TO shadow, pg_catalog")
+            assert store_identity(connection) == identity
 
 
 @pytest.mark.integration

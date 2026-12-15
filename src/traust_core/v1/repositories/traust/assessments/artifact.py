@@ -76,8 +76,10 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         """Those of `names` some row's `uri` or `digest` is."""
         ...
 
-    def newest_id(self) -> UUID | None:
-        """The newest row's id by `created_at`, then id; None while the table is empty."""
+    def last_written_id(self) -> UUID | None:
+        """On SQLite, the id of the row committed last: rowid order is commit order there (one
+        writer at a time, rows never deleted). None on PostgreSQL, whose rows carry no commit
+        order (a creation time is its statement's, an id is random), or while empty."""
         ...
 
     def lock_bytes(self, *, exclusive: bool) -> None:
@@ -224,10 +226,11 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         rows = self._execute(f"names among {len(names)}", stmt)
         return {name for row in rows for name in row} & set(names)
 
-    def newest_id(self) -> UUID | None:
-        c = self.table.c
-        stmt = sa.select(c.id).order_by(c.created_at.desc(), c.id.desc()).limit(1)
-        return self._execute("newest artifact", stmt).scalar_one_or_none()
+    def last_written_id(self) -> UUID | None:
+        if self._connection.dialect.name != "sqlite":
+            return None
+        stmt = sa.select(self.table.c.id).order_by(sa.text("rowid DESC")).limit(1)
+        return self._execute("last written artifact", stmt).scalar_one_or_none()
 
     def lock_bytes(self, *, exclusive: bool) -> None:
         if self._connection.dialect.name == "postgresql":

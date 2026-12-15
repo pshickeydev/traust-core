@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -9,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self, TypeVar
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -220,10 +221,12 @@ def apply_schema(engine: Engine, statements: Iterable[str]) -> None:
 _DEFAULT_LOCKING_VFS = frozenset({"unix", "win32", "win32-longpath"})
 
 
-# Schema-qualified, so no object on a role's search_path can stand in for either value
+# Every name schema-qualified, the operator too, so nothing on a role's search_path (a
+# function, a table, a `=` for names) can stand in for either value
 _POSTGRES_IDENTITY = sa.text(
     "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system()), "
-    "(SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())"
+    "(SELECT oid FROM pg_catalog.pg_database "
+    "WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())"
 )
 
 
@@ -287,6 +290,27 @@ def store_identity(connection: Connection) -> str:
             ) from e
         return f"sqlite:{found.st_dev}:{found.st_ino}:{path}"
     raise ConfigError(f"a {dialect} store has no identity core can read")
+
+
+def _write_locked(path: str) -> bool:
+    """Whether SQLite's write lock on the file at `path` is taken: a probe connection asks for
+    it and must be told busy. Anything else (it gets the lock, or can't open the file) is not
+    proof, and reads as unlocked."""
+    try:
+        probe = sqlite3.connect(
+            f"file:{quote(path)}?mode=rw", uri=True, timeout=0, isolation_level=None
+        )
+    except sqlite3.Error:
+        return False
+    try:
+        probe.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as e:
+        return e.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    else:
+        probe.execute("ROLLBACK")
+        return False
+    finally:
+        probe.close()
 
 
 class SqlUnitOfWork:
@@ -423,6 +447,23 @@ class SqlUnitOfWork:
             raise ConfigError("an in-memory SQLite store has no identity")
         with self as uow:
             return store_identity(uow.connection)
+
+    def locked_identity(self) -> str:
+        """`store_identity` read under this scope's write lock. On SQLite it also proves the
+        lock holds the file the path names now: a pooled connection can outlive a replacement
+        of its file, and then reads the old rows while the path (so the identity) names the
+        new one. A second connection to the path must find the write lock taken."""
+        identity = self.store_identity()
+        connection = self.connection
+        if connection.dialect.name != "sqlite":
+            return identity
+        if not connection.info.get(_WRITE_INTENT):
+            raise RepositoryError("locked_identity needs the scope's write lock (uow.write())")
+        if not _write_locked(identity.split(":", 3)[3]):
+            raise RepositoryError(
+                "the database file was replaced under this connection: its lock holds another file"
+            )
+        return identity
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, Generic, NamedTuple, Protocol, TypeVar
 from uuid import UUID
 
 from traust_core.v1.errors import (
@@ -223,6 +223,15 @@ def stored_bytes(objects: ObjectStore, row: Artifact) -> bytes:
     return objects.read(ObjectKey.parse(row.uri), row.digest)
 
 
+class HeldBytes(NamedTuple):
+    """What a holder of the bytes lock reads: which of some names rows name, the identity of
+    the database those rows come from, and its last committed row (`last_written_id`)."""
+
+    named_among: Callable[[Collection[str]], set[str]]
+    identity: str
+    last_written: Callable[[], UUID | None]
+
+
 class ArtifactLane:
     """The artifact lane's rows on the caller's uow, as a retention window asks about them."""
 
@@ -275,11 +284,11 @@ class ArtifactLane:
                 "sweeps one"
             )
 
-    def newest(self) -> UUID | None:
-        """The newest committed artifact row's id (by `created_at`, then id), read on a
-        connection of its own; None while the table is empty."""
+    def last_written(self) -> UUID | None:
+        """The last committed artifact row's id on SQLite (`last_written_id`), read on a
+        connection of its own; None on PostgreSQL or while the table is empty."""
         with self._uow.independent() as uow:
-            return uow.artifacts.newest_id()
+            return uow.artifacts.last_written_id()
 
     def holds(self, artifact_id: UUID) -> bool:
         """Whether a committed row has this id, read on a connection of its own."""
@@ -291,12 +300,15 @@ class ArtifactLane:
             return True
 
     @contextmanager
-    def bytes_exclusive(self) -> Iterator[tuple[Callable[[Collection[str]], set[str]], str]]:
-        """Hold the bytes lock exclusively for one batch; yields which of some names rows name,
-        and the identity of the database this batch's connection reads them from."""
+    def bytes_exclusive(self) -> Iterator[HeldBytes]:
+        """Hold the bytes lock exclusively for one batch: the rows it reads, on the connection
+        holding it, and that connection's database identity, proved under the lock
+        (`locked_identity`)."""
         with self._uow.write() as uow:
             uow.artifacts.lock_bytes(exclusive=True)
-            yield uow.artifacts.names_among, uow.store_identity()
+            yield HeldBytes(
+                uow.artifacts.names_among, uow.locked_identity(), uow.artifacts.last_written_id
+            )
 
 
 class AssessmentLog:

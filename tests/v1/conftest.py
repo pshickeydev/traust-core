@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -280,6 +280,10 @@ def postgres_clone(engine: Engine) -> Generator[Engine]:
         yield clone
 
 
+def _version(tool: str) -> str:
+    return subprocess.run([tool, "--version"], capture_output=True, text=True).stdout
+
+
 def _major(version: str) -> int:
     """`pg_dump (PostgreSQL) 18.7 (Homebrew)` -> 18; 0 when the output names no version."""
     found = re.search(r"\(PostgreSQL\) (\d+)", version)
@@ -319,17 +323,18 @@ def postgres_logical_copy(engine: Engine) -> Generator[Engine]:
 @contextmanager
 def postgres_restore(engine: Engine) -> Generator[Engine]:
     """`engine`'s database through a plain `pg_dump`, restored by `psql` into a new database:
-    every row, as an operator's logical restore makes it. Skipped without a pg_dump at least
-    as new as the server (pg_dump refuses an older client)."""
+    every row, as an operator's logical restore makes it. Where no pg_dump at least as new as
+    the server is installed (pg_dump refuses an older client; CI's server is newer than the
+    runner's), the same rows are loaded by SQL instead (`postgres_logical_copy`), never
+    skipped."""
     tools = [shutil.which("pg_dump"), shutil.which("psql")]
     with engine.connect() as conn:
         server = int(conn.exec_driver_sql("SHOW server_version_num").scalar_one()) // 10000
-    if not all(tools):
-        pytest.skip("pg_dump and psql are not installed")
-    dump, psql = cast(list[str], tools)
-    client = _major(subprocess.run([dump, "--version"], capture_output=True, text=True).stdout)
-    if client < server:
-        pytest.skip(f"pg_dump {client} cannot dump a PostgreSQL {server} server")
+    dump, psql = tools
+    if dump is None or psql is None or _major(_version(dump)) < server:
+        with postgres_logical_copy(engine) as copied:
+            yield copied
+        return
 
     with _postgres_database("template0") as restored:
         source, env = libpq_target(engine.url)
