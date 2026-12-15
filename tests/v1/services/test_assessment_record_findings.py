@@ -13,7 +13,13 @@ import pydantic
 import pytest
 
 from tests.v1.services import test_assessment_record as recording
-from tests.v1.services.test_assessment_record import REPORT, fixture, provenance, record
+from tests.v1.services.test_assessment_record import (
+    REPORT,
+    checked,
+    fixture,
+    provenance,
+    record,
+)
 from traust_core.v1.errors import ConfigError, ConflictError, IntegrityError, ValidationError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentKind
@@ -43,7 +49,7 @@ def finding(label: str, path: str, lines: str | None = None, **changes: Any) -> 
 
 def report(*findings: dict[str, Any]) -> SecurityAuditArtifact:
     return SecurityAuditArtifact.from_document(
-        {**json.loads(REPORT.payload), "findings": list(findings)}
+        checked({**json.loads(REPORT.payload), "findings": list(findings)})
     )
 
 

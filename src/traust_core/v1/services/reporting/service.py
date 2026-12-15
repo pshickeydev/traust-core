@@ -145,11 +145,7 @@ class ReportingService:
             raise ValidationError("canonical-write validation requires an explicit schema")
         if canonical_write and "canonical_write" not in contracts.schema(schema).get("$defs", {}):
             raise ValidationError(f"{schema}: no shared canonical_write contract")
-        context = CheckContext(
-            today=self._clock.now().astimezone(UTC).date(),
-            redaction=self._redaction,
-            files=self._files,
-        )
+        context = self._check_context()
         results = []
         for file in self._files.collect(path):
             try:
@@ -177,6 +173,20 @@ class ReportingService:
                     result.warnings.extend(issue.message for issue in result.integrity.warnings)
             results.append(result)
         return results
+
+    def check(self, document: ArtifactDocument) -> ReportValidation:
+        """The checks `validate_reports` runs on a report file (not the strict warnings), on a
+        report Core is about to record."""
+        return validate_report(
+            document.name, document.payload.decode("utf-8"), document.schema, self._check_context()
+        )
+
+    def _check_context(self) -> CheckContext:
+        return CheckContext(
+            today=self._clock.now().astimezone(UTC).date(),
+            redaction=self._redaction,
+            files=self._files,
+        )
 
     def lint(self, document: ArtifactDocument, files: WorkspaceFiles | None = None) -> LintReport:
         """Every core Lint rule registered for the document's type; citation rules need `files`."""

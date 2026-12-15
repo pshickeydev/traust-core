@@ -17,6 +17,8 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
+from tests.v1.services.test_assessment_record import checked
+from tests.v1.services.test_assessment_record import unchecked as unchecked
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ConflictError, IntegrityError, ValidationError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
@@ -72,7 +74,7 @@ def report(day: int, *extra_paths: str, title: str | None = None) -> SecurityAud
     first["locations"] += [{"path": p, "lines": "1"} for p in extra_paths]
     if title is not None:
         first["title"] = title
-    return SecurityAuditArtifact.from_document(body)
+    return SecurityAuditArtifact.from_document(checked(body))
 
 
 def record(
@@ -166,12 +168,12 @@ def test_the_bindings_door_refuses_an_admitted_finding_no_report_row_covers(
 
 
 def test_a_label_repeated_across_rows_naming_different_findings_still_covers_both(
-    services: Any, engine: Engine, ref: UUID
+    services: Any, engine: Engine, ref: UUID, unchecked: None
 ) -> None:
     # coverage counts rows, not the label map: the repeated label keeps one entry
     body = json.loads(report(20).payload)
     body["findings"][1]["id"] = body["findings"][0]["id"]
-    audit = record(services, ref, SecurityAuditArtifact.from_document(body), 20)
+    audit = record(services, ref, SecurityAuditArtifact.from_document(checked(body)), 20)
     with SqlTraustUnitOfWork(engine) as uow:
         admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(audit)}
     assert len(admitted) == len(BODY["findings"])
@@ -213,7 +215,7 @@ def test_a_title_alone_is_not_held_back(services: Any, engine: Engine, ref: UUID
     body = report(21)
     moved = json.loads(body.payload)
     moved["findings"][0]["locations"] = [{"path": "pkg/store/query.go", "lines": "40"}]
-    record(services, ref, SecurityAuditArtifact.from_document(moved), 21)
+    record(services, ref, SecurityAuditArtifact.from_document(checked(moved)), 21)
     assert len(findings(engine, ref)) == len(BODY["findings"]) + 1
     assert mapping_reviews(services, first_finding(engine, ref).id) == []
 
@@ -253,7 +255,7 @@ def test_an_unreadable_older_audit_does_not_block_settling(
     # dated after the re-audit but recorded before its review opened: not one it holds
     without = json.loads(report(25).payload)
     without["findings"] = without["findings"][1:]
-    unrelated = record(services, ref, SecurityAuditArtifact.from_document(without), 25)
+    unrelated = record(services, ref, SecurityAuditArtifact.from_document(checked(without)), 25)
     with SqlTraustUnitOfWork(engine) as uow:
         [artifact] = uow.artifacts.list_for_assessment(unrelated)
     services.findings._objects.put(ObjectKey.parse(artifact.uri), b"not the recorded bytes")
@@ -293,7 +295,7 @@ def _with_dependency(day: int) -> SecurityAuditArtifact:
         "module": "google.golang.org/grpc",
         "ecosystem": "go",
     }
-    return SecurityAuditArtifact.from_document(body)
+    return SecurityAuditArtifact.from_document(checked(body))
 
 
 def test_an_accepted_move_onto_an_exposure_identity_settles_the_held_audit(
@@ -342,7 +344,7 @@ def _known_dependency(label: str) -> dict[str, Any]:
 
 @pytest.mark.parametrize("held_first", [True, False])
 def test_a_held_row_and_a_known_row_sharing_its_label_are_each_their_own(
-    services: Any, engine: Engine, ref: UUID, held_first: bool
+    services: Any, engine: Engine, ref: UUID, held_first: bool, unchecked: None
 ) -> None:
     """A re-audit holds one row for its move review while another row with the same label
     reports a known dependency finding: that one is still admitted, and accepting the move

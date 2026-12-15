@@ -28,6 +28,7 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings.identity import IdentityPolicy, canon_repo
 
 engine, context, ref = recording.engine, recording.context, recording.ref
+unchecked = recording.unchecked
 
 ADVISORY = "CVE-2099-0101"
 
@@ -277,7 +278,7 @@ def test_a_fork_filed_where_a_package_less_import_was_is_its_own_fork_finding(
 
 @pytest.mark.parametrize("fork_first", [False, True])
 def test_two_rows_sharing_a_label_are_a_fork_and_an_import(
-    context: Any, ref: UUID, fork_first: bool
+    context: Any, ref: UUID, fork_first: bool, unchecked: None
 ) -> None:
     _store_advisory(context, ADVISORY)
     rows = [_widget("W-1", "package.json"), _widget("W-1", "vendor/widget.js", fork=True)]
@@ -468,7 +469,7 @@ def _stamped(context: Any, finding_ids: list[UUID]) -> dict[UUID, str | None]:
 
 @pytest.mark.parametrize("fork_first", [False, True])
 def test_rows_sharing_a_label_are_each_their_own_dependency(
-    context: Any, ref: UUID, fork_first: bool
+    context: Any, ref: UUID, fork_first: bool, unchecked: None
 ) -> None:
     """A label two rows share names neither's dependency for the other: each is filed against
     its own package, both are stamped, and both are reported created."""

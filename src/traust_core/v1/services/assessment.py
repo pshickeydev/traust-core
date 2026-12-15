@@ -132,6 +132,7 @@ from traust_core.v1.services.portfolio import Inventory
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import StoredAdvisories
     from traust_core.v1.services.operations import OpsService
+    from traust_core.v1.services.reporting import ReportingService
 
 log = logging.getLogger(__name__)
 
@@ -209,8 +210,10 @@ class AssessmentService:
         rating: RatingPolicy | None = None,  # rate_threats only
         recording: OpsService | None = None,
         advisories: StoredAdvisories | None = None,  # record doors: report dependency identity
+        reporting: ReportingService | None = None,  # record doors: report content checks
     ) -> None:
         self._advisories = advisories
+        self._reporting = reporting
         self._uow = uow
         self._inventory = Inventory(uow, hosts)
         self._log = AssessmentLog(uow)
@@ -917,6 +920,8 @@ class AssessmentService:
         if schema == ThreatModelArtifact.schema:
             contracts.validate_json("threat-model#/$defs/canonical_write", written.payload)
         elif schema == ReportArtifact.schema:
+            if kind == AssessmentKind.SECURE_CODE_CANONICAL:
+                self._check_report(written)
             for source in (doc,) if written is doc else (doc, written):
                 document = contracts.validate_json(schema, source.payload)
                 for finding in document["findings"]:
@@ -934,6 +939,24 @@ class AssessmentService:
         if self._publisher._uow is not self._uow:
             raise ConfigError("recording needs assessment and publisher to share a unit of work")
         return written, self._publisher.stage(written)
+
+    def _check_report(self, doc: AssessmentArtifact) -> None:
+        """Refuse, before anything is staged, a report failing the checks `reporting validate`
+        runs; warnings don't refuse it."""
+        if self._reporting is None:
+            raise ConfigError(f"recording {doc.name} needs Core's report checks (reporting)")
+        checked = self._reporting.check(doc)
+        if checked.errors:
+            raise ValidationError(
+                f"the {doc.name} document fails {len(checked.errors)} of Core's report checks: "
+                + "; ".join(checked.errors)
+            )
+        if checked.warnings:
+            log.info(
+                "the %s document passes Core's report checks with %d warning(s)",
+                doc.name,
+                len(checked.warnings),
+            )
 
     def _recorded(
         self, assessment: Assessment, schema: str, digests: tuple[str, ...]

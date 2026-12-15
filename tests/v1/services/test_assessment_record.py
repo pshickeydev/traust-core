@@ -3,12 +3,14 @@ document published when provenance names none, the assessment of its kind on the
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -17,6 +19,7 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
+from traust_core.v1 import contracts
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import (
     ConfigError,
@@ -55,7 +58,9 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey
 from traust_core.v1.repositories.objects.store import ObjectRef
 from traust_core.v1.services.artifact_publishing import AssessmentLog, PublishSpec, PublishSpecs
+from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.ledger import LedgerConfig
+from traust_core.v1.services.reporting import ReportingService, ReportValidation
 
 FIXTURES = Path(__file__).parents[2] / "fixtures"
 WHEN = datetime(2026, 10, 23, 9, tzinfo=UTC)
@@ -65,16 +70,65 @@ def fixture(path: str) -> bytes:
     return (FIXTURES / path).read_bytes()
 
 
+REPORT_CHECKS = ReportingService((), None)
+
+
+@pytest.fixture
+def unchecked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record as Core did before it ran the report checks, when a report's rows could share a
+    label: the stores still hold such reports."""
+    monkeypatch.setattr(ReportingService, "check", lambda _, doc: ReportValidation(doc.name))
+
+
+def checked(body: dict[str, Any]) -> dict[str, Any]:
+    """`body` as Core's report checks accept it: a repository, the summaries and roadmap its
+    findings imply, a disposition's validity on its finding, and the sections its harness
+    version may require."""
+    body = copy.deepcopy(body)
+    findings = body["findings"]
+    severities = ("critical", "high", "medium", "low", "informational")
+    ids = {s: [f["id"] for f in findings if f["severity"] == s] for s in severities}
+    for finding in findings:
+        if "disposition" in finding:
+            finding["validation_status"] = finding["disposition"]["validity"]
+    body["metadata"] = {"repository": "https://github.com/example/widget", **body["metadata"]}
+    body["executive_summary"] = {
+        **body["executive_summary"],
+        "severity_counts": {s: len(ids[s]) for s in severities},
+    }
+    body["findings_summary"] = [
+        {"severity": s, "count": len(ids[s]), "finding_ids": ids[s]}
+        for s in severities
+        if s != "informational" or ids[s]
+    ]
+    if addresses := list(dict.fromkeys(f["id"] for f in findings)):
+        body["remediation_roadmap"] = [
+            {**item, "addresses": addresses} for item in body["remediation_roadmap"]
+        ]
+    body.setdefault("peach_isolation_review", {"applicable": False, "rationale": "One tenant."})
+    if body["metadata"].get("audit_profile") == "code":
+        body.setdefault(
+            "review_surface_coverage",
+            {
+                surface: {"status": "not_applicable", "note": "Not exposed by the widget."}
+                for surface in contracts.enum_values("review-surface")
+            },
+        )
+    return body
+
+
 ISOLATION = IsolationReviewArtifact.parse(fixture("assessments/widget-isolation-review.json"))
 _report_body = json.loads(fixture("assessments/widget-audit-report.json"))
 REPORT = ReportArtifact.from_document(
-    {
-        **_report_body,
-        "remediation_roadmap": [
-            {**item, "priority": "p3", "effort": None}
-            for item in _report_body["remediation_roadmap"]
-        ],
-    }
+    checked(
+        {
+            **_report_body,
+            "remediation_roadmap": [
+                {**item, "priority": "p3", "effort": None}
+                for item in _report_body["remediation_roadmap"]
+            ],
+        }
+    )
 )
 PROFILE = PrivProfileArtifact.parse(fixture("assessments/widget-operator-priv-profile.json"))
 _threat_body = json.loads(fixture("assessments/widget-threat-model.json"))
@@ -456,10 +510,16 @@ def held_roadmap_priorities(context: Context, saved: Assessment) -> list[str]:
     return [r.priority for r in restored.remediation_roadmap]
 
 
+def _uppercase_priorities() -> ReportArtifact:
+    body = json.loads(REPORT.payload)
+    body["remediation_roadmap"] = [{**i, "priority": "P3"} for i in body["remediation_roadmap"]]
+    return ReportArtifact.from_document(body)
+
+
 def test_a_new_report_records_uppercase_priorities_in_lowercase(
     context: Context, ref: UUID
 ) -> None:
-    uppercase = ReportArtifact.parse(fixture("assessments/widget-audit-report.json"))
+    uppercase = _uppercase_priorities()
     saved = record(context, uppercase, ref, AssessmentKind.CONTAINER)
     assert held_roadmap_priorities(context, saved) == ["p3"]
     assert record(context, uppercase, ref, AssessmentKind.CONTAINER).id == saved.id
@@ -470,7 +530,7 @@ def test_a_new_report_records_uppercase_priorities_in_lowercase(
 def test_a_report_published_with_uppercase_priorities_is_recorded_as_published(
     context: Context, ref: UUID
 ) -> None:
-    uppercase = ReportArtifact.parse(fixture("assessments/widget-audit-report.json"))
+    uppercase = _uppercase_priorities()
     saved = record(context, uppercase, ref, AssessmentKind.CONTAINER, publish(context, uppercase))
     assert held_roadmap_priorities(context, saved) == ["P3"]
 
@@ -480,7 +540,7 @@ def authored_report() -> SecurityAuditArtifact:
     body["remediation_roadmap"] = [
         {**item, "priority": "p3", "effort": None} for item in body["remediation_roadmap"]
     ]
-    return SecurityAuditArtifact.from_document(body)
+    return SecurityAuditArtifact.from_document(checked(body))
 
 
 @pytest.mark.parametrize("kind", REPORT_KINDS)
@@ -491,6 +551,7 @@ def test_report_validity_is_preserved_without_inferring_a_finding_decision(
     body = json.loads(authored_report().payload)
     for finding in body["findings"]:
         finding.pop("validation_status", None)
+        finding.pop("disposition", None)
         if validity is not None:
             finding["validation_status"] = validity
     doc = SecurityAuditArtifact.from_document(body)
@@ -695,6 +756,60 @@ def test_report_sizes_priorities_and_independent_blocking_survive_recording(
     assert [r.blocked_external for r in restored.remediation_roadmap] == [True, False]
 
 
+def _duplicated() -> SecurityAuditArtifact:
+    body = json.loads(authored_report().payload)
+    body["findings"][1]["id"] = body["findings"][0]["id"]
+    return SecurityAuditArtifact.from_document(body)
+
+
+def test_a_secure_code_report_failing_the_report_checks_records_nothing(
+    context: Context, ref: UUID
+) -> None:
+    doc = _duplicated()
+    with pytest.raises(ValidationError, match="Duplicate finding ID: WIDGET-0123456-001"):
+        record(context, doc, ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.assessments.list_for_ref(ref) == []
+        assert uow.artifacts.find(None, sha256_hex(doc.payload)) is None
+    assert tuple(context.object_store.list()) == ()
+
+
+def test_a_clean_secure_code_report_records(context: Context, ref: UUID) -> None:
+    clean = SecurityAuditArtifact.parse(REPORT.payload)
+    assert json.loads(clean.payload)["findings"] == []
+    assert record(context, clean, ref, AssessmentKind.SECURE_CODE_CANONICAL).id is not None
+
+
+@pytest.mark.parametrize("kind", [AssessmentKind.CONTAINER, AssessmentKind.RPM])
+def test_only_secure_code_recordings_run_the_report_checks(
+    context: Context, ref: UUID, kind: AssessmentKind
+) -> None:
+    assert record(context, _duplicated(), ref, kind).id is not None
+
+
+def test_recording_a_secure_code_report_needs_the_report_checks(
+    context: Context, ref: UUID
+) -> None:
+    services = context.services()
+    unchecked = AssessmentService(
+        SqlTraustUnitOfWork(context.database),
+        services.findings.intake,
+        publisher=context.artifact_publisher(PublishSpecs(PublishSpec(SecurityAuditArtifact))),
+        findings=services.findings,
+    )
+    with pytest.raises(ConfigError, match="needs Core's report checks"):
+        unchecked.record(
+            authored_report(),
+            ref,
+            AssessmentKind.SECURE_CODE_CANONICAL,
+            "skill:test",
+            "0.1.0",
+            provenance(),
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.assessments.list_for_ref(ref) == []
+
+
 @pytest.mark.parametrize(
     ("collection", "field", "value"),
     [
@@ -773,6 +888,12 @@ def test_report_effort_cutover_does_not_tighten_unrelated_severity_override_note
     context: Context, ref: UUID
 ) -> None:
     body = json.loads(authored_report().payload)
+    body["findings"][0]["disposition"] = {
+        "validity": "confirmed",
+        "resolution": "open",
+        "last_updated": WHEN.isoformat(),
+        "events": [],
+    }
     body["disposition_summary"] = {
         "layer_ref": "retained-layer.json",
         "generated_at": WHEN.isoformat(),
