@@ -2018,8 +2018,9 @@ class ExposureService:
         ref = self._inventory.get_ref(repository_ref_id)
         records: dict[str, AdvisoryRecord | None] = {}
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
-        # one bucket per package pin; within it, a match joins the group sharing an advisory name
-        buckets: dict[tuple[Ecosystem, str, str], list[tuple[set[str], int]]] = {}
+        # one bucket per package pin (ecosystem, name, distribution, fork, installed version: the
+        # plan's correlation key); within it, a match joins the group sharing an advisory name
+        buckets: dict[tuple[Ecosystem, str, str | None, bool, str], list[tuple[set[str], int]]] = {}
         # canonical order: the same matches give the same bytes whatever order the scanners
         # emitted them in (a re-recorded run must be byte-identical: `recorded_order`)
         for match in sorted(matches, key=_match_key):
@@ -2034,6 +2035,8 @@ class ExposureService:
             key = (
                 match.ecosystem,
                 package_name(match.ecosystem, match.module),
+                match.distribution,
+                match.fork is True,
                 _version_token(match.installed_version, match.ecosystem),
             )
             bucket = buckets.setdefault(key, [])
@@ -2052,6 +2055,9 @@ class ExposureService:
             failed |= _names(records.get(advisory), advisory)
         for record, members in groups:
             result = self._adjudicated(ref, record, members, answered)
+            # every contributing tool's location, cited
+            cited = tuple(sorted({where for m in members for where in m.locations}))
+            result = result.model_copy(update={"locations": cited})
             names = set().union(*(_names(record, m.advisory) for m in members))
             if result.outcome is MatchOutcome.NOT_AFFECTED and failed & names:
                 result = result.model_copy(
@@ -2095,6 +2101,12 @@ class ExposureService:
             module=first.module,
             ecosystem=eco,
             installed_version=version,
+            # what a tool stated, never made up: the report's identity of the package (D33)
+            purl=next((m.purl for m in members if m.purl), None),
+            # a fork's group is the fork; else an explicit "not a fork" any tool stated is kept
+            fork=True
+            if first.fork is True
+            else (False if any(m.fork is False for m in members) else None),
             vulnerable_range=(statement.vulnerable_range or None) if statement else None,
             fixed_version=statement.fixed_in(version) if statement else None,
         )
@@ -2153,6 +2165,16 @@ class ExposureService:
             return finding(
                 f"{record.identifier} names no {eco} package the impact analysis models; "
                 f"{cited} matched {first.module} {version}",
+                gap=ImpactState.UNDETERMINED,
+            )
+        if first.fork is True or first.distribution is not None:
+            # an impact analysis reads the imported package of no distribution: it neither
+            # eliminates nor verifies a fork's match or one distribution's build, and its
+            # finding and evidence are the import's (D28, D33, D7)
+            whose = "fork" if first.fork is True else f"distribution {first.distribution}"
+            return finding(
+                f"an impact analysis reads the imported {first.module}, never this {whose}'s: "
+                f"the match {cited} reported is undecided",
                 gap=ImpactState.UNDETERMINED,
             )
         if record.identifier not in answered:
@@ -3533,14 +3555,31 @@ def _match_key(match: ScannerMatch) -> tuple[str, ...]:
     """A scanner match's place in the canonical order: package pin, then advisory and scanner."""
     eco = match.ecosystem
     name = package_name(eco, match.module)
-    return (str(eco), name, match.installed_version, match.advisory, match.module, match.scanner)
+    return (
+        str(eco),
+        name,
+        match.distribution or "",
+        str(match.fork is True),
+        match.installed_version,
+        match.advisory,
+        match.module,
+        match.scanner,
+        match.purl or "",
+    )
 
 
 def _result_key(result: MatchAdjudication) -> tuple[str, ...]:
     """A result's place in the canonical order: ecosystem, package, installed version, advisory."""
     dep = result.dependency
     name = package_name(dep.ecosystem, dep.module)
-    return (str(dep.ecosystem), name, dep.installed_version, dep.advisory)
+    return (
+        str(dep.ecosystem),
+        name,
+        dep.purl or "",
+        str(dep.fork is True),
+        dep.installed_version,
+        dep.advisory,
+    )
 
 
 def _lead_key(lead: MatchLead) -> tuple[str, ...]:
@@ -3907,13 +3946,27 @@ class AdvisoryCvssCache:
             return parsed
 
 
+class StoredPackages:
+    """The packages findings are filed against, in the caller's transaction: the findings
+    domain's one door onto the packages table (D28)."""
+
+    def file(self, uow: TraustUnitOfWork, ecosystem: str, name: str) -> Package:
+        return uow.packages.get_or_add(Package(ecosystem=ecosystem, name=name))
+
+    def get(self, uow: TraustUnitOfWork, package_id: UUID) -> Package:
+        """The package a finding is filed against."""
+        return uow.packages.get(package_id)
+
+
 class AdvisoryCvssReader:
     """The latest `advisory-cvss` build, read in the caller's transaction: the door every
-    view's authority scores come through; inside `pinned`, which build is read once."""
+    view's authority scores come through; inside `pinned`, which build is read once.
+    `packages`: the door intake files a finding's package through."""
 
     def __init__(self, objects: ObjectStore, cache: AdvisoryCvssCache) -> None:
         self._objects = objects
         self._cache = cache
+        self.packages = StoredPackages()
         self._pinned = 0
         self._latest: tuple[FeedSnapshot | None] | None = None
 

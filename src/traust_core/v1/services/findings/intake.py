@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -21,7 +22,7 @@ from traust_core.v1.models.artifacts import ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentIntakeBindings
 from traust_core.v1.models.common import CodeHash, CodeSpan
 from traust_core.v1.models.cvss import cvss_computed_score
-from traust_core.v1.models.dependencies import AdvisoryMatch
+from traust_core.v1.models.dependencies import AdvisoryMatch, Package
 from traust_core.v1.models.findings import (
     REBASELINER,
     Cwe,
@@ -38,11 +39,13 @@ from traust_core.v1.models.findings import (
     Location,
     LocationHash,
     Occurrence,
+    StatedPackage,
     normalize_finding,
     statement_key,
 )
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput, FingerprintLocation
 from traust_core.v1.models.inventory import Repository
+from traust_core.v1.models.purl import Purl, stated_purl
 from traust_core.v1.models.vocabulary import (
     ActorKind,
     DecisionReason,
@@ -53,17 +56,26 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
-from traust_core.v1.services.findings import state_history
+from traust_core.v1.services.findings import exposures, state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
 from traust_core.v1.services.findings.exposures import recorded_identities, wait_past_moves
-from traust_core.v1.services.findings.identity import EXPOSURE_ALGO, IdentityPolicy
+from traust_core.v1.services.findings.identity import (
+    EXPOSURE_ALGO,
+    IdentityPolicy,
+    MoveKey,
+    move_key,
+)
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import request
 from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
 from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredAdvisories
+    from traust_core.v1.services.exposure import (
+        AdvisoryCvssReader,
+        StoredAdvisories,
+        StoredPackages,
+    )
     from traust_core.v1.services.ledger import LedgerService
 
 log = logging.getLogger(__name__)
@@ -97,8 +109,10 @@ class FindingIntake:
         rating: RatingPolicy | None = None,
         cvss: AdvisoryCvssReader | None = None,
         ledger: Callable[[TraustUnitOfWork], LedgerService] | None = None,
+        packages: StoredPackages | None = None,  # filing a finding's package (D28)
     ) -> None:
         self._uow = uow
+        self._packages = packages
         # D18 re-applications a restamp records are proved in the same transaction: the
         # ledger service is bound to each batch's own unit of work
         self._ledger = ledger
@@ -127,7 +141,9 @@ class FindingIntake:
             )
             if previous is not None:
                 fields = {"id", "created_at", "updated_at"}
-                if previous.model_dump(exclude=fields) != finding.model_dump(exclude=fields):
+                # every column, the package facts no serialized form carries included
+                stored = {k: v for k, v in dict(previous).items() if k not in fields}
+                if stored != {k: v for k, v in dict(finding).items() if k not in fields}:
                     raise ConflictError("finding fingerprint already identifies a different record")
                 return previous
             saved = uow.findings.add(finding)
@@ -147,13 +163,17 @@ class FindingIntake:
         """
         with self._uow as uow:
             _, repo = self._inventory.resolve(self._log.get(assessment_id).repository_ref_id)
-            candidates = tuple(self._validate(c) for c in candidates)
+            candidates = tuple(_with_package(self._validate(c)) for c in candidates)
             catalog: dict[str, UUID] = {}
             pending: dict[UUID, dict[tuple[str, int | None], CodeSpan]] = {}
             baselines: dict[UUID, set[tuple[str, int | None]]] = {}
+            claimed: dict[Fingerprint, Claim] = {}
             already = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
-            keys, kinds = self._fingerprints(repo, candidates, f"assessment {assessment_id}")
+            keys, kinds = self._fingerprints(
+                repo, candidates, f"assessment {assessment_id}", claimed=claimed
+            )
             candidates = _scored_per_fingerprint(candidates, keys)
+            self._rekey(uow, assessment_id, claimed)
             identities, immutable_occurrences = self._claimed_identities(uow, repo.id)
             known = self._known(uow, repo.id, keys, identities)
             # a recorded finding this admits is dated after its every move, so its report reads
@@ -285,9 +305,12 @@ class FindingIntake:
     def check(self, repository_id: UUID, candidates: Sequence[FindingCandidate]) -> None:
         """Refuse, writing nothing, what `accept` would refuse: lets a caller check before it
         records the assessment the candidates belong to."""
-        candidates = tuple(self._validate(c) for c in candidates)
+        candidates = tuple(_with_package(self._validate(c)) for c in candidates)
         self._fingerprints(
-            self._inventory.get_repository(repository_id), candidates, "the assessment"
+            self._inventory.get_repository(repository_id),
+            candidates,
+            "the assessment",
+            claimed={},  # as `accept` keys a first claim: its distribution's identity
         )
 
     def match(
@@ -391,9 +414,11 @@ class FindingIntake:
         assessment admitted held when it was admitted (`_identities_at`: a recorded move's
         `from` for a report admitted before it) and retained claims'. Two findings mean two
         identities bind two (an alias stored later names another row's exposure): which one
-        recording bound can't be told. An identity the current rules can't compute is no
-        candidate (recording couldn't have used it either); a row with none raises
-        `UnboundRowError`. Identities are read once for the whole document, not per row."""
+        recording bound can't be told. A distro row naming none falls back to its key with no
+        distribution (`_variants`), as a report admitted before distributions were keyed names
+        its finding. An identity the current rules can't compute is no candidate (recording
+        couldn't have used it either); a row with none raises `UnboundRowError`. Identities
+        are read once for the whole document, not per row."""
         # NEED(report-row-binding): rows intake recorded for `artifact_id` (contracts#215's
         # `report_row_binding`, traust-core#592) bind first, a held row to none; only a
         # document recorded before them is rebuilt below (D31).
@@ -408,7 +433,7 @@ class FindingIntake:
             held = self._identities_at(uow, assessment, admitted_at)
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
-            rows: list[frozenset[UUID]] = []
+            named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
             stated = (
                 FindingCandidate.of_report(doc.findings, repository_id)
                 if isinstance(doc, ReportArtifact)
@@ -416,23 +441,48 @@ class FindingIntake:
             )
             for tried_identities in recorded_identities(doc, stated, advisories):
                 own: set[tuple[str, str]] = set()
+                older: set[tuple[str, str]] = set()
                 refused = None
                 for tried in tried_identities:
                     try:
                         checked = self._validate(tried)
                         key = self._fingerprint(repository, checked, "intake binding", prior=prior)
-                        under = [self._identity_key(url, checked) for url in urls]
+                        variants = [self._variants(url, checked) for url in urls]
                     except ValidationError as error:
                         refused = error
                         continue
-                    own |= {(k.algo, k.value) for k in (key, *under)}
+                    own |= {(k.algo, k.value) for k in (key, *(v[0] for v in variants))}
+                    older |= {(k.algo, k.value) for v in variants for k in v[1:]}
                 if not own:
                     raise UnboundRowError(
-                        f"assessment {assessment.id}: row {len(rows)} has no identity"
+                        f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
                 claimed = {identities[k].id for k in own if k in identities} & admitted
-                rows.append(frozenset({f for k in own for f in held.get(k, ())} | claimed))
-        return rows
+                found = frozenset({f for k in own for f in held.get(k, ())} | claimed)
+                named.append((found, frozenset({f for k in older for f in held.get(k, ())})))
+        # A row its own identity names none for falls back to its key as a Core before package
+        # identity keyed it (no distribution, no fork marker): only onto a finding no row names
+        # by its own, so a row held for review never binds a sibling admitted beside it. Two
+        # findings there bind none, until D31's exact read (PR-C).
+        own_findings = {f for found, _ in named for f in found}
+        return [found or legacy - own_findings for found, legacy in named]
+
+    def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
+        """The candidate's identity under one URL, then as a Core before package identity keyed
+        it: no distribution, no fork marker (the same as its own for an import of no
+        distribution, so then it has none)."""
+        own = self._identity_key(url, candidate)
+        older = candidate
+        if candidate.package is not None and candidate.package.fork:
+            older = older.model_copy(
+                update={"package": candidate.package.model_copy(update={"fork": None})}
+            )
+        if (exposure := candidate.exposure) is not None:
+            bare = exposure.model_copy(update={"distribution": None, "fork": False})
+            legacy = self._identity_key(url, older.model_copy(update={"exposure": bare}))
+        else:
+            legacy = self._identity_key(url, older, undistributed=True)
+        return (own,) if legacy == own else (own, legacy)
 
     def _identities_at(
         self, uow: TraustUnitOfWork, assessment: Assessment, admitted_at: Mapping[UUID, datetime]
@@ -541,6 +591,47 @@ class FindingIntake:
             "claim correction",
         )
 
+    def fits(self, finding: Finding, candidate: FindingCandidate) -> bool:
+        """Whether a held candidate can settle onto the finding: the package and distribution
+        its identity names are the finding's (a module stating no ecosystem, by its name in the
+        finding's), or the finding records none yet."""
+        held = finding.distribution
+        named = candidate.exposure.distribution if candidate.exposure else None
+        if held is not None and held != (named or _path_distribution(candidate)):
+            return False
+        if finding.package_id is None or candidate.package is None:
+            return True
+        if self._packages is None:
+            raise ConfigError(f"{candidate.label}: finding intake has no package door to read")
+        with self._uow as uow:
+            filed = self._packages.get(uow, finding.package_id)
+            package = self._package(uow, _with_package(self._validate(candidate)))
+        if package is None:  # a module stating no ecosystem: the finding's by its name there
+            return exposures.stored_name(filed.ecosystem, candidate.package.module) == filed.name
+        return package.id == filed.id
+
+    def stamps(self, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
+        """The fingerprints a producer's stamp on the candidate may carry: its own, and the
+        recipe without a fork's marker or a distro package's distribution, as the pinned report
+        schema states it. The row is filed under its own either way."""
+        own = self.fingerprint(candidate)
+        if candidate.package is None or not (candidate.fork or _path_distribution(candidate)):
+            return (own,)
+        repo = self._inventory.get_repository(candidate.repository_id)
+        checked = self._validate(candidate)
+        assert checked.package is not None
+        unmarked = checked.model_copy(
+            update={"package": checked.package.model_copy(update={"fork": None})}
+        )
+        variants = [checked, unmarked] if checked.fork else [checked]
+        stamps = [own]
+        for variant in variants:
+            for undistributed in (False, True):
+                key = self._identity_key(repo.url, variant, undistributed=undistributed)
+                if key not in stamps:
+                    stamps.append(key)
+        return tuple(stamps)
+
     def _validate(self, candidate: FindingCandidate) -> FindingCandidate:
         try:
             candidate = FindingCandidate.model_validate(dict(candidate))
@@ -570,13 +661,21 @@ class FindingIntake:
         return candidate.model_copy(update=update)
 
     def _fingerprints(
-        self, repo: Repository, candidates: Sequence[FindingCandidate], examiner: str
+        self,
+        repo: Repository,
+        candidates: Sequence[FindingCandidate],
+        examiner: str,
+        *,
+        claimed: dict[Fingerprint, Claim] | None = None,
     ) -> tuple[list[Fingerprint], dict[Fingerprint, FindingKind]]:
-        """Each identity and its agreed kind, checked before anything is written."""
+        """Each identity and its agreed kind, checked before anything is written; `claimed`
+        (intake's) collects the legacy findings a distribution claims (`_undistributed`)."""
         # The move's alias URLs resolve once for the whole batch (Qodo #474:
         # per-candidate resolution rescans the upstream edge per finding).
         prior = self._inventory.prior_urls(repo.id) if repo.id is not None else ()
-        keys = [self._fingerprint(repo, c, examiner, prior=prior) for c in candidates]
+        keys = [
+            self._fingerprint(repo, c, examiner, prior=prior, claimed=claimed) for c in candidates
+        ]
         placed: dict[Fingerprint, dict[tuple[str, int | None], str]] = {}
         claims: dict[Fingerprint, dict[tuple[str, int | None, str], str]] = {}
         kinds: dict[Fingerprint, FindingKind] = {}
@@ -613,6 +712,7 @@ class FindingIntake:
         examiner: str,
         *,
         prior: tuple[str, ...] | None = None,
+        claimed: dict[Fingerprint, Claim] | None = None,
     ) -> Fingerprint:
         if candidate.repository_id != repo.id:
             raise ValidationError(
@@ -646,10 +746,55 @@ class FindingIntake:
                 )
             return Fingerprint(confirmed.fingerprint_algo, confirmed.fingerprint)
         current = self._identity_key(repo.url, candidate)
-        return self._moved_identity(repo, candidate, current, prior=prior)
+        key = self._moved_identity(repo, candidate, current, prior=prior)
+        return self._undistributed(repo, candidate, key, prior=prior, claimed=claimed)
 
-    def _identity_key(self, url: str, candidate: FindingCandidate) -> Fingerprint:
-        """The candidate's identity under one repository URL."""
+    def _undistributed(
+        self,
+        repo: Repository,
+        candidate: FindingCandidate,
+        key: Fingerprint,
+        *,
+        prior: tuple[str, ...] | None,
+        claimed: dict[Fingerprint, Claim] | None,
+    ) -> Fingerprint:
+        """A distro package's exposure, whose key names its distribution. A finding filed
+        before Core recorded a finding's package (keyed with no distribution, no package
+        recorded) is the first distribution's to claim, once per intake (`claimed`, D37):
+        recording moves it to this key, so a later filing stating no package URL is its own
+        finding (D33) and the first report's rows still bind it through the move's recorded
+        `from`. Read outside intake (no `claimed`), the legacy finding's key is the candidate's
+        identity, so the rebaseline ladder never proposes the claim as a move. Any other
+        distribution's package is its own finding (contracts#214)."""
+        exposure = candidate.exposure
+        if exposure is None or exposure.distribution is None or repo.id is None:
+            # a path finding with no package recorded may be a code finding at the same path
+            # and weakness: never claimed, the ladder proposes it for a person to review
+            return key
+        distribution = exposure.distribution
+        with self._uow as uow:
+            if uow.findings.find_by_fingerprint(repo.id, key.algo, key.value) is not None:
+                return key
+            bare = candidate.model_copy(
+                update={"exposure": exposure.model_copy(update={"distribution": None})}
+            )
+            legacy = self._moved_identity(
+                repo, bare, self._identity_key(repo.url, bare), prior=prior
+            )
+            found = uow.findings.find_by_fingerprint(repo.id, legacy.algo, legacy.value)
+        if found is None or found.package_id is not None or found.distribution is not None:
+            return key
+        if claimed is None:  # read before intake: the legacy finding it claims is its identity
+            return legacy
+        assert found.id is not None
+        claimed.setdefault(legacy, Claim(found.id, distribution, key))
+        return key
+
+    def _identity_key(
+        self, url: str, candidate: FindingCandidate, *, undistributed: bool = False
+    ) -> Fingerprint:
+        """The candidate's identity under one repository URL; `undistributed`, as it was keyed
+        before a distro package's distribution was part of it (a legacy finding's)."""
         if candidate.exposure is not None:
             if candidate.policy:
                 raise ValidationError(
@@ -666,6 +811,8 @@ class FindingIntake:
                 cwes=candidate.cwes,
                 check_id=candidate.rule if candidate.policy else None,
                 locations=spots,
+                fork=candidate.fork,
+                distribution=None if undistributed else _path_distribution(candidate),
             ),
             strict=True,
         )
@@ -711,6 +858,13 @@ class FindingIntake:
             for k in keys
         }
 
+    def _package(self, uow: TraustUnitOfWork, candidate: FindingCandidate) -> Package | None:
+        if (filed := _filed_package(candidate)) is None:
+            return None
+        if self._packages is None:
+            raise ConfigError(f"{candidate.label}: finding intake has no package door to file it")
+        return self._packages.file(uow, *filed)
+
     def _take(
         self,
         uow: TraustUnitOfWork,
@@ -729,6 +883,8 @@ class FindingIntake:
         exposure = candidate.exposure
         finding = known[(fp.algo, fp.value)]
         new = finding is None
+        package = self._package(uow, candidate)
+        distribution = _filed_distribution(candidate) if package else None
         if finding is None:
             finding = uow.findings.add(
                 Finding(
@@ -739,9 +895,39 @@ class FindingIntake:
                     kind=kind,
                     advisory_id=exposure.advisory_id if exposure else None,
                     advisory_match=AdvisoryMatch.CONFIRMED if exposure else None,
+                    package_id=package.id if package else None,
+                    distribution=distribution,
+                    fork=candidate.fork,
                 )
             )
-            known[(fp.algo, fp.value)] = finding  # another candidate of the identity takes it
+        elif (
+            package is not None
+            and package.id is not None
+            and _fills(finding, package, distribution)
+        ):
+            # a later filing states what the first didn't: its package, or the distribution of
+            # the identity a move gave it (no backfill)
+            assert finding.id is not None
+            if uow.findings.record_package(finding.id, package.id, distribution):
+                finding = finding.model_copy(
+                    update={"package_id": package.id, "distribution": distribution}
+                )
+            else:
+                # another filing recorded it first, or a claim re-keyed it since the lookup:
+                # filed on the identity it holds now, never the one this read
+                finding = uow.findings.get(finding.id)
+                if (finding.fingerprint_algo, finding.fingerprint) != (fp.algo, fp.value):
+                    raise ConflictError(
+                        f"{candidate.label}: finding {finding.id} was re-keyed by another "
+                        "filing; retry"
+                    )
+        known[(fp.algo, fp.value)] = finding  # another candidate of the identity takes it
+        if distribution is not None and finding.distribution not in (None, distribution):
+            # one distribution's package is never another's (contracts#214), however two
+            # concurrent filings of a package-less finding raced to record theirs
+            raise ConflictError(
+                f"{candidate.label}: finding {finding.id} is another distribution's package; retry"
+            )
         assert finding.id is not None
         occurrence = uow.occurrences.find(finding.id, assessment_id)
         if occurrence is None:
@@ -828,12 +1014,20 @@ class FindingIntake:
         """Which recorded findings a re-audit's candidates report under another identity."""
         if not candidates:
             return []
+        return self._identity.moves(previous, candidates, self._reaudit_keys(candidates))
+
+    def identities(self, candidates: Sequence[FindingCandidate]) -> list[MoveKey]:
+        """Each re-audit candidate as a move names it (`move_key`): its label and identity."""
+        keys = self._reaudit_keys(candidates) if candidates else []
+        return [move_key(c.label, k) for c, k in zip(candidates, keys, strict=True)]
+
+    def _reaudit_keys(self, candidates: Sequence[FindingCandidate]) -> list[Fingerprint]:
         repository_ids = {c.repository_id for c in candidates}
         if len(repository_ids) != 1:
             raise ValidationError("a rebaseline compares candidates of one repository")
         repo = self._inventory.get_repository(repository_ids.pop())
         keys, _ = self._fingerprints(repo, candidates, "the re-audit")
-        return self._identity.moves(previous, candidates, keys)
+        return keys
 
     def rebaseline(
         self,
@@ -918,6 +1112,38 @@ class FindingIntake:
         self._uow.after_commit(lambda: log.info("finding %s moved", finding.id))
         return [moved]
 
+    def _rekey(
+        self, uow: TraustUnitOfWork, assessment_id: UUID, claimed: Mapping[Fingerprint, Claim]
+    ) -> None:
+        """Move each legacy finding a distribution claims onto that distribution's key (D37),
+        with Core's `baseline_rewrite` recording the move (`_record_move`); a finding another
+        filing moved first is a conflict, so this intake rolls back and retries."""
+        if not claimed:
+            return
+        audit = self._log.get(assessment_id)
+        # each claim is dated after the finding's every earlier move, as a settled move is
+        wait_past_moves(uow, [c.finding_id for c in claimed.values()])
+        moved = []
+        for legacy, claim in claimed.items():
+            if not uow.findings.rekey(claim.finding_id, legacy, claim.key):
+                raise ConflictError(
+                    f"finding {claim.finding_id} was claimed by another filing first; retry"
+                )
+            finding = uow.findings.get(claim.finding_id)
+            recorded = self._record_move(
+                uow,
+                finding.model_copy(
+                    update={"fingerprint_algo": legacy.algo, "fingerprint": legacy.value}
+                ),
+                (claim.key.algo, claim.key.value),
+                at=audit.occurred_at,
+                repository_ref_id=audit.repository_ref_id,
+                why=f"distribution {claim.distribution} claimed it in assessment {assessment_id}",
+                audit=assessment_id,
+            )
+            moved.append((recorded, finding.repository_id))
+        self._prove(uow, moved)
+
     def _record_move(
         self,
         uow: TraustUnitOfWork,
@@ -978,6 +1204,93 @@ class FindingIntake:
             raise ValidationError(
                 f"finding {finding.id}: a move's audit {audit} is another repository's assessment"
             )
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    """A legacy finding (filed with no distribution, no package) a distribution's filing
+    claims, and the distribution-keyed identity it moves to."""
+
+    finding_id: UUID
+    distribution: str
+    key: Fingerprint
+
+
+def _fills(finding: Finding, package: Package, distribution: str | None) -> bool:
+    """Whether a filing states package facts the finding lacks: its package, or (for the package
+    it has) the distribution of the identity it now holds."""
+    if finding.package_id is None:
+        return True
+    return finding.package_id == package.id and finding.distribution is None and bool(distribution)
+
+
+def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:
+    """The (ecosystem, stored name) a finding is filed against: its exposure's, else the
+    dependency block's when it names its ecosystem; None when neither says."""
+    if (exposure := candidate.exposure) is not None:
+        return exposure.ecosystem, exposure.package
+    stated = candidate.package
+    if stated is None or stated.ecosystem is None:
+        return None
+    return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module)
+
+
+def _path_distribution(candidate: FindingCandidate) -> str | None:
+    """The distribution a path finding's distro package is keyed by: what its stated purl
+    names for the stated package (`stated_distribution`), the distribution intake records."""
+    stated = candidate.package
+    if candidate.exposure is not None or stated is None:
+        return None
+    purl = stated_purl(stated.purl, stated.module, stated.ecosystem)
+    return purl.distribution if purl is not None else None
+
+
+def _filed_distribution(candidate: FindingCandidate) -> str | None:
+    """The distribution a filing's package is a distro package of: its exposure's, else its
+    stated purl's when that names its package (`stated_distribution`)."""
+    if candidate.exposure is not None:
+        return candidate.exposure.distribution
+    filed = _filed_package(candidate)
+    return exposures.stated_distribution(candidate, filed[0]) if filed else None
+
+
+def _with_package(candidate: FindingCandidate) -> FindingCandidate:
+    """The candidate with its stated package checked, as recording takes it: a purl that
+    doesn't parse, or names another package than the filing's, is refused, and is kept
+    version-less (the finding spans versions). With no ecosystem stated or settled, the purl's
+    own names it. A fork whose block names no package itself (an ecosystem, or a purl of a
+    known one) is refused, whatever the advisory store could settle, so refusal never depends
+    on the feeds. Reading a recorded report back (its identity, its bindings) never checks."""
+    stated = candidate.package
+    if candidate.fork and not _names_its_package(stated):
+        # a fork names the upstream it was copied from (contracts 0011): it is never an import
+        raise ValidationError(f"{candidate.label}: a fork names the package it was copied from")
+    if stated is None or stated.purl is None:
+        return candidate
+    purl = Purl.try_parse(stated.purl)
+    if purl is None:
+        raise ValidationError(f"{candidate.label}: dependency purl is not a package URL")
+    if candidate.exposure is None and stated.ecosystem is None and purl.ecosystem is not None:
+        stated = stated.model_copy(update={"ecosystem": purl.ecosystem.value})
+    checked = candidate.model_copy(
+        update={"package": stated.model_copy(update={"purl": purl.versionless})}
+    )
+    filed = _filed_package(checked)
+    if filed is not None and not (
+        purl.ecosystem is not None and purl.ecosystem.value == filed[0] and purl.names(filed[1])
+    ):
+        raise ValidationError(
+            f"{candidate.label}: dependency purl names another package than {filed[0]}/{filed[1]}"
+        )
+    return checked
+
+
+def _names_its_package(stated: StatedPackage | None) -> bool:
+    """Whether a dependency block names its package's ecosystem itself: stated, or its purl's."""
+    if stated is None:
+        return False
+    purl = Purl.try_parse(stated.purl) if stated.purl else None
+    return stated.ecosystem is not None or (purl is not None and purl.ecosystem is not None)
 
 
 def _scored_per_fingerprint(

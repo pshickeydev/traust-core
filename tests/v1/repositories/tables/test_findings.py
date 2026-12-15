@@ -800,3 +800,87 @@ def test_finding_census_counts_group_per_repository(seed: Seed) -> None:
     found = u.findings.census_counts_for_repositories([repo.id, other.id, repo.id])
     assert sorted(found) == sorted([(other.id, 1), (repo.id, 3)])
     assert u.findings.census_counts_for_repositories([]) == []
+
+
+def test_a_finding_saves_and_reads_its_package_facts(seed: Seed) -> None:
+    """Contracts 0011's columns: off the finding's serialized form, but saved and read back."""
+    u = seed.uow
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    fork = seed.finding(package_id=package.id, distribution="vendor-a", fork=True)
+    plain = seed.finding()
+    got = u.findings.get(fork.id)
+    assert (got.package_id, got.distribution, got.fork) == (package.id, "vendor-a", True)
+    assert (u.findings.get(plain.id).package_id, u.findings.get(plain.id).fork) == (None, False)
+    assert "fork" not in got.model_dump() and "package_id" not in got.model_dump(mode="json")
+    assert "distribution" not in got.model_dump(mode="json")
+
+
+def test_record_package_fills_only_a_finding_filed_without_one(seed: Seed) -> None:
+    u = seed.uow
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    other = seed.package(ecosystem="rpm", name="example-other")
+    bare = seed.finding()
+    named = seed.finding(package_id=package.id)
+    apart()
+    assert u.findings.record_package(bare.id, package.id, "vendor-a")
+    assert not u.findings.record_package(named.id, other.id, "vendor-b")  # never another package
+    assert not u.findings.record_package(named.id, package.id, None)  # nothing to fill in
+    got = {f.id: f for f in u.findings.list_by_ids([bare.id, named.id])}
+    assert (got[bare.id].package_id, got[bare.id].distribution) == (package.id, "vendor-a")
+    assert (got[named.id].package_id, got[named.id].distribution) == (package.id, None)
+    assert got[named.id].updated_at == named.updated_at  # an unchanged row isn't touched
+    assert got[bare.id].updated_at > bare.updated_at  # a filled one is stamped
+
+
+def test_record_package_fills_a_missing_distribution_and_never_replaces_one(seed: Seed) -> None:
+    """A finding filed against its package with no distribution takes the distribution of the
+    identity a move gave it, for that package only; a recorded one is never replaced."""
+    u = seed.uow
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    other = seed.package(ecosystem="rpm", name="example-other")
+    named = seed.finding(package_id=package.id)
+    assert not u.findings.record_package(named.id, other.id, "vendor-a")  # another package
+    assert u.findings.record_package(named.id, package.id, "vendor-a")
+    assert not u.findings.record_package(named.id, package.id, "vendor-b")  # never replaced
+    got = u.findings.get(named.id)
+    assert (got.package_id, got.distribution) == (package.id, "vendor-a")
+
+
+def test_rekey_moves_a_finding_only_from_the_identity_it_still_holds(seed: Seed) -> None:
+    """Compare-and-set: a finding another writer moved first is left as that writer left it."""
+    from traust_core.v1.models.integrity import Fingerprint
+
+    u = seed.uow
+    held = Fingerprint("exposure-v1", "a" * 64)
+    finding = seed.finding(fingerprint_algo=held.algo, fingerprint=held.value)
+    to, elsewhere = Fingerprint("exposure-v1", "b" * 64), Fingerprint("v3", "c" * 64)
+    apart()
+    assert not u.findings.rekey(finding.id, elsewhere, to)
+    assert u.findings.get(finding.id).updated_at == finding.updated_at
+    assert u.findings.rekey(finding.id, held, to)
+    moved = u.findings.get(finding.id)
+    assert (moved.fingerprint_algo, moved.fingerprint) == (to.algo, to.value)
+    assert moved.updated_at is not None and moved.updated_at > finding.updated_at
+    assert not u.findings.rekey(finding.id, held, elsewhere)  # it holds `held` no more
+
+
+@pytest.mark.parametrize("distribution", [None, "vendor-a"])
+def test_rekey_never_moves_a_finding_that_has_since_been_filed(
+    seed: Seed, distribution: str | None
+) -> None:
+    """A claim re-keys only a legacy finding: one a concurrent filing has recorded its package
+    on (with or without a distribution, which the contract records only beside a package)
+    since the claim read it is left where it is, for the claim to retry."""
+    from traust_core.v1.models.integrity import Fingerprint
+
+    u = seed.uow
+    held = Fingerprint("exposure-v1", "d" * 64)
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    finding = seed.finding(
+        fingerprint_algo=held.algo,
+        fingerprint=held.value,
+        package_id=package.id,
+        distribution=distribution,
+    )
+    assert not u.findings.rekey(finding.id, held, Fingerprint("exposure-v1", "e" * 64))
+    assert u.findings.get(finding.id).fingerprint == held.value

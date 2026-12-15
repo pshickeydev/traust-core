@@ -533,6 +533,73 @@ def test_a_move_dated_before_a_report_that_admitted_its_finding_is_refused(
         assert uow.decisions.list_moves([old]) == []
 
 
+def test_a_claim_dated_before_a_report_that_admitted_its_finding_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """A distribution's first claim re-keys a legacy finding with a recorded move (D37): while
+    the clock is behind a report that already admitted the finding, that report would read the
+    claimed key, so the claim is refused, to retry."""
+    from tests.v1.services.test_assessment_record_packages import _distro
+
+    _store_advisory(context, ADVISORY)
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(_distro("R-1", "Containerfile")), ref, container)
+    (legacy,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves it, its report ahead
+        table = uow.findings.table
+        uow.connection.execute(table.update().where(table.c.id == legacy).values(package_id=None))
+        lift_append_only_guards(uow.connection, "occurrence")
+        occurrences = uow.occurrences.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            occurrences.update()
+            .where(occurrences.c.assessment_id == first.id)
+            .values(created_at=later)
+        )
+        uow.commit()
+    claim = _distro("C-1", "Containerfile", purl="pkg:rpm/example/example-lib")
+    with pytest.raises(ConflictError, match="behind a report that admitted it"):
+        record(context, report(claim | {"title": "claimed"}), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.decisions.list_moves([legacy]) == []
+        assert uow.findings.get(legacy).package_id is None  # nothing re-keyed or filed
+
+
+def _distro_row(label: str, path: str, distribution: str) -> dict[str, Any]:
+    row = _widget(label, path)
+    row["dependency"] |= {
+        "module": "example-lib",
+        "ecosystem": "rpm",
+        "purl": f"pkg:rpm/{distribution}/example-lib@1.0-1",
+    }
+    return row
+
+
+@pytest.mark.parametrize(("distribution", "held"), [("example", True), ("example-b", False)])
+def test_a_re_audit_never_moves_one_distributions_package_onto_another(
+    context: Any, ref: UUID, distribution: str, held: bool
+) -> None:
+    """P is filed by its path as distribution example's package before its advisory is kept.
+    A re-audit at the same path, once it is, is its distribution's exposure: the same
+    distribution's is held as P's move; another distribution's is its own finding, never P's
+    identity (it would keep P's distribution and score)."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(_distro_row("R-1", "Containerfile", "example")), ref, container)
+    (old,) = _occurrences(context, first.id)
+    _store_advisory(context, ADVISORY)
+    reaudited = _distro_row("R-1", "Containerfile", distribution) | {"title": "re-audited"}
+    again = record(context, report(reaudited), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        reviews = [
+            i for i in uow.review_items.list_for_finding(old) if i.reason == "rebaseline_mapping"
+        ]
+        admitted = [uow.findings.get(f) for f in _occurrences(context, again.id)]
+    assert bool(reviews) is held
+    if not held:
+        [own] = admitted
+        assert own.id != old and own.distribution == "example-b"
+
+
 def test_a_path_finding_moved_through_an_exposure_to_another_path_keeps_its_own_link(
     context: Context, ref: UUID
 ) -> None:
