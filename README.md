@@ -467,10 +467,7 @@ again (no backfill). Recording checks the purl; reading a recorded report back n
   no row of the report names by its own identity: a row held for review beside its sibling
   then binds nothing. Two findings there bind none, as on any read naming two; D31's exact
   read replaces this. The doors (`intake_bindings`, a finding's page row) read rows through the
-  stored advisories, as recording filed them. A recorded triage's verdicts are read as of its
-  recording: each names the finding that held its identity then (a recorded move after it reads
-  its `from`), or one a recorded move before then gave it, as recording accepted it. An
-  identity two findings have held is refused when recorded and binds neither when read.
+  stored advisories, as recording filed them.
 - **The rebaseline ladder** never proposes a fork as an import's move, nor one distribution's
   package as another's, nor a distribution's package as a row stating none (a finding with no
   distribution may take one). A held move names its exact row (`move_key`: label and

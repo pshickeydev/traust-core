@@ -783,7 +783,7 @@ class FindingDecisions:
                 doc = TriageArtifact.parse(stored_bytes(self._objects, artifact))
                 bindings: dict[Label, UUID] = {}
                 for verdict, finding in self._triage_findings(
-                    assessment.baseline_assessment_id, doc, as_of=assessment.created_at
+                    assessment.baseline_assessment_id, doc
                 ):
                     assert finding.id is not None
                     bindings[Label(verdict.id)] = finding.id
@@ -791,43 +791,15 @@ class FindingDecisions:
             raise NotFoundError(f"triage assessment {assessment_id} has no triage artifact")
 
     def _triage_findings(
-        self, assessment_id: UUID, doc: TriageArtifact, *, as_of: datetime | None = None
+        self, assessment_id: UUID, doc: TriageArtifact
     ) -> list[tuple[Any, Finding]]:
-        """Each verdict's baseline finding, by an identity the verdict names: the one each
-        finding held `as_of` its triage's recording (a recorded move after it, or a tie, reads
-        its `from`) or any a recorded move before then gave it (contracts 0013); recording, any
-        it holds or has held. An identity naming two findings binds neither, so a recording
-        and its reading agree."""
         with self._uow as uow:
             reported = uow.findings.list_by_ids(
                 {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
             )
-            moves = uow.decisions.list_moves([f.id for f in reported if f.id is not None])
-        before = [m for m in moves if as_of is None or (m.created_at and m.created_at < as_of)]
-        settled = {m.id for m in before}
-        owners: dict[tuple[str | None, str | None], set[UUID]] = {}
-        for f in reported:
-            assert f.id is not None
-            later = [m for m in moves if m.finding_id == f.id and m.id not in settled]
-            if later:  # oldest first, as `list_moves` reads them
-                held = (later[0].from_fingerprint_algo, later[0].from_fingerprint)
-            else:
-                held = (f.fingerprint_algo, f.fingerprint)
-            owners.setdefault(held, set()).add(f.id)
-        for move in before:
-            for key in (
-                (move.from_fingerprint_algo, move.from_fingerprint),
-                (move.to_fingerprint_algo, move.to_fingerprint),
-            ):
-                owners.setdefault(key, set()).add(move.finding_id)
-        by_id = {f.id: f for f in reported}
-
-        def named(key: tuple[str, str]) -> Finding | None:
-            found = owners.get(key, set())
-            return by_id[next(iter(found))] if len(found) == 1 else None
-
+        by_identity = {(f.fingerprint_algo, f.fingerprint): f for f in reported}
         verdicts = [
-            (v, named((v.fingerprint_algo, v.fingerprint)))
+            (v, by_identity.get((v.fingerprint_algo, v.fingerprint)))
             for v in doc.findings
             if v.verdict != "duplicate"
         ]
