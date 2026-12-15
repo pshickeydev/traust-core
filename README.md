@@ -442,7 +442,9 @@ view's statements.
 - **CSAF documents.** `csaf_scores` reads CSAF 2.0 `scores` (3.x) and CSAF 2.1 `metrics`
   (3.x and 4.0), 2.0 `purl` and 2.1 `purls`, 2.0 `relationships` and 2.1 `product_paths`. A
   product's `purls` are alternatives, each matched (`CvssScopedProduct.alternatives`; a view
-  shows the one a finding matched, else the first). A path is shown by its first step, its
+  shows the one a finding matched, else the first); CSAF lets them differ only in qualifiers,
+  so a product listing another package, distribution, version or subpath beside its own makes
+  the document unreadable. A path is shown by its first step, its
   component the beginning product; its later nodes are kept in the build (`path`), never
   matched, and left out of a view, whose products are exactly what its relationships reach.
   Repeated definitions listing the same `purls` keep each one. A 2.1 metric is the vendor's
@@ -573,7 +575,8 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
   document the last manifest held and the source now answers 404 for is withdrawn, never
   carried: it drops out (`DocumentRefresh.withdrawn`, logged once its manifest is recorded).
   That needs another document the source served in the same refresh to be one the build reads
-  (it states its own record and its scores parse; read only when a held document is gone);
+  whole (it states its own record, and every score parses and is the one its vector computes;
+  read only when a held document is gone);
   otherwise the 404s may be a fault, and are failures that keep the last documents. A 404 for
   a document never held is a failure, never a withdrawal.
 - **An outage writes nothing.** When no document was fetched at all, the refresh raises

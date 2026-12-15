@@ -859,12 +859,12 @@ def rh_cve_scores(
 
 
 def csaf_scores(
-    raw: bytes, cve_id: str, *, acquired_at: datetime | None = None
+    raw: bytes, cve_id: str, *, acquired_at: datetime | None = None, whole: bool = False
 ) -> tuple[CvssScore, ...]:
     """A CSAF VEX document's distinct CVSS scores for `cve_id` (2.0's 3.x `scores`, 2.1's 3.x
     and 4.0 `metrics` its author determined), each named by the document's own publisher and
     scoped to the products it lists. A score listing no product, which CSAF forbids, is
-    refused, never CVE-wide."""
+    refused, never CVE-wide. `whole`: refuse a document with a score left out as untrusted."""
     document = _parsed(_CsafDocument, raw, "a CSAF VEX document")
     stated = [
         entry
@@ -903,6 +903,8 @@ def csaf_scores(
         )
         for cvss, products in own
     ]
+    if whole and None in found:
+        raise ValidationError(f"{where}: a vendor score isn't the one its vector computes")
     return distinct(found)
 
 
@@ -1071,6 +1073,24 @@ def _spelling(purl: str) -> str:
     return purl if parsed is None else parsed.canonical
 
 
+def _alternative(purl: str) -> tuple[object, ...]:
+    """What CSAF lets one product's alternative package URLs share: all but their qualifiers,
+    names compared as their type compares them (`package_key`) and a distro namespace in any
+    case; an unparsable URL is only itself."""
+    from traust_core.v1.models.purl import Purl, package_key  # see `_one_package`
+
+    if (parsed := Purl.try_parse(purl)) is None:
+        return (purl,)
+    namespace = parsed.distribution or parsed.namespace
+    return (
+        parsed.type,
+        package_key(parsed.type, namespace) if namespace else None,
+        package_key(parsed.type, parsed.name),
+        parsed.version,
+        parsed.subpath,
+    )
+
+
 def _one_package(purls: Sequence[str]) -> str | None:
     """The package URL that matches exactly what any of `purls` (several definitions' URLs)
     matches: the least qualified one, when every other states its identity qualifiers and more
@@ -1129,6 +1149,10 @@ def _csaf_scope(
                     "finding-records", kind, value
                 ):
                     raise ValidationError(f"{where}: a product's {kind} is malformed")
+            if len({_alternative(p) for p in definition.purls}) > 1:
+                raise ValidationError(
+                    f"{where}: a product's package URLs name more than one package"
+                )
         products[product_id] = _merged(definitions)
         walking.add(product_id)
         pending.append((product_id, True))

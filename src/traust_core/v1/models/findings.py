@@ -1570,6 +1570,15 @@ class SeverityBasis(StrEnum):
     CORRECTED_BASE = "corrected_base"
 
 
+class ChallengeStatus(StrEnum):
+    """Whether an admitted challenged vector applies, awaits a countersign (D17) or awaits a
+    published Base (D2): contracts `cvss_challenge.status`."""
+
+    APPLIED = "applied"
+    AWAITING_SIGNOFF = "awaiting_signoff"
+    AWAITING_BASE = "awaiting_base"
+
+
 class CvssChallenge(Model):
     """An admitted challenged vector as consumers render it (contracts `cvss_challenge`): the
     calculator's score and band, whether it applies, awaits a countersign (D17) or awaits a
@@ -1579,7 +1588,7 @@ class CvssChallenge(Model):
     score: Decimal | None
     severity: Severity
     basis: SeverityBasis
-    status: Literal["applied", "awaiting_signoff", "awaiting_base"]
+    status: ChallengeStatus
     decision_id: UUID | None
     dropped: tuple[DroppedMetric, ...] = ()
 

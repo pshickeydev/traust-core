@@ -10,7 +10,7 @@ backfill's fill of NULLs; reconcilable by replay (the parity test).
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -34,7 +34,11 @@ from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import decision_lines, finding_packages
+from traust_core.v1.services.findings.facts import (
+    census_packages,
+    decision_lines,
+    finding_packages,
+)
 from traust_core.v1.services.findings.rating import RatingPolicy, finding_cvss, rated_occurrence
 from traust_core.v1.services.portfolio import Inventory
 
@@ -85,6 +89,7 @@ def fold(
     decisions: Sequence[Decision],
     cvss: AdvisoryCvssReader | None = None,
     advisory_id: UUID | None = None,
+    packages: Mapping[UUID, FindingPackage] | None = None,
 ) -> Folded:
     """The census's derivation, unchanged; severity as the views compute it - the latest
     report under the advisory's selected authority score (CVSS plan D2, D3)."""
@@ -129,7 +134,7 @@ def fold(
         occurrence.cvss_score if occurrence is not None else None,
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
-        package=_package(uow, cvss, finding_id) if authority else None,
+        package=_package(uow, cvss, finding_id, packages) if _scoped(authority) else None,
     )
     advisory = advisory_id is not None
     label = rating.severity_label(occurrence, disposition, picked.chosen, advisory=advisory)
@@ -167,14 +172,25 @@ def published(
         occurrence.cvss_score if occurrence is not None else None,
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
-        package=_package(uow, cvss, finding_id) if authority else None,
+        package=_package(uow, cvss, finding_id) if _scoped(authority) else None,
     )
     return occurrence, picked.chosen
 
 
+def _scoped(authority: Sequence[CvssScore]) -> bool:
+    """Whether any statement is a vendor's product-scoped one, the only kind a package selects."""
+    return any(s.product_scope is not None for s in authority)
+
+
 def _package(
-    uow: TraustUnitOfWork, cvss: AdvisoryCvssReader | None, finding_id: UUID
+    uow: TraustUnitOfWork,
+    cvss: AdvisoryCvssReader | None,
+    finding_id: UUID,
+    packages: Mapping[UUID, FindingPackage] | None = None,
 ) -> FindingPackage | None:
+    """The finding's package: from the batch's one read when the caller has it, else its own."""
+    if packages is not None:
+        return packages.get(finding_id)
     return finding_packages(uow, cvss, [uow.findings.get(finding_id)]).get(finding_id)
 
 
@@ -337,17 +353,11 @@ def restamp_all(
     """Stamp every finding's current answer from the fold: data channels 0002-0004's
     one-time upgrade path - remove with those entries once every store has applied them."""
     stamped = 0
-    for (
-        finding_id,
-        _repository_id,
-        kind,
-        _title,
-        _created,
-        advisory_id,
-        *_,
-    ) in uow.findings.census_for_repositories(repository_ids):
+    rows = uow.findings.census_for_repositories(repository_ids)
+    packages = census_packages(uow, cvss, rows)
+    for finding_id, _repository_id, kind, _title, _created, advisory_id, *_ in rows:
         decisions = uow.decisions.list_for_finding(finding_id)
-        folded = fold(uow, rating, finding_id, kind, decisions, cvss, advisory_id)
+        folded = fold(uow, rating, finding_id, kind, decisions, cvss, advisory_id, packages)
         folded.onto_finding(uow, finding_id)
         stamped += 1
     return stamped
@@ -380,12 +390,13 @@ def backfill(
     """
     stamped = absent = 0
     rows = uow.findings.census_for_repositories(repository_ids)
+    packages = census_packages(uow, cvss, rows)
     for finding_id, _repository_id, kind, _title, _created, advisory_id, *_ in rows:
         decisions = uow.decisions.list_for_finding(finding_id)
         if not decisions:
             absent += 1
             continue
-        folded = fold(uow, rating, finding_id, kind, decisions, cvss, advisory_id)
+        folded = fold(uow, rating, finding_id, kind, decisions, cvss, advisory_id, packages)
         uow.decisions.stamp_latest(
             _latest(decisions).id,
             {
@@ -430,11 +441,12 @@ def check(
     matched = drifted = unstamped = 0
     drifted_ids: list[UUID] = []
     rows = uow.findings.census_for_repositories(repository_ids)
+    packages = census_packages(uow, cvss, rows)
     for finding_id, _r, kind, _t, _c, advisory_id, *_ in rows:
         decisions = uow.decisions.list_for_finding(finding_id)
         if not decisions:
             continue
-        folded = fold(uow, rating, finding_id, kind, decisions, cvss, advisory_id)
+        folded = fold(uow, rating, finding_id, kind, decisions, cvss, advisory_id, packages)
         latest = _latest(decisions)
         if latest.folded_state is None:
             unstamped += 1

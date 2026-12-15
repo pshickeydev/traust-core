@@ -1083,6 +1083,54 @@ def test_a_products_alternative_purls_are_each_its_own() -> None:
     assert lib.shown().model_dump() == {"purl": lib.purl, "cpe": None, "relationship": None}
 
 
+@pytest.mark.parametrize(
+    "other",
+    [
+        "pkg:rpm/example-b/example-lib?arch=x86_64",  # another distribution
+        "pkg:rpm/example/example-other?arch=x86_64",  # another package
+        "pkg:npm/example-lib",  # another type
+        "pkg:rpm/example/example-lib@2.0?arch=x86_64",  # another version
+        "pkg:rpm/example/example-lib?arch=x86_64#docs",  # another subpath
+    ],
+)
+def test_a_products_alternative_purls_naming_another_package_make_the_document_unreadable(
+    other: str,
+) -> None:
+    """CSAF lets one product's `purls` differ only in qualifiers (Qodo 114490b9): a product
+    listing another package, distribution, version or subpath beside its own is refused,
+    never a scope that widens to both."""
+
+    def two(doc: dict[str, Any]) -> None:
+        lib = doc["product_tree"]["branches"][0]["branches"][3]["product"]
+        lib["product_identification_helper"]["purls"] = [
+            "pkg:rpm/example/example-lib?arch=x86_64",
+            other,
+        ]
+
+    with pytest.raises(ValidationError, match="name more than one package"):
+        _v21(two)
+
+
+def test_alternative_purls_differing_in_case_only_where_the_type_ignores_it_are_one_package() -> (
+    None
+):
+    """The twin: an npm product spelled in two cases, and a distro namespace in two cases, are
+    one package each, so the document reads."""
+
+    def cased(doc: dict[str, Any]) -> None:
+        branches = doc["product_tree"]["branches"][0]["branches"]
+        branches[3]["product"]["product_identification_helper"]["purls"] = [
+            "pkg:rpm/example/example-lib?arch=x86_64",
+            "pkg:rpm/Example/example-lib?arch=aarch64",
+        ]
+        branches[2]["product"]["product_identification_helper"]["purls"] = [
+            "pkg:npm/example-gadget",
+            "pkg:npm/Example-Gadget?repository_url=https://registry.example",
+        ]
+
+    assert _scoped(_v21(cased), LIB_SCORE).products["example-lib"].alternatives
+
+
 def _reachable(shown: CvssMatchedScope) -> set[str]:
     """The product ids a consumer reaches from `matched` through the serialized relationships."""
     seen: set[str] = set()

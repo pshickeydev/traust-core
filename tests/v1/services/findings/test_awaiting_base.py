@@ -199,3 +199,57 @@ def test_restamping_with_an_unreadable_report_vector_and_no_authority_records_no
         assert state_history.reapply(uow, RATING, finding.id, gone) is None  # type: ignore[arg-type]
     waiting = _shown(engine, finding.id, gone)
     assert waiting.cvss.challenge.status == "awaiting_base"  # type: ignore[attr-defined]
+
+
+def test_a_challenges_status_is_one_closed_set_the_view_contract_names() -> None:
+    """One enum owns the statuses (Qodo 0a4d0f95): the challenge rules and the view model use
+    its members, and its values are exactly the view contract's `cvss_challenge.status`."""
+    from traust_core.v1.models.findings import ChallengeStatus, CvssChallenge
+
+    schema = contracts.view_schema("finding-records")["$defs"]["cvss_challenge"]
+    assert {s.value for s in ChallengeStatus} == set(schema["properties"]["status"]["enum"])
+    assert CvssChallenge.model_fields["status"].annotation is ChallengeStatus
+    assert {challenged.APPLIED, challenged.AWAITING_SIGNOFF, challenged.AWAITING_BASE} == set(
+        ChallengeStatus
+    )
+    assert all(
+        isinstance(s, ChallengeStatus) for s in (challenged.APPLIED, challenged.AWAITING_BASE)
+    )
+
+
+def test_an_advisory_finding_with_no_eligible_base_admits_no_new_challenge(
+    engine: Engine,
+) -> None:
+    """With no authority statement, a report vector whose Base parses but which the calculator
+    can't read (an Environmental value outside the spec) is no published Base (Qodo bd8e097c):
+    admission and the fuzz pre-check judge it as rating does, so a new challenge is never
+    admitted only to wait for a Base from day one."""
+    from tests.v1.services.findings.test_state_history import decisions_service
+    from traust_core.v1.errors import ValidationError
+
+    unreadable = f"{NVD}/MAV:Q"
+    assert challenged.Vector.parse(unreadable) is not None  # the structure parses
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        reported = seed.assessment()
+        finding = seed.finding(
+            advisory_id=advisory.id,
+            advisory_match="confirmed",
+            fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+        )
+        seed.occurrence(finding, reported, cvss_vector=unreadable)
+        uow.commit()
+    decisions = decisions_service(engine)
+    decisions._cvss = _reader({})  # type: ignore[assignment]
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert decisions._challenged_base(uow, uow.findings.get(finding.id)) is None
+    with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
+        decisions.require_challengeable(finding.repository_id, {finding.id})
+    with SqlTraustUnitOfWork(engine) as uow:  # the twin: a report vector the calculator reads
+        readable = Seed(uow).occurrence(finding, Seed(uow).assessment(), cvss_vector=NVD)
+        uow.commit()
+    assert readable.id is not None
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert decisions._challenged_base(uow, uow.findings.get(finding.id)) == NVD
+    decisions.require_challengeable(finding.repository_id, {finding.id})

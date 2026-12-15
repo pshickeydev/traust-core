@@ -916,12 +916,16 @@ class FindingDecisions:
         return triage, artifact, True
 
     def _challenged_base(self, uow: TraustUnitOfWork, finding: Finding) -> str | None:
-        """The vector a challenge to `finding` is judged against: the selected authority's for
-        an advisory-backed finding, else the finding's own reported vector (D13)."""
+        """The vector a challenge to `finding` is judged against: an advisory-backed finding's
+        published Base, as rating reads it (`published_base`), else the finding's own reported
+        vector (D13)."""
         assert finding.id is not None
         occurrence, chosen = state_history.published(
             uow, finding.id, finding.advisory_id, self._cvss
         )
+        if finding.advisory_id is not None:
+            reported = occurrence.cvss_vector if occurrence is not None else None
+            return challenged.published_base(chosen, reported)
         authority = (
             chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
         )

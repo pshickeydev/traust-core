@@ -4,6 +4,7 @@ and a finding shows the vendor's score for its own package, else the normal orde
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -16,16 +17,22 @@ from tests.v1.services.test_advisory_names import AT, Http
 from tests.v1.services.test_assessment_record import record
 from tests.v1.services.test_assessment_record_findings import _store_advisory, finding, report
 from traust_core.v1 import contracts
+from traust_core.v1.context import Context
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.cvss import (
     CvssPublisher,
+    CvssScore,
     CvssSource,
     cvss_computed_score,
     severity_of,
 )
+from traust_core.v1.models.feed_documents import FeedDocument
+from traust_core.v1.models.findings import Finding, FindingFilter, FindingView
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedSource
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.repositories.objects import ObjectKey
+from traust_core.v1.services.exposure import ExposureService, SnapshotOutcome
 from traust_core.v1.services.findings.census import FindingCensus
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 
@@ -70,7 +77,7 @@ def _nvd(vector: str = NIST_31) -> bytes:
 class Feeds:
     """The feed sources a context serves, each answering from `http`."""
 
-    def __init__(self, context: Any, *names: str) -> None:
+    def __init__(self, context: Context, *names: str) -> None:
         self.http = Http()
         for name in names:
             template = TEMPLATES[name]
@@ -98,7 +105,7 @@ def _dependency(label: str, path: str, module: str, **more: Any) -> dict[str, An
     )
 
 
-def _views(context: Any, ref: UUID, *entries: dict[str, Any]) -> list[Any]:
+def _views(context: Context, ref: UUID, *entries: dict[str, Any]) -> list[FindingView]:
     assessment = record(context, report(*entries), ref, AssessmentKind.CONTAINER)
     assert assessment.id is not None
     with SqlTraustUnitOfWork(context.database) as uow:
@@ -108,7 +115,7 @@ def _views(context: Any, ref: UUID, *entries: dict[str, Any]) -> list[Any]:
     return [views[i] for i in ids]
 
 
-def _within_contract(view: Any) -> None:
+def _within_contract(view: FindingView) -> None:
     """The finding and its cvss block are the finding-records view's own shapes."""
     served = view.model_dump(mode="json")
     assert contracts.is_view_value("finding-records", "finding", served["finding"])
@@ -116,7 +123,7 @@ def _within_contract(view: Any) -> None:
 
 
 @pytest.fixture
-def feeds(context: Any) -> Feeds:
+def feeds(context: Context) -> Feeds:
     made = Feeds(context, "nvd", "vex")
     made.serve()
     _store_advisory(context, CVE)
@@ -124,7 +131,7 @@ def feeds(context: Any) -> Feeds:
 
 
 def test_a_finding_shows_the_vendors_score_for_its_own_package(
-    context: Any, ref: UUID, feeds: Feeds
+    context: Context, ref: UUID, feeds: Feeds
 ) -> None:
     (view,) = _views(
         context,
@@ -155,7 +162,7 @@ def test_a_finding_shows_the_vendors_score_for_its_own_package(
 
 
 def test_several_matching_products_show_the_highest_vendor_score(
-    context: Any, ref: UUID, feeds: Feeds
+    context: Context, ref: UUID, feeds: Feeds
 ) -> None:
     (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
     assert (view.cvss.selected.source, view.cvss.selected.score) == (
@@ -167,7 +174,7 @@ def test_several_matching_products_show_the_highest_vendor_score(
 
 
 def test_a_package_the_vendor_doesnt_score_follows_the_normal_order(
-    context: Any, ref: UUID, feeds: Feeds
+    context: Context, ref: UUID, feeds: Feeds
 ) -> None:
     (view,) = _views(context, ref, _dependency("O-1", "package.json", "example-other"))
     assert (view.cvss.selected.source, view.cvss.selected.score) == (
@@ -180,7 +187,7 @@ def test_a_package_the_vendor_doesnt_score_follows_the_normal_order(
 
 
 def test_a_fork_and_an_import_of_one_package_are_two_findings_each_scored(
-    context: Any, ref: UUID, feeds: Feeds
+    context: Context, ref: UUID, feeds: Feeds
 ) -> None:
     imported, forked = _views(
         context,
@@ -195,7 +202,7 @@ def test_a_fork_and_an_import_of_one_package_are_two_findings_each_scored(
 
 
 def test_the_census_and_the_stamp_count_the_severity_the_views_show(
-    context: Any, ref: UUID, feeds: Feeds
+    context: Context, ref: UUID, feeds: Feeds
 ) -> None:
     views = _views(
         context,
@@ -227,7 +234,7 @@ def test_the_census_and_the_stamp_count_the_severity_the_views_show(
     assert stamped == {i: severity for i, (severity, _) in shown.items()}
 
 
-def test_a_vendor_cve_record_is_named_by_its_feeds_publisher(context: Any, ref: UUID) -> None:
+def test_a_vendor_cve_record_is_named_by_its_feeds_publisher(context: Context, ref: UUID) -> None:
     feeds = Feeds(context, "rh-cve")
     record_body = {
         "name": CVE,
@@ -250,7 +257,7 @@ def test_a_vendor_cve_record_is_named_by_its_feeds_publisher(context: Any, ref: 
 
 
 def test_a_vex_document_stating_another_cve_too_is_read_for_the_one_asked(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(VEX.read_text())
@@ -261,7 +268,9 @@ def test_a_vex_document_stating_another_cve_too_is_read_for_the_one_asked(
     assert view.cvss.selected.score == cvss_computed_score(CRITICAL)
 
 
-def test_a_vex_document_for_another_cve_scores_nothing_and_says_so(context: Any, ref: UUID) -> None:
+def test_a_vex_document_for_another_cve_scores_nothing_and_says_so(
+    context: Context, ref: UUID
+) -> None:
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(VEX.read_text())
     doc["vulnerabilities"][0]["cve"] = "CVE-2099-0999"
@@ -274,7 +283,7 @@ def test_a_vex_document_for_another_cve_scores_nothing_and_says_so(context: Any,
     assert built.unreadable == (f"vex:{CVE}",)
 
 
-def _distro_vex(context: Any) -> None:
+def _distro_vex(context: Context) -> None:
     """The vendor scores its own distribution's `example-lib` (`pkg:rpm/example/...`)."""
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(VEX.read_text())
@@ -290,7 +299,7 @@ def _distro(label: str, distribution: str | None) -> dict[str, Any]:
 
 
 def test_a_distro_package_takes_its_vendor_score_only_from_a_filing_stating_its_purl(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """A name alone can't tell distributions apart: a filing stating no purl follows the normal
     order, and is not the finding a filing stating the vendor's distribution is."""
@@ -306,7 +315,7 @@ def test_a_distro_package_takes_its_vendor_score_only_from_a_filing_stating_its_
 
 
 def test_another_distributions_image_never_inherits_the_vendors_score(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """traust-contracts#214: two images report the advisory's `example-lib`, one from the
     vendor's distribution and one from another's (`pkg:rpm/example-b/...`). They are two
@@ -334,7 +343,7 @@ V21 = VEX.with_name("csaf-2.1-example-vendor-CVE-2099-0101.json")
 
 
 def test_a_product_listing_alternative_purls_is_shown_by_the_first_naming_the_package(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """Qualifiers aren't matched (D33): a product listing two module streams is the finding's
     package whichever stream its row states, and both the selected statement and the
@@ -362,7 +371,7 @@ def test_a_product_listing_alternative_purls_is_shown_by_the_first_naming_the_pa
 
 
 def test_a_malformed_vex_relationship_leaves_the_build_and_its_other_sources(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(VEX.read_text())
@@ -375,7 +384,7 @@ def test_a_malformed_vex_relationship_leaves_the_build_and_its_other_sources(
 
 
 def test_a_vex_self_reference_no_parser_reads_marks_it_unreadable_and_keeps_the_rest(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """A `self` URL whose authority can't be parsed refuses its document alone: the build is
     still published, the finding scored from NIST."""
@@ -390,7 +399,7 @@ def test_a_vex_self_reference_no_parser_reads_marks_it_unreadable_and_keeps_the_
 
 
 def test_a_refused_vex_document_logs_none_of_its_own_strings(
-    context: Any, ref: UUID, caplog: pytest.LogCaptureFixture
+    context: Context, ref: UUID, caplog: pytest.LogCaptureFixture
 ) -> None:
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(VEX.read_text())
@@ -423,7 +432,7 @@ def _answer(feeds: Feeds, url: str, status: int) -> None:
     feeds.http.answers[url] = ServiceError(f"HTTP {status}", status=status)  # type: ignore[assignment]
 
 
-def test_a_withdrawn_vex_document_is_never_carried_forward(context: Any, ref: UUID) -> None:
+def test_a_withdrawn_vex_document_is_never_carried_forward(context: Context, ref: UUID) -> None:
     feeds = Feeds(context, "nvd", "vex")
     feeds.serve()
     feeds.http.answers[OTHER_URL] = _other_vex()
@@ -443,7 +452,7 @@ def test_a_withdrawn_vex_document_is_never_carried_forward(context: Any, ref: UU
 
 @pytest.mark.parametrize("other", [404, 503])
 def test_a_source_that_serves_no_document_withdraws_none(
-    context: Any, ref: UUID, other: int
+    context: Context, ref: UUID, other: int
 ) -> None:
     """Every answer a 404 (a moved URL template), or a 404 beside an outage: the source served
     nothing, so the last manifest stands and the vendor's scores with it."""
@@ -467,7 +476,7 @@ def test_a_source_that_serves_no_document_withdraws_none(
     assert kept.cvss.selected.source is CvssSource.VENDOR
 
 
-def test_an_outage_keeps_the_last_vex_document(context: Any, ref: UUID) -> None:
+def test_an_outage_keeps_the_last_vex_document(context: Context, ref: UUID) -> None:
     feeds = Feeds(context, "nvd", "vex")
     feeds.serve()
     _store_advisory(context, CVE)
@@ -532,7 +541,7 @@ def _wide_vex(count: int) -> bytes:
 
 
 def test_a_finding_page_carries_only_what_matched_of_a_wide_vendor_scope(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """A page of findings sharing one score of thousands of products stays the size of what
     each matched: the whole scope stays in the stored build."""
@@ -561,7 +570,7 @@ THIRD = "CVE-2099-0103"
 THIRD_URL = "https://vex.test/2099/cve-2099-0103.json"
 
 
-def _held_vex(context: Any) -> tuple[Feeds, Any]:
+def _held_vex(context: Context) -> tuple[Feeds, ExposureService]:
     feeds = Feeds(context, "nvd", "vex")
     feeds.serve()
     feeds.http.answers[OTHER_URL] = _other_vex()
@@ -570,7 +579,7 @@ def _held_vex(context: Any) -> tuple[Feeds, Any]:
     return feeds, exposure
 
 
-def test_a_404_for_a_document_never_held_is_a_failure_not_a_withdrawal(context: Any) -> None:
+def test_a_404_for_a_document_never_held_is_a_failure_not_a_withdrawal(context: Context) -> None:
     feeds, exposure = _held_vex(context)
     _answer(feeds, VEX_URL, 404)
     _answer(feeds, THIRD_URL, 404)
@@ -579,7 +588,7 @@ def test_a_404_for_a_document_never_held_is_a_failure_not_a_withdrawal(context: 
     assert [f.identifier for f in refreshed.failed] == [THIRD]
 
 
-def test_a_reply_for_another_record_never_corroborates_a_withdrawal(context: Any) -> None:
+def test_a_reply_for_another_record_never_corroborates_a_withdrawal(context: Context) -> None:
     """The only document served answers for another CVE: no served document states its own
     record, so the held one's 404 may be a fault, and it is kept."""
     feeds, exposure = _held_vex(context)
@@ -591,7 +600,7 @@ def test_a_reply_for_another_record_never_corroborates_a_withdrawal(context: Any
     assert CVE in exposure.document_manifest("vex").documents
 
 
-def test_a_reply_the_build_cant_read_never_corroborates_a_withdrawal(context: Any) -> None:
+def test_a_reply_the_build_cant_read_never_corroborates_a_withdrawal(context: Context) -> None:
     """The only document served names its own CVE but its product tree is malformed, so the
     build would refuse it: the held document's 404 may be a fault, and it is kept."""
     feeds, exposure = _held_vex(context)
@@ -604,20 +613,44 @@ def test_a_reply_the_build_cant_read_never_corroborates_a_withdrawal(context: An
     assert CVE in refreshed.carried and CVE in exposure.document_manifest("vex").documents
 
 
+def test_a_reply_stating_a_score_its_vector_doesnt_compute_never_corroborates_a_withdrawal(
+    context: Context,
+) -> None:
+    """The only document served names its own CVE, but one of its vendor scores isn't what its
+    vector computes, so the build drops it (Qodo 5beac511): that is not a document the build
+    reads whole, and the held document's 404 may be a fault, so it is kept."""
+    feeds, exposure = _held_vex(context)
+    _answer(feeds, VEX_URL, 404)
+    doc = json.loads(_other_vex())
+    stated = doc["vulnerabilities"][0]["scores"][0]["cvss_v3"]
+    computed = cvss_computed_score(stated["vectorString"])
+    assert computed is not None
+    stated["baseScore"] = float(computed - Decimal("0.1"))  # disagrees with its own vector
+    feeds.http.answers[OTHER_URL] = json.dumps(doc).encode()
+    refreshed = exposure.refresh_documents("vex", [CVE, OTHER])
+    assert refreshed.withdrawn == ()
+    assert CVE in refreshed.carried and CVE in exposure.document_manifest("vex").documents
+
+
 def test_a_refresh_with_nothing_withdrawn_reads_no_served_document(
-    context: Any, monkeypatch: pytest.MonkeyPatch
+    context: Context, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Served documents are read for their scores only to corroborate a withdrawal: a refresh
     where every held document came back reads none (the build reads them once, later)."""
-    from traust_core.v1.services.exposure import ExposureService
-
     _feeds, exposure = _held_vex(context)
     read: list[str] = []
     real = ExposureService._document_scores
 
-    def counted(self: Any, source: str, identifier: str, entry: Any) -> Any:
+    def counted(
+        self: ExposureService,
+        source: str,
+        identifier: str,
+        entry: FeedDocument,
+        *,
+        whole: bool = False,
+    ) -> tuple[CvssScore, ...]:
         read.append(identifier)
-        return real(self, source, identifier, entry)
+        return real(self, source, identifier, entry, whole=whole)
 
     monkeypatch.setattr(ExposureService, "_document_scores", counted)
     refreshed = exposure.refresh_documents("vex", [CVE, OTHER])
@@ -626,15 +659,16 @@ def test_a_refresh_with_nothing_withdrawn_reads_no_served_document(
 
 
 def test_a_snapshot_says_what_it_did_as_an_outcome(
-    context: Any, monkeypatch: pytest.MonkeyPatch
+    context: Context, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from traust_core.v1.services.exposure import ExposureService, SnapshotOutcome
 
     said: list[object] = []
     real = ExposureService._snapshot
 
-    def kept(self: Any, *args: Any) -> Any:
-        said.append(outcome := real(self, *args))
+    def kept(
+        self: ExposureService, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None
+    ) -> SnapshotOutcome:
+        said.append(outcome := real(self, feed, key, raw, run_order_id))
         return outcome
 
     monkeypatch.setattr(ExposureService, "_snapshot", kept)
@@ -644,12 +678,14 @@ def test_a_snapshot_says_what_it_did_as_an_outcome(
 
 @pytest.mark.parametrize("snapshot", ["recorded", "repeated", "superseded", "raises"])
 def test_a_withdrawal_is_announced_only_once_its_manifest_is_recorded(
-    context: Any, snapshot: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    context: Context,
+    snapshot: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import logging
 
     from traust_core.v1.errors import ServiceError
-    from traust_core.v1.services.exposure import ExposureService, SnapshotOutcome
 
     feeds, exposure = _held_vex(context)
     _answer(feeds, VEX_URL, 404)
@@ -673,7 +709,7 @@ def test_a_withdrawal_is_announced_only_once_its_manifest_is_recorded(
 
 
 def test_a_container_row_reselects_from_the_build_its_views_were_read_at(
-    context: Any, ref: UUID, feeds: Feeds, monkeypatch: pytest.MonkeyPatch
+    context: Context, ref: UUID, feeds: Feeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A rebuild between the container view's findings read and its per-image re-selection
     never mixes builds: the row's score is the one its view was read with."""
@@ -705,7 +741,7 @@ def test_a_container_row_reselects_from_the_build_its_views_were_read_at(
     services.exposure.refresh_advisory_documents()
     read = FindingService.all
 
-    def then_rebuilt(self: FindingService, filter: Any) -> Any:
+    def then_rebuilt(self: FindingService, filter: FindingFilter) -> list[FindingView]:
         views = read(self, filter)
         feeds.http.answers["https://nvd.test/cves?cveId=CVE-2099-0101"] = _nvd(CRITICAL)
         services.exposure.refresh_advisory_documents()
@@ -723,7 +759,7 @@ def test_a_container_row_reselects_from_the_build_its_views_were_read_at(
     assert row.view.effective_severity == severity_of(NIST_31)
 
 
-def _claimed_legacy(context: Any, ref: UUID) -> tuple[Any, Any]:
+def _claimed_legacy(context: Context, ref: UUID) -> tuple[Finding, FindingView]:
     """A finding filed before Core recorded a finding's package (keyed with no distribution),
     then claimed by the vendor's distribution (D37): the legacy finding as filed, and the
     claiming filing's view."""
@@ -742,7 +778,7 @@ def _claimed_legacy(context: Any, ref: UUID) -> tuple[Any, Any]:
 
 
 def test_a_legacy_finding_claimed_by_the_vendors_distribution_takes_its_score(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """The claim files the legacy finding's package and distribution, so the vendor's score for
     that product is the one it shows (the re-key itself is PR-B's)."""
@@ -755,7 +791,7 @@ def test_a_legacy_finding_claimed_by_the_vendors_distribution_takes_its_score(
 
 
 def test_a_filing_stating_no_package_url_after_the_claim_follows_the_normal_order(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """After the claim, a filing with no package URL is its own finding with no package, so no
     vendor product matches it and the normal order selects."""

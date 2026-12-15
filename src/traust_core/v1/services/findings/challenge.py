@@ -35,6 +35,7 @@ from traust_core.v1.models.cvss import (
 )
 from traust_core.v1.models.findings import (
     REAPPLIER,
+    ChallengeStatus,
     Decision,
     DecisionDivergence,
     DispositionChallenge,
@@ -69,9 +70,9 @@ FUZZ_EVIDENCE = frozenset({"fuzz_reproducer"})
 
 ENVIRONMENTAL: Basis = "environmental"
 CORRECTED_BASE: Basis = "corrected_base"
-APPLIED: Status = "applied"
-AWAITING_SIGNOFF: Status = "awaiting_signoff"
-AWAITING_BASE: Status = "awaiting_base"
+APPLIED = ChallengeStatus.APPLIED
+AWAITING_SIGNOFF = ChallengeStatus.AWAITING_SIGNOFF
+AWAITING_BASE = ChallengeStatus.AWAITING_BASE
 
 
 class Evidence(Protocol):
@@ -101,7 +102,6 @@ class ChallengedVector(Protocol):
 
 
 Basis = Literal["environmental", "corrected_base"]
-Status = Literal["applied", "awaiting_signoff", "awaiting_base"]
 
 
 class ChallengeRefused(ValidationError):
@@ -368,7 +368,7 @@ class ChallengeState:
     score: Decimal | None
     severity: Severity
     basis: Basis
-    status: Status
+    status: ChallengeStatus
     decision_id: UUID | None
     dropped: tuple[DroppedMetric, ...]
 

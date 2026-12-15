@@ -11,6 +11,7 @@ from traust_core.v1.models.assessment import Assessment
 from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.cvss import CvssScore, FindingPackage
 from traust_core.v1.models.findings import (
+    CensusFinding,
     Decision,
     DecisionDivergence,
     Disposition,
@@ -40,6 +41,17 @@ def finding_packages(
         return {}
     return cvss.packages.filed(
         uow, {f.id: (f.package_id, f.distribution) for f in findings if f.id and f.package_id}
+    )
+
+
+def census_packages(
+    uow: TraustUnitOfWork, cvss: AdvisoryCvssReader | None, findings: Sequence[CensusFinding]
+) -> dict[UUID, FindingPackage]:
+    """Each advisory finding's package, from its census columns, with one read for the batch."""
+    if cvss is None:
+        return {}
+    return cvss.packages.filed(
+        uow, {row[0]: (row[6], row[7]) for row in findings if row[5] is not None and row[6]}
     )
 
 

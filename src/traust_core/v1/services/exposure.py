@@ -1837,14 +1837,17 @@ class ExposureService:
         return build
 
     def _document_scores(
-        self, source: str, identifier: str, entry: FeedDocument
+        self, source: str, identifier: str, entry: FeedDocument, *, whole: bool = False
     ) -> tuple[CvssScore, ...]:
         """The scores a kept document states: its bytes checked against the manifest's digest,
-        every score from the record asked for (a source can answer with another one)."""
+        every score from the record asked for (a source can answer with another one). `whole`:
+        a CSAF document with a score left out as untrusted is refused."""
         raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
         _checked_record(source, identifier, raw)
         if source in _CSAF_SCORES_OF:  # each document names its own publisher and products (D2)
-            return _CSAF_SCORES_OF[source](raw, identifier, acquired_at=entry.acquired_at)
+            return _CSAF_SCORES_OF[source](
+                raw, identifier, acquired_at=entry.acquired_at, whole=whole
+            )
         if source not in _VENDOR_SCORES_OF:
             return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
         publisher = self._feed_sources.get(source).publisher
@@ -3300,10 +3303,11 @@ class ExposureService:
         )
 
     def _states_record(self, source: str, identifier: str, entry: FeedDocument) -> bool:
-        """Whether a fetched document is one the build reads: it states the record it was asked
-        for and its scores parse (`_document_scores`, the builder's own read)."""
+        """Whether a fetched document is one the build reads whole: it states the record it was
+        asked for and every score parses and is the one its vector computes (`_document_scores`,
+        the builder's own read, leaving none out)."""
         try:
-            self._document_scores(source, identifier, entry)
+            self._document_scores(source, identifier, entry, whole=True)
         except (ValidationError, NotFoundError, IntegrityError):
             return False
         return True
