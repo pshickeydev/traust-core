@@ -288,9 +288,9 @@ def store_identity(connection: Connection) -> str:
 
 
 def _sqlite_filename(url: sa.URL) -> str:
-    """The filename a SQLite URL hands SQLite, as SQLite reads it (the forms `in_memory`
-    refuses aside): decoded only in URI mode and only when it begins with `file:`, any other
-    filename taken literally, percent signs and all."""
+    """The filename in a SQLite URL as SQLite reads it (the forms `in_memory` refuses aside):
+    decoded only in URI mode and only when it begins with `file:`, any other filename taken
+    literally, percent signs and all."""
     path = url.database or ""
     if asbool(url.query.get("uri", False)) and path.startswith("file:"):
         path = path.removeprefix("file:")
@@ -298,6 +298,15 @@ def _sqlite_filename(url: sa.URL) -> str:
             path = "/" + path[2:].partition("/")[2]
         path = unquote(path)
     return path
+
+
+def _opened_filename(engine: Engine) -> str:
+    """The filename SQLite is handed when `engine` connects, as SQLite reads it: the dialect's
+    own connect argument (SQLAlchemy makes a plain path absolute and collapses `..` first, so
+    the raw URL's path can reach a file by another entry)."""
+    (target, *_), params = engine.dialect.create_connect_args(engine.url)
+    query = {"uri": "true"} if params.get("uri") else {}
+    return _sqlite_filename(sa.URL.create("sqlite", database=str(target), query=query))
 
 
 def _relative_sqlite(url: sa.URL) -> bool:
@@ -488,7 +497,7 @@ class SqlUnitOfWork:
                     raise RepositoryError("the database changed during the pass")
                 yield uow
             return
-        before = _file_identity(_sqlite_filename(self._engine.url))
+        before = _file_identity(_opened_filename(self._engine))
         with self.fresh().write() as uow:
             if before != identity or uow.store_identity() != identity:
                 raise RepositoryError("the database changed during the pass")
@@ -503,7 +512,7 @@ class SqlUnitOfWork:
         if self._engine.url.get_backend_name() != "sqlite":
             return True
         try:
-            return _file_identity(_sqlite_filename(self._engine.url)) == identity
+            return _file_identity(_opened_filename(self._engine)) == identity
         except ConfigError:
             return False
 

@@ -810,6 +810,47 @@ def test_a_symlink_retargeted_under_a_held_batch_deletes_nothing(tmp_path: Path)
     assert store.exists(key)
 
 
+def test_the_pin_checks_follow_the_filename_sqlite_is_handed(tmp_path: Path) -> None:
+    """`d/../contract.db` with `d` a directory symlink: SQLAlchemy collapses `..` before SQLite
+    opens the file, so the checks must follow that normalized path, never the raw one (which
+    walks through `d` and reaches the same database by another entry)."""
+    root = tmp_path / "objects"
+    real, other = tmp_path / "real.db", tmp_path / "other.db"
+    with contract_db("sqlite", tmp_path) as engine:
+        engine.dispose()
+        shutil.copyfile(tmp_path / "contract.db", real)
+        shutil.copyfile(tmp_path / "contract.db", other)
+    key = _aged(LocalObjectStore(root), root, f"artifacts/verification/{_hex(1)}.json", OLD)
+    others = create_database_engine(f"sqlite:///{other}")
+    try:
+        _insert(others, str(key), _hex(1))  # only the other database names the bytes
+    finally:
+        others.dispose()
+    (tmp_path / "x" / "y").mkdir(parents=True)
+    (tmp_path / "d").symlink_to(tmp_path / "x" / "y", target_is_directory=True)
+    (tmp_path / "x" / "store.db").symlink_to(real)  # the raw path's way to the database
+    normalized = tmp_path / "store.db"
+    normalized.symlink_to(real)  # the way SQLite is handed
+
+    class RetargetedWhileHeld(LocalObjectStore):
+        def written_at(self, key: ObjectKey) -> datetime | None:
+            if normalized.resolve() == real.resolve():
+                (tmp_path / "next.db").symlink_to(other)
+                (tmp_path / "next.db").replace(normalized)
+            return super().written_at(key)
+
+    store = RetargetedWhileHeld(root)
+    configured = create_database_engine(f"sqlite:///{tmp_path / 'd' / '..' / 'store.db'}")
+    try:
+        with SqlTraustUnitOfWork(configured) as uow:
+            _orphans(uow, store).bind()
+        with pytest.raises(IncompletePass, match="database changed during the pass"):
+            _orphans(SqlTraustUnitOfWork(configured), store).sweep(apply=True)
+    finally:
+        configured.dispose()
+    assert store.exists(key)
+
+
 def test_a_database_file_replaced_mid_pass_stops_the_apply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
