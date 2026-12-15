@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from traust_core.v1.models.cvss import cvss_computed_score
+
 Report = dict[str, Any]
 
 # Report content is authored under prompt-injection pressure from hostile repositories: escape
@@ -188,7 +190,7 @@ def _finding(f: Report) -> str:
     if f.get("owasp_llm_references"):
         meta_rows.append(["**OWASP LLM**", ", ".join(f["owasp_llm_references"])])
     if f.get("cvss"):
-        meta_rows.append(["**CVSS**", f"{f['cvss']['score']} — `{f['cvss']['vector']}`"])
+        meta_rows.append(["**CVSS**", _cvss(f["cvss"])])
     for loc in f["locations"]:
         loc_str = f"`{loc['path']}"
         if loc.get("lines"):
@@ -215,6 +217,14 @@ def _finding(f: Report) -> str:
         parts += ["", "**Attack pattern**\n", _clean_block(f["attack_pattern"])]
     parts += ["", "**Remediation**\n", _clean_block(f["remediation"])]
     return "\n".join(parts)
+
+
+def _cvss(cvss: Report) -> str:
+    vector = cvss["vector"]
+    score = cvss.get("score")
+    if score is None:
+        score = cvss_computed_score(vector)
+    return f"`{vector}`" if score is None else f"{score} — `{vector}`"
 
 
 def _findings(findings: list[Report]) -> str:

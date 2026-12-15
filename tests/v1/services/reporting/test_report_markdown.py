@@ -12,6 +12,7 @@ import pytest
 from tests.v1.services.reporting.documents import Doc, valid_report
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.artifacts import ReportArtifact, SecurityAuditArtifact
+from traust_core.v1.models.cvss import cvss_computed_score
 from traust_core.v1.services.reporting import RenderFormat, ReportingService
 from traust_core.v1.services.reporting.report_markdown import render_report
 
@@ -285,3 +286,40 @@ def test_a_target_value_cannot_close_its_code_span() -> None:
     md = render_report(report)
     assert "`beans`**forged**``" not in md  # the old single-backtick span, closed early
     assert "`` beans`**forged**` ``" in md
+
+
+VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+
+
+def _with_cvss(cvss: dict[str, object]) -> Doc:
+    report = valid_report()
+    report["findings"][0]["cvss"] = cvss
+    return report
+
+
+def test_a_vector_without_a_score_renders_the_calculators_score(
+    reporting: ReportingService,
+) -> None:
+    md = _render(reporting, _with_cvss({"vector": VECTOR}))
+    assert f"| **CVSS** | {cvss_computed_score(VECTOR)} — `{VECTOR}` |" in md
+
+
+def test_a_stated_score_still_renders_as_stated(reporting: ReportingService) -> None:
+    stated = float(cvss_computed_score(VECTOR))  # type: ignore[arg-type]
+    md = _render(reporting, _with_cvss({"vector": VECTOR, "score": stated}))
+    assert f"| **CVSS** | {stated} — `{VECTOR}` |" in md
+
+
+def test_an_unparseable_vector_renders_without_a_score(reporting: ReportingService) -> None:
+    md = _render(reporting, _with_cvss({"vector": "CVSS:3.1/AV:X"}))
+    assert "| **CVSS** | `CVSS:3.1/AV:X` |" in md
+
+
+def test_a_vector_only_security_audit_renders_through_the_reporting_door(
+    reporting: ReportingService,
+) -> None:
+    """What `traust reporting render` calls: a vector-only finding never raises."""
+    doc = SecurityAuditArtifact.from_document(_with_cvss({"vector": VECTOR}))
+    assert f"{cvss_computed_score(VECTOR)} — `{VECTOR}`" in reporting.render(
+        doc, RenderFormat.MARKDOWN
+    )

@@ -60,6 +60,7 @@ from traust_core.v1.errors import (
     StoreRefused,
     ValidationError,
 )
+from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import (
     AdrRegistryArtifact,
     BelowRangePacketsArtifact,
@@ -85,6 +86,7 @@ from traust_core.v1.models.artifacts import (
     PrivProfileArtifact,
     ProductDefinitionsMapArtifact,
     RemediationArtifact,
+    RenderFormat,
     RepoLivenessArtifact,
     ReportArtifact,
     RepoStateArtifact,
@@ -178,6 +180,7 @@ from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
+    Companion,
     PublishSpec,
     PublishSpecs,
     RedactionPolicy,
@@ -863,6 +866,9 @@ class Context:
             atlas_catalog=self.atlas_catalog,
         )
 
+    def _security_audit_markdown(self, doc: SecurityAuditArtifact) -> bytes:
+        return self.reporting.render(doc, RenderFormat.MARKDOWN).encode()
+
     @cached_property
     def _store_engine(self) -> Engine:
         """The configured store's engine - one pool per Context, shared by the
@@ -1221,7 +1227,12 @@ class Context:
                 PublishSpecs(
                     PublishSpec(CloudConfigAuditArtifact),
                     PublishSpec(ReportArtifact),
-                    PublishSpec(SecurityAuditArtifact),
+                    PublishSpec(
+                        SecurityAuditArtifact,
+                        companions=(
+                            Companion(ResultKind.SECURITY_AUDIT_MD, self._security_audit_markdown),
+                        ),
+                    ),
                     PublishSpec(VulnFindingsArtifact),
                     PublishSpec(ThreatModelArtifact),
                     PublishSpec(IsolationReviewArtifact),

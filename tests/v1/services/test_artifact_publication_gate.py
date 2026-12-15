@@ -197,6 +197,32 @@ def test_a_non_text_companion_is_refused_before_writing(publishing: Publishing) 
         assert uow.artifacts.latest_imported("report") is None
 
 
+def test_a_companion_that_does_not_render_is_refused_before_writing(
+    publishing: Publishing,
+) -> None:
+    def unrenderable(doc: SecurityAuditArtifact) -> bytes:
+        return {}["score"]
+
+    publisher = publishing.with_companions(Companion(ResultKind.SECURITY_AUDIT_MD, unrenderable))
+    with pytest.raises(DocumentError) as err:
+        publisher.stage(SecurityAuditArtifact.parse(audit("Sanitized audit evidence.")))
+    assert [i.path for i in err.value.issues] == ["companions/security-audit.md"]
+    assert "KeyError" in str(err.value.issues)
+    assert isinstance(err.value.__cause__, KeyError)
+    assert list(publishing.objects.list()) == []
+
+
+def test_staging_names_each_rendered_companion_with_its_stored_bytes(
+    publishing: Publishing,
+) -> None:
+    doc = SecurityAuditArtifact.parse(audit("Sanitized audit evidence."))
+    staged = publishing.publisher.stage(doc)
+    (companion,) = staged.companions
+    assert companion.kind == ResultKind.SECURITY_AUDIT_MD
+    assert companion.stored == staged.objects[1]
+    assert publishing.objects.get(companion.stored) == markdown(doc)
+
+
 def test_a_pem_placeholder_with_remaining_key_material_is_still_rejected(
     publishing: Publishing,
 ) -> None:
