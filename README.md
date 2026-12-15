@@ -961,7 +961,8 @@ Publisher output is read by artifact ID. Companion documents are rendered from t
 primary and stored by digest; publishing alone indexes only the primary. Recording a security
 audit renders its Markdown (`security-audit.md`, the `reporting.render` view, a vector-only
 finding showing the calculator's score) and holds it as its own artifact row on the same
-assessment; a report that can't render is refused before anything is written.
+assessment, never listed as a validation source or review evidence. A renderer failure is
+Core's fault (`ViewContractError`, 500) and writes nothing.
 The sole rendering exception, pending human review (XWING-2355), is the
 [remediation git patch](#remediation-patch-retention), which retains digest-bound
 producer text and has its own artifact row.

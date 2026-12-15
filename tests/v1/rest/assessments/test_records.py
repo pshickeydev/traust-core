@@ -838,18 +838,19 @@ def test_the_markdown_row_is_found_by_kind_and_served_through_the_content_door(
 def test_a_report_the_renderer_cannot_render_is_refused_and_records_nothing(
     context: Context, client: TestClient, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The Markdown is rendered before anything is written: a renderer that fails records
-    no assessment, row or object."""
+    """The Markdown is rendered before anything is written: a renderer that fails is Core's
+    fault (500, no exception text) and records no assessment, row or object."""
 
     def unrenderable(self: ReportingService, document: object, format: RenderFormat) -> str:
-        raise KeyError("score")
+        raise KeyError("a-document-value")
 
     monkeypatch.setattr(ReportingService, "render", unrenderable)
     request = body(context, ref, scored())
     before, objects = rows(context), tuple(context.object_store.list())
     response = client.post(URL, json=request, headers=runner(context))
-    assert response.status_code == 422, response.text
-    assert f"companions/{MARKDOWN}" in response.text
+    assert response.status_code == 500, response.text
+    assert response.headers["content-type"] == "application/problem+json"
+    assert "a-document-value" not in response.text
     assert rows(context) == before
     assert tuple(context.object_store.list()) == objects
 
@@ -880,3 +881,16 @@ def test_an_audit_recorded_by_published_reference_also_holds_its_markdown(
     row = markdown_row(context, result.assessment_id)
     expected = render_report(json.loads(doc.payload)).encode()
     assert context.services().artifacts.payload(row.id) == expected
+
+
+def test_validation_sources_exclude_the_rendered_markdown(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    response = client.post(URL, json=body(context, ref, scored()), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    markdown = markdown_row(context, result.assessment_id)
+    (finding_id,) = result.intake.findings.values()
+    prepared = context.services().validation.prepare(finding_id)
+    sources = {artifact.id for artifact in prepared.source_artifacts}
+    assert result.artifact_id in sources and markdown.id not in sources

@@ -18,6 +18,7 @@ from traust_core.v1.errors import (
     NotFoundError,
     RemovedSecretError,
     ValidationError,
+    ViewContractError,
 )
 from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import (
@@ -605,8 +606,12 @@ def _rendered(name: str, companion: Companion[A], artifact: A) -> bytes:
     try:
         return companion.render(artifact)
     except Exception as e:
+        # the class only: a renderer's message can quote the document
+        log.error(
+            "%s companion %s does not render: %s", name, companion.kind.value, type(e).__name__
+        )
         path = f"companions/{companion.kind.value}"
-        raise DocumentError(name, [Issue(path, f"does not render ({e!r})")]) from e
+        raise ViewContractError(name, [Issue(path, "does not render")]) from e
 
 
 class ArtifactPublisher:

@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy.engine import Engine
 
 from tests.v1.repositories.tables import conftest as table_fixtures
-from traust_core.v1.errors import DocumentError, ValidationError
+from traust_core.v1.errors import DocumentError, ValidationError, ViewContractError
 from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
 from traust_core.v1.models.integrity import sha256_hex
@@ -197,18 +197,25 @@ def test_a_non_text_companion_is_refused_before_writing(publishing: Publishing) 
         assert uow.artifacts.latest_imported("report") is None
 
 
-def test_a_companion_that_does_not_render_is_refused_before_writing(
-    publishing: Publishing,
+def test_a_companion_that_does_not_render_is_cores_fault_and_writes_nothing(
+    publishing: Publishing, caplog: pytest.LogCaptureFixture
 ) -> None:
     def unrenderable(doc: SecurityAuditArtifact) -> bytes:
-        return {}["score"]
+        raise TypeError(f"cannot format {doc.title}")
 
     publisher = publishing.with_companions(Companion(ResultKind.SECURITY_AUDIT_MD, unrenderable))
-    with pytest.raises(DocumentError) as err:
-        publisher.stage(SecurityAuditArtifact.parse(audit("Sanitized audit evidence.")))
-    assert [i.path for i in err.value.issues] == ["companions/security-audit.md"]
-    assert "KeyError" in str(err.value.issues)
-    assert isinstance(err.value.__cause__, KeyError)
+    doc = SecurityAuditArtifact.parse(audit("Sanitized audit evidence."))
+    with (
+        caplog.at_level(logging.ERROR, logger="traust_core.v1.services.artifact_publishing"),
+        pytest.raises(ViewContractError) as err,
+    ):
+        publisher.stage(doc)
+    assert [(i.path, i.message) for i in err.value.issues] == [
+        ("companions/security-audit.md", "does not render")
+    ]
+    assert isinstance(err.value.__cause__, TypeError)
+    assert doc.title not in str(err.value) + caplog.text
+    assert "TypeError" in caplog.text and "security-audit.md" in caplog.text
     assert list(publishing.objects.list()) == []
 
 

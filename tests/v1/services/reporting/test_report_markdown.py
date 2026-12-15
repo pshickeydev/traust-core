@@ -310,9 +310,19 @@ def test_a_stated_score_still_renders_as_stated(reporting: ReportingService) -> 
     assert f"| **CVSS** | {stated} — `{VECTOR}` |" in md
 
 
-def test_an_unparseable_vector_renders_without_a_score(reporting: ReportingService) -> None:
+def test_an_unparseable_vector_renders_the_empty_marker_for_its_score(
+    reporting: ReportingService,
+) -> None:
     md = _render(reporting, _with_cvss({"vector": "CVSS:3.1/AV:X"}))
-    assert "| **CVSS** | `CVSS:3.1/AV:X` |" in md
+    assert "| **CVSS** | — — `CVSS:3.1/AV:X` |" in md
+
+
+def test_inline_metadata_cannot_open_a_heading(reporting: ReportingService) -> None:
+    report = valid_report()
+    report["metadata"]["scope"] = "cmd/\n# Forged section\n## 9. Forged"
+    md = _render(reporting, report)
+    assert "**Scope:** cmd/ # Forged section ## 9. Forged" in md
+    assert not any(line.startswith("#") and "Forged" in line for line in md.splitlines())
 
 
 def test_a_vector_only_security_audit_renders_through_the_reporting_door(

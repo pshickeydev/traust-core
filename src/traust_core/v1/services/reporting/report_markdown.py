@@ -137,7 +137,7 @@ def _metadata(meta: Report) -> str:
     if len(present) >= 4:
         parts.append(_table(["Field", "Value"], [[f"**{lbl}**", str(val)] for lbl, val in present]))
     else:
-        parts.append("\n".join(f"**{label}:** {value}" for label, value in present))
+        parts.append("\n".join(f"**{label}:** {_clean_inline(value)}" for label, value in present))
 
     if lb and lb.get("by_language"):
         rows = sorted(lb["by_language"].items(), key=lambda kv: kv[1], reverse=True)
@@ -190,7 +190,7 @@ def _finding(f: Report) -> str:
     if f.get("owasp_llm_references"):
         meta_rows.append(["**OWASP LLM**", ", ".join(f["owasp_llm_references"])])
     if f.get("cvss"):
-        meta_rows.append(["**CVSS**", _cvss(f["cvss"])])
+        meta_rows.append(["**CVSS**", _cvss(f["cvss"]["vector"], f["cvss"].get("score"))])
     for loc in f["locations"]:
         loc_str = f"`{loc['path']}"
         if loc.get("lines"):
@@ -219,12 +219,9 @@ def _finding(f: Report) -> str:
     return "\n".join(parts)
 
 
-def _cvss(cvss: Report) -> str:
-    vector = cvss["vector"]
-    score = cvss.get("score")
-    if score is None:
-        score = cvss_computed_score(vector)
-    return f"`{vector}`" if score is None else f"{score} — `{vector}`"
+def _cvss(vector: str, stated: float | None) -> str:
+    score = cvss_computed_score(vector) if stated is None else stated
+    return f"{'—' if score is None else score} — `{vector}`"
 
 
 def _findings(findings: list[Report]) -> str:
