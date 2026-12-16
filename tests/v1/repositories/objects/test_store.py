@@ -16,6 +16,7 @@ from traust_core.v1.repositories import (
     ObjectStore,
 )
 from traust_core.v1.repositories.objects.s3 import S3ObjectStore
+from traust_core.v1.repositories.objects.store import CreateOnly, Locates, WriteTimes
 
 KEY = ObjectKey.parse("reports/org/repo/scan.json")
 
@@ -268,3 +269,69 @@ def test_local_store_pins_a_removed_directory_until_released(
     gc.collect()
     with pytest.raises(OSError):
         os.fstat(pinned)
+
+
+# The optional port methods the orphan pass uses, characterized on both real backends: the
+# mechanics differ (a hard link vs S3's IfNoneMatch, st_mtime vs LastModified, a root vs a
+# bucket and prefix), the contract doesn't.
+
+STAGED = ObjectKey.parse(f"artifacts/report/{'a' * 64}.json")
+
+
+@pytest.fixture(params=["local", "s3"])
+def backend(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[ObjectStore]:
+    if request.param == "s3":
+        with mock_aws():
+            client = boto3.client("s3", region_name="us-east-1")
+            client.create_bucket(Bucket="traust")
+            yield S3ObjectStore("traust", client=client, prefix="prod")
+        return
+    yield LocalObjectStore(tmp_path)
+
+
+def _own(store: ObjectStore, tmp_path: Path, key: str) -> str:
+    """This store's own absolute location for `key`."""
+    if isinstance(store, S3ObjectStore):
+        return f"s3://traust/prod/{key}"
+    return f"file://{tmp_path.resolve()}/{key}"
+
+
+def test_create_only_writes_once_and_never_replaces(backend: ObjectStore) -> None:
+    assert isinstance(backend, CreateOnly)
+    assert backend.put_new(STAGED, b"first") is True
+    assert backend.put_new(STAGED, b"second") is False
+    assert backend.get(backend.stat(STAGED)) == b"first"
+
+
+def test_write_times_are_aware_and_a_missing_key_has_none(backend: ObjectStore) -> None:
+    assert isinstance(backend, WriteTimes)
+    assert backend.written_at(STAGED) is None
+    assert not backend.exists(STAGED)
+    backend.put(STAGED, b"{}")
+    written = backend.written_at(STAGED)
+    assert written is not None and written.tzinfo is not None
+    assert backend.exists(STAGED)
+
+
+def test_a_location_names_a_key_only_in_this_store(backend: ObjectStore, tmp_path: Path) -> None:
+    assert isinstance(backend, Locates)
+    own = _own(backend, tmp_path, str(STAGED))
+    assert backend.key_at(own) == STAGED
+    assert backend.key_at(own.replace("report", "rep%6Frt")) == STAGED  # decoded as a URI path
+    assert backend.key_at(f"{own}?versionId=1") == STAGED  # a query names no other key
+    for elsewhere in (
+        str(STAGED),  # a key, not a location
+        own.replace("s3://traust/", "s3://other/").replace("file://", "file://remote-host"),
+        own.replace("/prod/", "/staging/").replace(str(tmp_path.resolve()), "/elsewhere"),
+        "https://traust/prod/" + str(STAGED),
+        "s3://[unclosed/x",
+        "file://[unclosed/x",
+        own.replace(str(STAGED), "artifacts/../../escape.json"),
+    ):
+        assert backend.key_at(elsewhere) is None, elsewhere
+
+
+def test_a_local_location_host_is_this_host_in_any_case(tmp_path: Path) -> None:
+    store = LocalObjectStore(tmp_path)
+    for host in ("", "localhost", "LOCALHOST"):
+        assert store.key_at(f"file://{host}{tmp_path.resolve()}/{STAGED}") == STAGED

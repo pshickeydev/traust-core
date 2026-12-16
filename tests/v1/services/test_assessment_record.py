@@ -539,7 +539,7 @@ def held_roadmap_priorities(context: Context, saved: Assessment) -> list[str]:
 
 
 def _uppercase_priorities() -> ReportArtifact:
-    body = json.loads(REPORT.payload)
+    body = json.loads(CONTAINER_REPORT.payload)
     body["remediation_roadmap"] = [{**i, "priority": "P3"} for i in body["remediation_roadmap"]]
     return ReportArtifact.from_document(body)
 
@@ -808,10 +808,6 @@ def test_a_clean_secure_code_report_records(context: Context, ref: UUID) -> None
     assert record(context, clean, ref, AssessmentKind.SECURE_CODE_CANONICAL).id is not None
 
 
-def test_container_recordings_do_not_run_the_report_checks(context: Context, ref: UUID) -> None:
-    assert record(context, _duplicated(), ref, AssessmentKind.CONTAINER).id is not None
-
-
 def test_recording_a_secure_code_report_needs_the_report_checks(
     context: Context, ref: UUID
 ) -> None:
@@ -993,7 +989,7 @@ def test_an_assessment_recorded_for_a_leased_order_is_that_orders_result(
 ) -> None:
     run = order(context, ref)
     saved = context.services().assessment.record(
-        REPORT,
+        CONTAINER_REPORT,
         ref,
         AssessmentKind.CONTAINER,
         "skill:test",
@@ -1004,7 +1000,7 @@ def test_an_assessment_recorded_for_a_leased_order_is_that_orders_result(
         lease_generation=run.lease_generation,
     )
     with pytest.raises(ConflictError, match=f"belongs to order {run.id}"):
-        record(context, REPORT, ref, AssessmentKind.CONTAINER)
+        record(context, CONTAINER_REPORT, ref, AssessmentKind.CONTAINER)
     assert saved.run_order_id == run.id
     assert [a.id for a in context.services().assessment.list_for_order(run.id)] == [saved.id]
 

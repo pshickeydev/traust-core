@@ -12,7 +12,8 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
-from tests.v1.services.test_assessment_record import authored_report
+from tests.v1.services.test_assessment_record import authored_report, checked
+from tests.v1.services.test_assessment_record import unchecked as unchecked
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ValidationError, ViewContractError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
@@ -26,6 +27,7 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services import insight as insight_module
 
 DAY = timedelta(days=1)
+A, B, C, D = (f"@sha256:{hex_digit * 64}" for hex_digit in "abcd")
 
 
 @pytest.fixture(params=SQL_BACKENDS)
@@ -59,7 +61,7 @@ def record_container(
         finding.pop("disposition", None)
         finding.pop("effective_severity", None)
     saved = context.services().assessment.record(
-        SecurityAuditArtifact.from_document(body),
+        SecurityAuditArtifact.from_document(checked(body)),
         ref_id,
         AssessmentKind.CONTAINER,
         "skill:secure-container-audit",
@@ -82,9 +84,7 @@ def test_the_container_rows_cvss_describes_its_own_occurrence(
         uow.commit()
     assert ref.id is not None
     # findings[0] is the report's scored one: cvss 8.1, a high band
-    container = record_container(
-        context, ref.id, "registry.example:5000/apps/widget@sha256:aaa", 0, (0,)
-    )
+    container = record_container(context, ref.id, "registry.example:5000/apps/widget" + A, 0, (0,))
     (finding_id,) = {
         o.finding_id for o in context.services().findings.occurrences(assessment_id=container)
     }
@@ -117,10 +117,11 @@ def test_container_population_is_cumulative_image_scoped_and_decision_driven(
         ref = seed.repository_ref()
         uow.commit()
     assert ref.id is not None
-    first = record_container(context, ref.id, "registry.example:5000/apps/widget@sha256:aaa", 0)
-    second = record_container(context, ref.id, "registry.example:5000/apps/widget:release", 1, (0,))
-    empty = record_container(context, ref.id, "registry.example:5000/apps/widget@sha256:ccc", 2, ())
-    record_container(context, ref.id, "registry.example:5000/apps/other@sha256:ddd", 3, (2,))
+    first = record_container(context, ref.id, "registry.example:5000/apps/widget" + A, 0)
+    release = "registry.example:5000/apps/widget:release" + B
+    second = record_container(context, ref.id, release, 1, (0,))
+    empty = record_container(context, ref.id, "registry.example:5000/apps/widget" + C, 2, ())
+    record_container(context, ref.id, "registry.example:5000/apps/other" + D, 3, (2,))
     findings = context.services().findings
     initial = findings.occurrences(assessment_id=first)
     assert len(initial) == 2
@@ -200,7 +201,7 @@ def test_container_scope_rejects_code_anchor_missing_stem_and_future_anchor(
         code = seed.assessment(ref, kind="secure-code", occurred_at=T0)
         uow.commit()
     assert ref.id is not None
-    container = record_container(context, ref.id, "registry.example/apps/widget@sha256:aaa", 1, ())
+    container = record_container(context, ref.id, "registry.example/apps/widget" + A, 1, ())
     insight = context.services().insight
     for scope in (
         ViewFilter(assessment_id=container),
@@ -213,8 +214,9 @@ def test_container_scope_rejects_code_anchor_missing_stem_and_future_anchor(
 
 
 def test_container_scope_rejects_a_source_url_as_image_and_an_out_of_scope_anchor(
-    context: Context, engine: Engine
+    context: Context, engine: Engine, unchecked: None
 ) -> None:
+    """A store can hold a container report Core recorded before it ran the report checks."""
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
         ref = seed.repository_ref()
@@ -228,7 +230,7 @@ def test_container_scope_rejects_a_source_url_as_image_and_an_out_of_scope_ancho
             ViewName.CONTAINER_FINDINGS,
             ViewFilter(assessment_id=source, report_stem="widget-container-audit"),
         )
-    image = record_container(context, ref.id, "registry.example/apps/widget@sha256:aaa", 2, ())
+    image = record_container(context, ref.id, "registry.example/apps/widget" + A, 2, ())
     with pytest.raises(ValidationError, match="outside the requested scope"):
         insight.build(
             ViewName.CONTAINER_FINDINGS,
@@ -245,8 +247,9 @@ def test_container_view_is_single_item_and_left_out_of_a_full_refresh(context: C
 
 
 def test_container_image_provenance_is_literal_in_published_report_bodies(
-    context: Context, engine: Engine
+    context: Context, engine: Engine, unchecked: None
 ) -> None:
+    """A store can hold a container report Core recorded before it ran the report checks."""
     with SqlTraustUnitOfWork(engine) as uow:
         ref = Seed(uow).repository_ref()
         uow.commit()
@@ -276,7 +279,7 @@ def test_container_findings_outside_their_contract_are_refused_by_the_build(
         ref = Seed(uow).repository_ref()
         uow.commit()
     assert ref.id is not None
-    anchor = record_container(context, ref.id, "registry.example:5000/apps/widget@sha256:aaa", 0)
+    anchor = record_container(context, ref.id, "registry.example:5000/apps/widget" + A, 0)
     monkeypatch.setattr(insight_module, "_tally", lambda views: FindingTally(hardening=-1))
     scope = ViewFilter(assessment_id=anchor, report_stem="widget-container-audit")
     with pytest.raises(ViewContractError) as error:

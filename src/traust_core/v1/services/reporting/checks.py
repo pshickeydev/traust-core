@@ -27,6 +27,7 @@ from traust_core.v1.models.component_target import normalize_module_path, parse_
 from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.models.integrity import FingerprintInput
 from traust_core.v1.models.ledger import DocumentVerification
+from traust_core.v1.models.values import ImageReference
 from traust_core.v1.models.vocabulary import AuditProfile, ImpactClassification, Severity
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
@@ -506,6 +507,7 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
 
     # A warning, not an error, so historical reports keep validating.
     repo_raw = str((report.get("metadata") or {}).get("repository") or "")
+    container = _is_container(report)
     if repo_raw:
         if repo_raw.startswith("<") or repo_raw.rstrip().endswith(">"):
             result.warn(
@@ -517,8 +519,10 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
                 "metadata.repository contains whitespace/multiple URLs "
                 f"({repo_raw[:80]!r}) — use exactly one repository URL"
             )
-        elif not re.match(r"^(https?://|git@)", repo_raw.strip()) and not _is_local_fixture_url(
-            repo_raw
+        elif (
+            not container
+            and not re.match(r"^(https?://|git@)", repo_raw.strip())
+            and not _is_local_fixture_url(repo_raw)
         ):
             result.warn(
                 f"metadata.repository ({repo_raw[:80]!r}) is not a URL — "
@@ -578,9 +582,14 @@ def _isolation_reviewed(meta: dict[str, Any]) -> bool:
     return meta.get("audit_profile") != AuditProfile.RPM
 
 
+def _is_container(report: Report) -> bool:
+    return (report.get("metadata") or {}).get("audit_profile") == AuditProfile.CONTAINER
+
+
 def check_metadata_repository(report: Report, result: ReportValidation) -> None:
     """`metadata.repository` is the first field of the cross-scan fingerprint, so a malformed
-    value silently yields a wrong identity: an error."""
+    value silently yields a wrong identity: an error. A container audit names its image pinned
+    by digest there (the container profile), any other audit its repository URL."""
     repo = (report.get("metadata") or {}).get("repository")
     if repo is None or not str(repo).strip():
         result.error(
@@ -597,6 +606,16 @@ def check_metadata_repository(report: Report, result: ReportValidation) -> None:
             f"({s[:60]}) — the brackets are hashed into the fingerprint. "
             "Strip them."
         )
+        return
+    if _is_container(report):
+        try:
+            ImageReference.parse(repo_raw)
+        except ValidationError:
+            result.error(
+                f"metadata.repository {repo_raw[:100]!r} is not a digest-pinned image reference "
+                "(<registry>/<namespace>/<image>@sha256:<64 hex>) — a container audit's "
+                "identity is its image's manifest digest, never a tag or a source URL"
+            )
         return
     if _is_local_fixture_url(repo_raw):
         result.warn(
@@ -1548,7 +1567,11 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
             "Strict: metadata.repository missing — org-index and repo-graph "
             "cannot attribute this report to a repository"
         )
-    elif not _repository_parses(repo_url) and not _is_local_fixture_url(repo_raw):
+    elif (
+        not _is_container(report)
+        and not _repository_parses(repo_url)
+        and not _is_local_fixture_url(repo_raw)
+    ):
         result.warn(
             f"Strict: metadata.repository {repo_url!r} does not parse as "
             "https://<host>/<org>/<repo> — build_org_index.py skips such "

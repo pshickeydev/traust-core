@@ -138,7 +138,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # The kinds whose report Core's report checks (`ReportingService.check`) gate before recording.
-_CHECKED_REPORTS = frozenset({AssessmentKind.SECURE_CODE_CANONICAL, AssessmentKind.RPM})
+_CHECKED_REPORTS = frozenset(
+    {AssessmentKind.SECURE_CODE_CANONICAL, AssessmentKind.CONTAINER, AssessmentKind.RPM}
+)
 
 AUDIT_LINT = Lint(
     {

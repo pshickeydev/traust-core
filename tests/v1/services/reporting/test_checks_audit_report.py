@@ -459,6 +459,76 @@ def test_metadata_repository_is_the_fingerprint_root(repository: str | None, err
     assert [error in e for e in result.errors] == ([True] if error else [])
 
 
+IMAGE = "registry.example.test/widget/widget-operator@sha256:" + "0123456789abcdef" * 4
+
+
+def container_report() -> Doc:
+    """`valid_report` as the container skill writes it: the image pinned by digest names the
+    target and its digest hex is the commit."""
+    report = valid_report()
+    report["metadata"].update(
+        audit_profile="container", repository=IMAGE, commit="0123456789abcdef" * 4
+    )
+    return report
+
+
+@pytest.mark.parametrize(
+    ("repository", "error"),
+    [
+        (IMAGE, None),
+        (IMAGE.replace("@", ":v1.2.0@"), None),
+        ("registry.example.test:5000/apps/widget@sha256:" + "a" * 64, None),
+        ("registry.example.test/widget/widget-operator:v1.2.0", "not a digest-pinned image"),
+        ("https://github.com/example/widget-operator", "not a digest-pinned image"),
+        ("file:///fixtures/canaries/example-app", "not a digest-pinned image"),
+        ("registry.example.test/widget/widget-operator@sha256:abc", "not a digest-pinned image"),
+        (IMAGE + " ", "not a digest-pinned image"),
+        (f"<{IMAGE}>", "wrapped in markdown autolink brackets"),
+        (None, "metadata.repository is absent"),
+    ],
+)
+def test_a_container_audits_repository_is_its_image_pinned_by_digest(
+    repository: str | None, error: str | None
+) -> None:
+    result = ReportValidation("<test>")
+    meta = {"audit_profile": "container", "repository": repository}
+    check_metadata_repository({"metadata": meta}, result)
+    assert [error in e for e in result.errors] == ([True] if error else [])
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize("profile", ["code", "rpm", None])
+def test_an_image_reference_is_no_repository_for_any_other_profile(profile: str | None) -> None:
+    result = ReportValidation("<test>")
+    check_metadata_repository({"metadata": {"audit_profile": profile, "repository": IMAGE}}, result)
+    assert [e for e in result.errors if "does not look like a" in e] != []
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_container_audit_passes_the_file_door_with_no_url_advice(
+    reporting: ReportingService, tmp_path: Path, strict: bool
+) -> None:
+    (result,) = reporting.validate_reports(
+        write(tmp_path, "widget-container-audit.json", container_report()), strict=strict
+    )
+    assert result.passed, result.errors
+    advice = [w for w in result.warnings if "metadata.repository" in w]
+    assert advice == []
+
+
+def test_a_container_audit_naming_a_source_url_fails_the_file_door(
+    reporting: ReportingService, tmp_path: Path
+) -> None:
+    report = container_report()
+    report["metadata"]["repository"] = "https://github.com/example/widget-operator"
+    (result,) = reporting.validate_reports(write(tmp_path, "widget-container-audit.json", report))
+    assert [e for e in result.errors if "metadata.repository" in e] == [
+        "metadata.repository 'https://github.com/example/widget-operator' is not a "
+        "digest-pinned image reference (<registry>/<namespace>/<image>@sha256:<64 hex>) — a "
+        "container audit's identity is its image's manifest digest, never a tag or a source URL"
+    ]
+
+
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize(
     "repository",
