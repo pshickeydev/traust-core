@@ -1113,20 +1113,38 @@ def test_a_products_alternative_purls_naming_another_package_make_the_document_u
 def test_alternative_purls_differing_in_case_only_where_the_type_ignores_it_are_one_package() -> (
     None
 ):
-    """The twin: an npm product spelled in two cases, and a distro namespace in two cases, are
-    one package each, so the document reads."""
+    """The twin: a scored npm product spelled in two cases, and a scored distro product whose
+    namespace is in two cases, are one package each, so the document reads and each matches
+    (both products are in a vendor score's scope, so `_csaf_scope` checks them: Qodo
+    8004f4cd). A Maven artifact keeps its case: two cases are two packages."""
 
     def cased(doc: dict[str, Any]) -> None:
         _defined(doc, "example-lib")["product_identification_helper"]["purls"] = [
             "pkg:rpm/example/example-lib?arch=x86_64",
             "pkg:rpm/Example/example-lib?arch=aarch64",
         ]
-        _defined(doc, "example-gadget")["product_identification_helper"]["purls"] = [
-            "pkg:npm/example-gadget",
-            "pkg:npm/Example-Gadget?repository_url=https://registry.example",
+        _defined(doc, "example-widget")["product_identification_helper"]["purls"] = [
+            "pkg:npm/example-widget",
+            "pkg:npm/Example-Widget?repository_url=https://registry.example",
         ]
 
-    assert _scoped(_v21(cased), LIB_SCORE).products["example-lib"].alternatives
+    scores = _v21(cased)
+    lib, widget = _scoped(scores, LIB_SCORE), _scoped(scores, CRIT_SCORE)
+    assert lib.products["example-lib"].alternatives == ("pkg:rpm/Example/example-lib?arch=aarch64",)
+    assert covers(lib, FindingPackage(ecosystem="rpm", name="example-lib", distribution="example"))
+    assert widget.products["example-widget"].alternatives == (
+        "pkg:npm/Example-Widget?repository_url=https://registry.example",
+    )
+    assert covers(widget, FindingPackage(ecosystem="npm", name="example-widget"))
+
+    def maven(doc: dict[str, Any]) -> None:
+        _defined(doc, "example-widget")["product_identification_helper"]["purls"] = [
+            "pkg:maven/org.example/widget",
+            "pkg:maven/org.example/Widget",
+        ]
+
+    with pytest.raises(ValidationError, match="name more than one package"):
+        _v21(maven)
 
 
 def test_alternative_pypi_purls_differing_only_in_separators_are_one_package() -> None:
