@@ -640,7 +640,11 @@ def test_authored_fingerprint_stamp_must_agree_with_native_intake(
     request = body(context, ref, SecurityAuditArtifact.from_document(document))
     before = rows(context)
     result = client.post(URL, json=request, headers=runner(context))
-    if stamp not in {"matching", "legacy-matching"}:
+    if stamp == "algo-only":
+        detail = result.json()["detail"]
+        assert result.status_code == 422 and "is a dependency of 'fingerprint_algo'" in detail
+        assert rows(context) == before
+    elif stamp not in {"matching", "legacy-matching"}:
         assert result.status_code == 422 and "stamp mismatch" in result.json()["detail"]
         assert rows(context) == before
     else:
