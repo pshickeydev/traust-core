@@ -15,8 +15,8 @@ from traust_core.v1.services.reporting.checks import HARNESS_VERSION_SINCE, cros
 EARLIER = (date.fromisoformat(HARNESS_VERSION_SINCE) - timedelta(days=1)).isoformat()
 MISSING = (
     "metadata.additional.harness_version {!r} is not a harness version (<major>.<minor>.<patch>, "
-    "optionally -<sha>): a new audit states the runtime's version, which `traust reporting "
-    "rate-cvss` stamps"
+    "optionally -<build>, e.g. 0.1.0-abc1234): a new audit states the runtime's version, which "
+    "`traust reporting rate-cvss` stamps"
 )
 
 
@@ -38,7 +38,9 @@ def test_a_new_audit_without_a_harness_version_fails() -> None:
     assert _errors(_report()) == [MISSING.format(None)]
 
 
-@pytest.mark.parametrize("value", ["", "unknown", "v0.1.0", "0.1", 7])
+@pytest.mark.parametrize(
+    "value", ["", "unknown", "v0.1.0", "0.1", 7, "0.61.2garbage", "1.2.3.4", "0.1.0-", "0.1.0 "]
+)
 def test_a_new_audit_with_an_unparseable_harness_version_fails(value: object) -> None:
     assert _errors(_report(harness_version=value)) == [MISSING.format(value)]
 
@@ -50,6 +52,10 @@ def test_a_parseable_harness_version_passes(value: str) -> None:
 
 def test_an_earlier_audit_without_a_harness_version_stays_valid() -> None:
     assert _errors(_report(EARLIER)) == []
+
+
+def test_an_earlier_audits_malformed_version_stays_valid() -> None:
+    assert _errors(_report(EARLIER, harness_version="0.61.2garbage")) == []
 
 
 def test_a_cumulative_report_is_dated_by_its_original_audit() -> None:

@@ -60,6 +60,7 @@ SEVERITY_EVIDENCE_SINCE = "2026-12-21"
 CANONICAL_WRITE_SINCE = "2026-12-15"
 # A new audit states the runtime's harness version, which Core's version-gated checks read.
 HARNESS_VERSION_SINCE = "2026-12-17"
+_HARNESS_VERSION = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?")
 _EFFORT = "report#/$defs/effort"
 _ELIMINATING = frozenset(
     {ImpactClassification.VERSION_NOT_IN_RANGE, ImpactClassification.NOT_IMPORTED}
@@ -375,12 +376,14 @@ def check_canonical_write(report: Report, result: ReportValidation) -> None:
     a missing harness version, a finding no location anchors (intake's identity rule) and a
     legacy effort label (the canonical-write contract's `effort`)."""
     meta = report.get("metadata") or {}
-    if _audited_since(meta, HARNESS_VERSION_SINCE) and _parse_harness_version(meta) is None:
-        stated = (meta.get("additional") or {}).get("harness_version")
+    additional = meta.get("additional")
+    stated = additional.get("harness_version") if isinstance(additional, dict) else None
+    well_formed = isinstance(stated, str) and _HARNESS_VERSION.fullmatch(stated)
+    if _audited_since(meta, HARNESS_VERSION_SINCE) and not well_formed:
         result.error(
             f"metadata.additional.harness_version {stated!r} is not a harness version "
-            "(<major>.<minor>.<patch>, optionally -<sha>): a new audit states the runtime's "
-            "version, which `traust reporting rate-cvss` stamps"
+            "(<major>.<minor>.<patch>, optionally -<build>, e.g. 0.1.0-abc1234): a new audit "
+            "states the runtime's version, which `traust reporting rate-cvss` stamps"
         )
     new = _audited_since(meta, CANONICAL_WRITE_SINCE)
     findings = report.get("findings", [])
