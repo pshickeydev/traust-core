@@ -257,7 +257,7 @@ def test_an_unreadable_older_audit_does_not_block_settling(
     without["findings"] = without["findings"][1:]
     unrelated = record(services, ref, SecurityAuditArtifact.from_document(checked(without)), 25)
     with SqlTraustUnitOfWork(engine) as uow:
-        [artifact] = uow.artifacts.list_for_assessment(unrelated)
+        [artifact] = uow.artifacts.list_for_assessment(unrelated, kind="report")
     services.findings._objects.put(ObjectKey.parse(artifact.uri), b"not the recorded bytes")
     again = record(services, ref, report(21, "pkg/db/third.go"), 21)
     [item] = mapping_reviews(services, old.id)

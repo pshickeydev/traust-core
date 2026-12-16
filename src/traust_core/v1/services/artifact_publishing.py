@@ -17,7 +17,9 @@ from traust_core.v1.errors import (
     Issue,
     NotFoundError,
     RemovedSecretError,
+    RepositoryError,
     ValidationError,
+    ViewContractError,
 )
 from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import (
@@ -81,6 +83,16 @@ class JsonInput:
         return raw
 
 
+# Producer companions `record_companion` gives a row of their own, under
+# `artifacts/<schema>/<digest>-<kind>`; rendered companions have none, so never use these kinds.
+RECORDED_COMPANIONS = frozenset({ResultKind.REMEDIATION_PATCH})
+_STAGED = re.compile(
+    r"[0-9a-f]{64}(\.json|-("
+    + "|".join(sorted(re.escape(k.value) for k in RECORDED_COMPANIONS))
+    + "))"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Companion(Generic[A]):
     kind: ResultKind
@@ -107,6 +119,13 @@ class PublishSpecs:
     def register(self, spec: PublishSpec[Any]) -> None:
         if spec.name in self._specs:
             raise ConfigError(f"artifact spec {spec.name!r} registered twice")
+        if recorded := {c.kind.value for c in spec.companions} & {
+            k.value for k in RECORDED_COMPANIONS
+        }:
+            raise ConfigError(
+                f"artifact spec {spec.name!r}: {', '.join(sorted(recorded))} is a recorded "
+                "companion (record_companion), never a rendered one"
+            )
         for known in self._specs.values():
             if (
                 known.artifact.schema == spec.artifact.schema
@@ -146,6 +165,13 @@ def _record_artifact_with_status(
     if known.kind != artifact.kind:
         raise IntegrityError(f"artifact {known.id}: digest already recorded as {known.kind}")
     return known, created
+
+
+def staged_key(uri: str) -> bool:
+    """`artifacts/<schema>/<digest>.json` or a recorded companion beside it: the keys staging
+    writes before a transaction names them."""
+    parts = uri.split("/")
+    return len(parts) == 3 and parts[0] == "artifacts" and _STAGED.fullmatch(parts[2]) is not None
 
 
 def _live_head(objects: ObjectStore, row: Artifact | None) -> Artifact | None:
@@ -209,6 +235,40 @@ class ArtifactLane:
         expired."""
         with self._uow as uow:
             return uow.artifacts.uris_kept(kind, cutoff)
+
+    def identified_uris(self) -> tuple[str | None, set[str]]:
+        """This store's identity and every row's uri, read together on one scope of their own
+        (`identified`: on SQLite a new connection on the file the path names, so the rows come
+        from the database the identity names), never in a caller's open transaction. When a
+        server refuses only its identity (PostgreSQL), the identity is None and its rows read
+        all the same; a SQLite file without one is a `RepositoryError`, never a read through a
+        pooled connection that may hold a removed file."""
+
+        try:
+            with self._uow.identified() as (uow, identity):
+                return identity, uow.artifacts.uris()
+        except ConfigError as e:
+            if self._uow.file_backed():
+                raise RepositoryError(f"the store's rows can't be tied to its file: {e}") from e
+            log.warning("orphan count runs unbound, the store can't be bound: %s", e)
+        with self._uow.independent() as uow:
+            return None, uow.artifacts.uris()
+
+    def identity(self) -> str:
+        """The database engine's identity of this store (`repositories.sql.store_identity`),
+        read on a scope of its own (`identified`), never in a caller's open transaction (a
+        refused read can't leave it rollback-only); `ConfigError` when it can't be read whole."""
+        with self._uow.identified() as (_, identity):
+            return identity
+
+    def require_durable(self) -> None:
+        """Refuse an in-memory store: a scope this pass opened could share, and on release
+        roll back, another scope's pending writes, and a binding would outlive the store."""
+        if self._uow.in_memory():
+            raise ConfigError(
+                "the orphan pass is for durable stores: an in-memory SQLite store can share one "
+                "connection across scopes and vanishes with them, so it never counts or binds one"
+            )
 
 
 class AssessmentLog:
@@ -507,12 +567,24 @@ class AssessmentLog:
         digest: str,
         *,
         document: ArtifactDocument | None = None,
+        companions: Sequence[RenderedCompanion] = (),
     ) -> tuple[Assessment, Artifact]:
-        """A new assessment holding the published artifact, committed with the caller's work."""
+        """A new assessment holding the published artifact and each rendered companion as its
+        own row, committed with the caller's work."""
         with self._uow as uow:
             assessment = self.open(assessment)
             assert assessment.id is not None
             artifact = self.attach(assessment.id, artifact_id, digest, document=document)
+            for companion in companions:
+                record_artifact(
+                    uow,
+                    Artifact(
+                        assessment_id=assessment.id,
+                        digest=companion.stored.sha256,
+                        kind=companion.kind.value,
+                        uri=str(companion.stored.key),
+                    ),
+                )
             uow.commit()
         return assessment, artifact
 
@@ -563,11 +635,20 @@ class PublishResult(Dto):
 
 
 @dataclass(frozen=True, slots=True)
+class RenderedCompanion:
+    """A spec-rendered companion's stored bytes; recording names them with their own row."""
+
+    kind: ResultKind
+    stored: ObjectRef
+
+
+@dataclass(frozen=True, slots=True)
 class StagedArtifact(Generic[A]):
     artifact: A
     objects: tuple[ObjectRef, ...]
     started: float
     _publisher: ArtifactPublisher = field(repr=False)
+    companions: tuple[RenderedCompanion, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -578,6 +659,18 @@ class StagedCompanion:
     primary: ObjectRef
     started: float
     _publisher: ArtifactPublisher = field(repr=False)
+
+
+def _rendered(name: str, companion: Companion[A], artifact: A) -> bytes:
+    try:
+        return companion.render(artifact)
+    except Exception as e:
+        # the class only: a renderer's message can quote the document
+        log.error(
+            "%s companion %s does not render: %s", name, companion.kind.value, type(e).__name__
+        )
+        path = f"companions/{companion.kind.value}"
+        raise ViewContractError(name, [Issue(path, "does not render")]) from e
 
 
 class ArtifactPublisher:
@@ -629,7 +722,7 @@ class ArtifactPublisher:
         spec = self._specs.get(artifact.name)
         artifact = spec.artifact.parse(artifact.payload)
         self._check_secrets(spec.name, "$", artifact.text_fragments())
-        companions = [(c.kind, c.render(artifact)) for c in spec.companions]
+        companions = [(c.kind, _rendered(spec.name, c, artifact)) for c in spec.companions]
         for kind, data in companions:
             path = f"companions/{kind.value}"
             try:
@@ -645,13 +738,23 @@ class ArtifactPublisher:
                 ObjectKey.parse(f"{prefix}/{sha256_hex(artifact.payload)}.json"), artifact.payload
             )
         ]
-        for kind, data in companions:
-            written.append(
+        rendered = tuple(
+            RenderedCompanion(
+                kind,
                 self._objects.put(
                     ObjectKey.parse(f"{prefix}/{sha256_hex(data)}-{kind.value}"), data
-                )
+                ),
             )
-        return StagedArtifact(artifact, tuple(written), started, self)
+            for kind, data in companions
+        )
+        written += [c.stored for c in rendered]
+        return StagedArtifact(artifact, tuple(written), started, self, rendered)
+
+    def renders(self, artifact: ArtifactDocument) -> bool:
+        """Whether staging the document writes rendered companions beside it."""
+        return artifact.name in self._specs.names() and bool(
+            self._specs.get(artifact.name).companions
+        )
 
     def publish_staged(self, staged: StagedArtifact[A]) -> PublishResult:
         """Publish staged metadata; the caller may attach it in the same transaction."""
@@ -671,7 +774,7 @@ class ArtifactPublisher:
         spec = self._specs.get(artifact.name)
         artifact = spec.artifact.parse(artifact.payload)
         self._check_secrets(spec.name, "$", artifact.text_fragments())
-        if not isinstance(artifact, RemediationArtifact) or kind != ResultKind.REMEDIATION_PATCH:
+        if not isinstance(artifact, RemediationArtifact) or kind not in RECORDED_COMPANIONS:
             raise ValidationError(
                 f"{artifact.name}: only remediation reports with "
                 f"{ResultKind.REMEDIATION_PATCH.value} may retain producer-generated companions"

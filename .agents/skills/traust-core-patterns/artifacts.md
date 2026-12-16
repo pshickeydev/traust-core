@@ -7,6 +7,7 @@ Every artifact the harness or an LLM produces has a `PublishSpec` published thro
    - `artifact`: the named type from `traust_core.v1.models.artifacts`
    - `input`: `JsonInput()` (default) or another `InputFormat`
    - `companions`: `Companion(ResultKind.<X>_MD, render_<x>_md)` for files rendered from the validated model; no caller-supplied companions except the reviewed remediation git patch exception below
+   - recording (`AssessmentLog.add`) gives each staged rendered companion its own artifact row on the assessment, as core's security-audit spec does for `security-audit.md`
 3. Add it to that repo's `PublishSpecs` and pass it to `ctx.artifact_publisher(specs)`.
 4. Tests: publish writes primary then companions; invalid input writes nothing and returns issues with paths; rendered markdown from a fixture; validate a sample of real files.
 
