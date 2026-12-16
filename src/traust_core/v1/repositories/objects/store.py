@@ -7,7 +7,7 @@ import stat
 import tempfile
 import uuid
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -97,6 +97,28 @@ class ReclamationCheck(Protocol):
     def check_reclamation(self) -> None: ...
 
 
+def location_path(uri: str, scheme: str, host: Callable[[str], bool]) -> str | None:
+    """`Locates.key_at`'s shared reading of a row's absolute location: the path, decoded as a
+    URI path is (its query and fragment dropped), when the scheme is `scheme` and `host`
+    accepts the authority; None for any other or malformed location. Each backend maps the
+    path to its own keys (a root, or a bucket and prefix)."""
+    try:
+        parts = urlsplit(uri)
+    except ValueError:  # an unmatched bracket in the authority, ...
+        return None
+    if parts.scheme != scheme or not host(parts.netloc):
+        return None
+    return unquote(parts.path)
+
+
+def key_or_none(name: str) -> ObjectKey | None:
+    """`name` as a key; None when it isn't one (`..`, empty segments, ...)."""
+    try:
+        return ObjectKey.parse(name)
+    except ValidationError:
+        return None
+
+
 def _verified(ref: ObjectRef, data: bytes) -> bytes:
     if (actual := sha256_hex(data)) != ref.sha256:
         raise IntegrityError(f"artifact {ref.key}: sha256 {actual} != expected {ref.sha256}")
@@ -153,6 +175,18 @@ class LocalObjectStore:
             raise RepositoryError(f"LocalObjectStore: {self._root} is not available") from e
 
     @staticmethod
+    def _temp_beside(path: Path) -> tuple[int, Path]:
+        """A new temp file beside `path`, opened `O_EXCL` at mode 0666 so the process umask
+        applies at creation, as for open(); another writer's temp name is never ours."""
+        for _ in range(10):
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+            try:
+                return os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), tmp
+            except FileExistsError:
+                continue
+        raise OSError(f"no free temp name beside {path}")
+
+    @staticmethod
     def _path(root: Path, key: ObjectKey) -> Path:
         """Refuse paths that resolve outside the store."""
         path = root / key.value
@@ -178,16 +212,7 @@ class LocalObjectStore:
             # read — the census folds answered source_unavailable). Create the temp with
             # O_EXCL at mode 0666 instead, where the process umask applies at creation
             # like open()'s, so the mode the wrapper chose is the mode the bytes keep.
-            for _ in range(10):
-                candidate = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
-                try:
-                    fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-                except FileExistsError:
-                    continue
-                tmp = candidate
-                break
-            else:
-                raise OSError(f"no free temp name beside {path}")
+            fd, tmp = self._temp_beside(path)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             Path(tmp).replace(path)
@@ -235,29 +260,20 @@ class LocalObjectStore:
         """A `file://` location (no host, or `localhost`) under this store's root, its path
         decoded as a URI path is and resolved as the root is (the root may be configured
         through a symlink); a malformed location names nothing."""
-        try:
-            parts = urlsplit(uri)
-            if parts.scheme != "file" or parts.netloc.lower() not in ("", "localhost"):
-                return None
-            located = Path(unquote(parts.path)).resolve()
-            relative = located.relative_to(self._rooted(missing_ok=True))
-            return ObjectKey.parse(relative.as_posix())
-        except (ValueError, ValidationError, OSError, RuntimeError):
+        path = location_path(uri, "file", lambda host: host.lower() in ("", "localhost"))
+        if path is None:
             return None
+        try:
+            relative = Path(path).resolve().relative_to(self._rooted(missing_ok=True))
+        except (ValueError, OSError, RuntimeError):
+            return None
+        return key_or_none(relative.as_posix())
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
         path = self._path(self._rooted(create=True), key)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            for _ in range(10):
-                tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
-                try:
-                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-                except FileExistsError:
-                    continue  # another writer's temp name: never ours to touch
-                break
-            else:
-                raise OSError(f"no free temp name beside {path}")
+            fd, tmp = self._temp_beside(path)
         except OSError as e:
             raise RepositoryError(f"LocalObjectStore: create {key} failed") from e
         try:

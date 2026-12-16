@@ -9,11 +9,16 @@ from collections.abc import Iterable, Iterator
 from contextlib import closing
 from datetime import datetime
 from typing import Literal, Protocol, TypedDict
-from urllib.parse import unquote, urlsplit
 
 from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.integrity import sha256_hex
-from traust_core.v1.repositories.objects.store import ObjectKey, ObjectRef, _verified
+from traust_core.v1.repositories.objects.store import (
+    ObjectKey,
+    ObjectRef,
+    _verified,
+    key_or_none,
+    location_path,
+)
 
 try:
     from botocore.exceptions import BotoCoreError, ClientError
@@ -161,30 +166,27 @@ class S3ObjectStore:
         data = self._read(key)
         return ObjectRef(key, sha256_hex(data), len(data))
 
-    def exists(self, key: ObjectKey) -> bool:
+    def _head(self, key: ObjectKey) -> _S3Head | None:
+        """`head_object` for `key`; None when the key holds no object."""
         try:
-            self._client.head_object(Bucket=self._bucket, Key=self._name(key))
+            return self._client.head_object(Bucket=self._bucket, Key=self._name(key))
         except ClientError as e:
             if self._is_missing(e, key):
-                return False
+                return None
             raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
         except BotoCoreError as e:
             raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
-        return True
+
+    def exists(self, key: ObjectKey) -> bool:
+        return self._head(key) is not None
 
     def key_at(self, uri: str) -> ObjectKey | None:
-        """An `s3://<this bucket>/<this prefix>…` location, its path decoded as a URI path is;
-        a malformed location names nothing."""
-        try:
-            parts = urlsplit(uri)
-            name = unquote(parts.path).removeprefix("/")
-            if parts.scheme != "s3" or parts.netloc != self._bucket:
-                return None
-            if not name.startswith(self._base):
-                return None
-            return ObjectKey.parse(name.removeprefix(self._base))
-        except (ValueError, ValidationError):
+        """An `s3://<this bucket>/<this prefix>…` location (`location_path`)."""
+        path = location_path(uri, "s3", lambda host: host == self._bucket)
+        name = None if path is None else path.removeprefix("/")
+        if name is None or not name.startswith(self._base):
             return None
+        return key_or_none(name.removeprefix(self._base))
 
     def put_new(self, key: ObjectKey, data: bytes) -> bool:
         for attempt in range(_CONDITIONAL_TRIES):
@@ -207,14 +209,8 @@ class S3ObjectStore:
         raise AssertionError("unreachable")
 
     def written_at(self, key: ObjectKey) -> datetime | None:
-        try:
-            head = self._client.head_object(Bucket=self._bucket, Key=self._name(key))
-        except ClientError as e:
-            if self._is_missing(e, key):
-                return None
-            raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
-        except BotoCoreError as e:
-            raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
+        if (head := self._head(key)) is None:
+            return None
         if "LastModified" not in head:
             raise RepositoryError(f"S3ObjectStore: head {key} states no write time")
         return head["LastModified"]
