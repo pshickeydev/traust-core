@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import warnings
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -250,6 +252,155 @@ def _postgres_copy() -> Generator[Engine]:
         eng.dispose()
         with admin.connect() as conn:
             conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        admin.dispose()
+
+
+@contextmanager
+def _postgres_database(template: str) -> Generator[Engine]:
+    """A new database on the test cluster, copied from `template`; dropped afterwards."""
+    name = f"traust_copy_{uuid4().hex[:12]}"
+    admin = _pg_admin()
+    with admin.connect() as conn:
+        conn.exec_driver_sql(f'CREATE DATABASE {name} TEMPLATE "{template}"')
+    eng = create_database_engine(sa.make_url(PG_URL).set(database=name))
+    try:
+        yield eng
+    finally:
+        eng.dispose()
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        admin.dispose()
+
+
+@contextmanager
+def postgres_clone(engine: Engine) -> Generator[Engine]:
+    """`engine`'s database cloned with CREATE DATABASE ... TEMPLATE: every byte of it, within
+    the same cluster. Its pooled connections close first (a template must be idle)."""
+    engine.dispose()
+    with _postgres_database(sa.make_url(engine.url).database or "") as clone:
+        yield clone
+
+
+def _version(tool: str) -> str:
+    return subprocess.run([tool, "--version"], capture_output=True, text=True).stdout
+
+
+def _major(version: str) -> int:
+    """`pg_dump (PostgreSQL) 18.7 (Homebrew)` -> 18; 0 when the output names no version."""
+    found = re.search(r"\(PostgreSQL\) (\d+)", version)
+    return int(found.group(1)) if found else 0
+
+
+def libpq_target(url: sa.URL) -> tuple[str, dict[str, str]]:
+    """`url` as a libpq connection string for pg_dump and psql, and their environment: the
+    password travels in `PGPASSWORD`, never on a command line another process can read."""
+    env = dict(os.environ)
+    if url.password is not None:
+        env["PGPASSWORD"] = str(url.password)
+    target = sa.URL.create(  # URL.set(password=None) keeps the password
+        "postgresql", url.username, None, url.host, url.port, url.database, url.query
+    )
+    return target.render_as_string(), env
+
+
+@contextmanager
+def postgres_logical_copy(engine: Engine) -> Generator[Engine]:
+    """`engine`'s rows, every schema's, inserted into a new database provisioned from the
+    contracts DDL: a logical restore with no client tools (CI's server may be newer than any
+    pg_dump on the runner). Rows the provisioning already wrote (the channel's stamps) are
+    kept, never written twice, so no trigger needs lifting and no setting a database owner
+    may lack is asked for."""
+    # reflected with only pg_catalog on the search path, so every foreign key names its
+    # table's schema (a role named like a schema would otherwise see it unqualified)
+    plain = sa.create_engine(engine.url, connect_args={"options": "-c search_path=pg_catalog"})
+    source = sa.MetaData()
+    for schema in sa.inspect(plain).get_schema_names():
+        if schema != "information_schema" and not schema.startswith("pg_"):
+            source.reflect(plain, schema=schema)
+    with _postgres_copy() as copied:
+        with plain.connect() as src, copied.begin() as dst:
+            pending: list[tuple[sa.Table, dict[str, Any]]] = []
+            with warnings.catch_warnings():  # the schema's foreign keys form cycles
+                warnings.simplefilter("ignore", sa.exc.SAWarning)
+                tables = source.sorted_tables
+            for table in tables:
+                key = list(table.primary_key.columns) or list(table.columns)
+                held = {tuple(row) for row in dst.execute(sa.select(*key))}
+                pending += [
+                    (table, dict(row))
+                    for row in src.execute(sa.select(table)).mappings()
+                    if tuple(row[column.name] for column in key) not in held
+                ]
+            while pending:  # a row whose parent is still pending waits for a later round
+                waiting = []
+                for table, row in pending:
+                    try:
+                        with dst.begin_nested():
+                            dst.execute(table.insert(), [row])
+                    except sa.exc.IntegrityError:
+                        waiting.append((table, row))
+                if len(waiting) == len(pending):
+                    raise AssertionError(f"rows no order can insert: {waiting[:3]}")
+                pending = waiting
+        plain.dispose()
+        yield copied
+
+
+@contextmanager
+def postgres_restore(engine: Engine) -> Generator[Engine]:
+    """`engine`'s database through a plain `pg_dump`, restored by `psql` into a new database:
+    every row, as an operator's logical restore makes it. Where no pg_dump at least as new as
+    the server is installed (pg_dump refuses an older client; CI's server is newer than the
+    runner's), the same rows are loaded by SQL instead (`postgres_logical_copy`), never
+    skipped."""
+    tools = [shutil.which("pg_dump"), shutil.which("psql")]
+    with engine.connect() as conn:
+        server = int(conn.exec_driver_sql("SHOW server_version_num").scalar_one()) // 10000
+    dump, psql = tools
+    if dump is None or psql is None or _major(_version(dump)) < server:
+        with postgres_logical_copy(engine) as copied:
+            yield copied
+        return
+
+    with _postgres_database("template0") as restored:
+        source, env = libpq_target(engine.url)
+        target, _ = libpq_target(restored.url)
+        dumped = subprocess.run(
+            [dump, "--no-owner", "--no-privileges", f"--dbname={source}"],
+            capture_output=True,
+            env=env,
+        )
+        loaded = subprocess.run(
+            [psql, "-q", "-X", "-v", "ON_ERROR_STOP=1", f"--dbname={target}"],
+            env=env,
+            # a newer pg_dump sets a parameter an older server lacks; nothing else differs
+            input=re.sub(rb"(?m)^SET transaction_timeout = 0;$", b"", dumped.stdout),
+            capture_output=True,
+        )
+        for step in (dumped, loaded):
+            if step.returncode:
+                pytest.fail(f"{Path(step.args[0]).name}: {step.stderr.decode(errors='replace')}")
+        yield restored
+
+
+@contextmanager
+def postgres_role_without(engine: Engine, function: str) -> Generator[Engine]:
+    """`engine`'s database as an ordinary login role that may not execute `function` (EXECUTE
+    revoked from PUBLIC in this database alone): a managed platform's restricted role."""
+    role = f"traust_denied_{uuid4().hex[:12]}"
+    password = uuid4().hex
+    admin = _pg_admin()
+    with admin.connect() as conn:
+        conn.exec_driver_sql(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC")
+    denied = create_database_engine(engine.url.set(username=role, password=password))
+    try:
+        yield denied
+    finally:
+        denied.dispose()
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP ROLE IF EXISTS {role}")
         admin.dispose()
 
 

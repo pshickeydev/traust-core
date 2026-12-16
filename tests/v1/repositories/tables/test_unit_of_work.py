@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from sqlalchemy.engine import Engine
 
@@ -93,3 +95,81 @@ def test_every_repository_shares_the_units_connection(uow: SqlTraustUnitOfWork) 
     connections = {id(r._connection) for r in vars(uow).values() if hasattr(r, "spec")}
     assert connections == {id(uow.connection)}
     assert len([r for r in vars(uow).values() if hasattr(r, "spec")]) == 34
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite://",
+        "sqlite:///:memory:",
+        "sqlite:///file::memory:?cache=shared&uri=true",  # a queue pool, still in memory
+        "sqlite:///file:shared?mode=memory&cache=shared&uri=true",
+        "sqlite:///file:/traust?vfs=memdb&uri=true",  # a queue pool, a shared memdb database
+        "sqlite:///file:/traust?vfs=some-other-vfs&uri=true",  # not assumed durable
+        "sqlite:///file:/tmp/t.db?vfs=unix-none&uri=true",  # its locks are no-ops
+        "sqlite:///file:/tmp/t.db?vfs=win32-longpath-none&uri=true",
+        "sqlite:///file:/tmp/t.db?vfs=unix&nolock=1&uri=true",  # locks off on the default VFS
+        "sqlite:///file:/tmp/t.db?vfs=unix-dotfile&uri=true",  # a lock the default doesn't honour
+        "sqlite:///file:%3Amemory%3A?cache=shared&uri=true",  # :memory:, percent-encoded
+        "sqlite:///file:?uri=true",  # no path: a private temporary database
+        "sqlite:///file:/tmp/t.db%3Fvfs%3Dunix-none?uri=true",  # an encoded query separator
+        "sqlite:///file:/tmp/t.db%3Fnolock%3D1?uri=true",
+        "sqlite:///file::memory:#catalog?uri=true",  # SQLite drops the fragment: :memory:
+        "sqlite:///file://localhost?uri=true",  # an authority and no path: a temporary database
+        "sqlite:///file:%2500suffix?uri=true",  # an escaped NUL: SQLite may read an empty name
+    ],
+)
+def test_every_in_memory_sqlite_form_is_in_memory(uow: SqlTraustUnitOfWork, url: str) -> None:
+    from traust_core.v1.repositories import create_database_engine
+
+    assert not uow.in_memory()  # the durable stores the tables run on, SQLite and PostgreSQL
+    memory = create_database_engine(url)
+    try:
+        assert SqlTraustUnitOfWork(memory).in_memory()
+    finally:
+        memory.dispose()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "vfs=unix&uri=true",
+        "vfs=win32&uri=true",
+        "uri=true",
+        "vfs=memdb",  # without URI mode SQLite opens the path as a file and ignores the vfs
+    ],
+)
+def test_a_file_on_a_locking_vfs_or_outside_uri_mode_is_durable(tmp_path: Path, query: str) -> None:
+    from traust_core.v1.repositories import create_database_engine
+
+    prefix = "file:" if "uri=true" in query else ""
+    durable = create_database_engine(f"sqlite:///{prefix}{tmp_path}/t.db?{query}")
+    try:
+        assert not SqlTraustUnitOfWork(durable).in_memory()
+    finally:
+        durable.dispose()
+
+
+def test_a_disk_file_whose_name_starts_like_memory_is_durable(tmp_path: Path) -> None:
+    from traust_core.v1.repositories import create_database_engine
+
+    durable = create_database_engine("sqlite:///file::memory:backup?uri=true")
+    try:
+        assert not SqlTraustUnitOfWork(durable).in_memory()  # only exactly :memory: is memory
+    finally:
+        durable.dispose()
+
+
+def test_options_carried_inside_the_database_component_are_never_trusted(tmp_path: Path) -> None:
+    import sqlalchemy as sa
+
+    from traust_core.v1.repositories import create_database_engine
+
+    url = sa.engine.URL.create(
+        "sqlite", database=f"file:{tmp_path}/t.db?vfs=unix-none", query={"uri": "true"}
+    )
+    engine = create_database_engine(url)  # the structured URL itself, never re-parsed
+    try:
+        assert SqlTraustUnitOfWork(engine).in_memory()
+    finally:
+        engine.dispose()

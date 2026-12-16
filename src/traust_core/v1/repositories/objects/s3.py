@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from contextlib import closing
+from datetime import datetime
 from typing import Literal, Protocol, TypedDict
+from urllib.parse import unquote, urlsplit
 
 from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.integrity import sha256_hex
@@ -22,6 +24,7 @@ except ModuleNotFoundError as e:
     ) from e
 
 _MISSING = {"NoSuchKey", "NotFound", "404"}
+_CONDITIONAL_TRIES = 3  # a conditional PutObject answered 409 is retried, as S3 documents
 _AMBIGUOUS_MISSING = {"NotFound", "404"}
 
 
@@ -41,6 +44,10 @@ class _S3Delete(TypedDict, total=False):
     DeleteMarker: bool
 
 
+class _S3Head(TypedDict, total=False):
+    LastModified: datetime
+
+
 class _S3Versioning(TypedDict, total=False):
     Status: Literal["Enabled", "Suspended"]
 
@@ -51,9 +58,11 @@ class _S3Paginator(Protocol):
 
 class S3Client(Protocol):
     def list_objects_v2(self, *, Bucket: str, Prefix: str, MaxKeys: int) -> _S3Page: ...
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> object: ...
+    def put_object(
+        self, *, Bucket: str, Key: str, Body: bytes, IfNoneMatch: str = ...
+    ) -> object: ...
     def get_object(self, *, Bucket: str, Key: str) -> _S3Read: ...
-    def head_object(self, *, Bucket: str, Key: str) -> object: ...
+    def head_object(self, *, Bucket: str, Key: str) -> _S3Head: ...
     def delete_object(self, *, Bucket: str, Key: str) -> _S3Delete: ...
     def get_bucket_versioning(self, *, Bucket: str) -> _S3Versioning: ...
     def get_paginator(self, operation_name: Literal["list_objects_v2"]) -> _S3Paginator: ...
@@ -162,6 +171,53 @@ class S3ObjectStore:
         except BotoCoreError as e:
             raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
         return True
+
+    def key_at(self, uri: str) -> ObjectKey | None:
+        """An `s3://<this bucket>/<this prefix>…` location, its path decoded as a URI path is;
+        a malformed location names nothing."""
+        try:
+            parts = urlsplit(uri)
+            name = unquote(parts.path).removeprefix("/")
+            if parts.scheme != "s3" or parts.netloc != self._bucket:
+                return None
+            if not name.startswith(self._base):
+                return None
+            return ObjectKey.parse(name.removeprefix(self._base))
+        except (ValueError, ValidationError):
+            return None
+
+    def put_new(self, key: ObjectKey, data: bytes) -> bool:
+        for attempt in range(_CONDITIONAL_TRIES):
+            try:
+                self._client.put_object(
+                    Bucket=self._bucket, Key=self._name(key), Body=data, IfNoneMatch="*"
+                )
+            except ClientError as e:
+                code = e.response.get("Error", {}).get("Code")
+                if code in {"PreconditionFailed", "412"}:
+                    return False
+                if code in {"ConditionalRequestConflict", "409"} and attempt + 1 < (
+                    _CONDITIONAL_TRIES
+                ):
+                    continue  # a concurrent conditional write in flight: S3 says retry
+                raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
+            except BotoCoreError as e:
+                raise RepositoryError(f"S3ObjectStore: create {key} failed") from e
+            return True
+        raise AssertionError("unreachable")
+
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        try:
+            head = self._client.head_object(Bucket=self._bucket, Key=self._name(key))
+        except ClientError as e:
+            if self._is_missing(e, key):
+                return None
+            raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
+        except BotoCoreError as e:
+            raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
+        if "LastModified" not in head:
+            raise RepositoryError(f"S3ObjectStore: head {key} states no write time")
+        return head["LastModified"]
 
     def delete(self, key: ObjectKey) -> None:
         # S3 answers success for a missing key by design, which is the port's contract too.
