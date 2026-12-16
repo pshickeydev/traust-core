@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.v1.rest.assessments.test_records import DOC, URL, body, runner
+from tests.v1.rest.assessments.test_records import URL, body, harness_report, runner
 from tests.v1.rest.assessments.test_records import context as context
 from tests.v1.rest.assessments.test_records import engine as engine
 from tests.v1.rest.assessments.test_records import ref as ref
@@ -26,9 +25,7 @@ SOURCE = "findings/example/app-security-audit.json"
 
 
 def unstamped_audit(context: Context, client: TestClient, ref: UUID) -> AssessmentRecordResult:
-    document = json.loads(DOC.payload)
-    document["metadata"]["commit"] = context.services().portfolio.inventory.get_ref(ref).sha
-    document["metadata"]["additional"] = {"harness_version": "0.1.0-abc1234"}
+    document = harness_report(context.services().portfolio.inventory.get_ref(ref).sha)
     assert all("fingerprint" not in entry for entry in document["findings"])
     audit = SecurityAuditArtifact.from_document(document)
     response = client.post(URL, json=body(context, ref, audit), headers=runner(context))
@@ -85,11 +82,12 @@ def binding(receipt: AssessmentRecordResult, label: str, finding_id: UUID) -> Va
     )
 
 
-@pytest.mark.parametrize("label", ["AUDIT-1", "AUDIT-2"])
+@pytest.mark.parametrize("row", [0, 1])
 def test_an_unstamped_audit_row_binds_only_the_finding_core_bound_it_to(
-    context: Context, client: TestClient, ref: UUID, label: str
+    context: Context, client: TestClient, ref: UUID, row: int
 ) -> None:
     receipt = unstamped_audit(context, client, ref)
+    label = sorted(receipt.intake.findings)[row]
     services = context.services()
     (artifact,) = (
         a
