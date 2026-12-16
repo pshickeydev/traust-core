@@ -10,6 +10,7 @@ from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.assessments import test_records as recording
 from tests.v1.rest.conftest import bearer, same_as_in_process
 from tests.v1.rest.ops.conftest import runner
+from tests.v1.services.test_assessment_record import profiled
 from traust_core.v1.context import Context
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentKind, AssessmentRecordResult
@@ -80,9 +81,10 @@ def test_both_assessments_of_one_document_bind_the_same_findings_without_duplica
     )
     # A document-only record is no longer constructible through the record door
     # (secure-code takes its findings in at record since 2026-11-03); this now
-    # asserts the flip's invariant instead: one document recorded as two kinds
-    # binds the same findings through each assessment's own intake, with no
-    # duplication — the fingerprint match never invents a second finding.
+    # asserts the flip's invariant instead: the same findings recorded as two kinds
+    # (each in its own profile's report) bind the same findings through each
+    # assessment's own intake, with no duplication — the fingerprint match never
+    # invents a second finding.
     source = services.assessment.record(
         recording.DOC,
         ref,
@@ -92,7 +94,12 @@ def test_both_assessments_of_one_document_bind_the_same_findings_without_duplica
         provenance,
     )
     services.assessment.record(
-        recording.DOC, ref, AssessmentKind.CONTAINER, "skill:container", "1.2.3", provenance
+        profiled(recording.DOC, AssessmentKind.CONTAINER),
+        ref,
+        AssessmentKind.CONTAINER,
+        "skill:container",
+        "1.2.3",
+        provenance,
     )
     before = recording.rows(context)
     response = client.get(path(source.id), headers=bearer(context))
@@ -103,7 +110,7 @@ def test_both_assessments_of_one_document_bind_the_same_findings_without_duplica
         repository_id = uow.repository_refs.get(ref).repository_id
         findings = uow.findings.list_for_repository(repository_id)
     assert {str(finding.id) for finding in findings} == set(bindings.values())
-    assert len(findings) == 2, "two assessments of one document, still two findings"
+    assert len(findings) == 2, "two assessments of the same findings, still two findings"
     assert recording.rows(context) == before
 
 

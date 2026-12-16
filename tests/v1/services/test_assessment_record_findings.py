@@ -14,9 +14,11 @@ import pytest
 
 from tests.v1.services import test_assessment_record as recording
 from tests.v1.services.test_assessment_record import (
+    CONTAINER_REPORT,
     REPORT,
     checked,
     fixture,
+    profiled,
     provenance,
     record,
 )
@@ -48,16 +50,29 @@ def finding(label: str, path: str, lines: str | None = None, **changes: Any) -> 
     }
 
 
-def report(*findings: dict[str, Any]) -> SecurityAuditArtifact:
-    return SecurityAuditArtifact.from_document(
-        checked({**json.loads(REPORT.payload), "findings": list(findings)})
+def report(
+    *findings: dict[str, Any], kind: AssessmentKind = AssessmentKind.CONTAINER
+) -> SecurityAuditArtifact:
+    """`kind`'s audit stating `findings`; the fixture is a container audit by default."""
+    return profiled(
+        SecurityAuditArtifact.from_document(
+            checked({**json.loads(REPORT.payload), "findings": list(findings)})
+        ),
+        kind,
     )
 
 
-AUDIT = report(
-    finding("WIDGET-1", "Dockerfile", "12-14", category="insecure-workload-config"),
-    finding("WIDGET-2", "usr/lib/widget/plugin.so", severity="low", cwes=["CWE-276", "CWE-732"]),
-)
+def audit(kind: AssessmentKind = AssessmentKind.CONTAINER) -> SecurityAuditArtifact:
+    return report(
+        finding("WIDGET-1", "Dockerfile", "12-14", category="insecure-workload-config"),
+        finding(
+            "WIDGET-2", "usr/lib/widget/plugin.so", severity="low", cwes=["CWE-276", "CWE-732"]
+        ),
+        kind=kind,
+    )
+
+
+AUDIT = audit()
 
 
 def taken(context: Any, assessment: Assessment) -> dict[str, tuple[str, str, int | None]]:
@@ -78,7 +93,7 @@ def taken(context: Any, assessment: Assessment) -> dict[str, tuple[str, str, int
 def test_a_container_or_rpm_audit_takes_its_report_findings_in(
     context: Any, ref: UUID, kind: AssessmentKind
 ) -> None:
-    assessment = record(context, AUDIT, ref, kind)
+    assessment = record(context, audit(kind), ref, kind)
     assert taken(context, assessment) == {
         "WIDGET-1 runs as root": ("high", "Dockerfile", 12),
         "WIDGET-2 runs as root": ("low", "usr/lib/widget/plugin.so", None),
@@ -113,7 +128,10 @@ def test_recording_the_same_run_again_adds_no_finding(context: Any, ref: UUID) -
 def test_the_same_finding_in_a_later_audit_is_the_same_finding(context: Any, ref: UUID) -> None:
     first = record(context, AUDIT, ref, AssessmentKind.CONTAINER)
     later = record(
-        context, report(finding("WIDGET-9", "Dockerfile", "30")), ref, AssessmentKind.RPM
+        context,
+        report(finding("WIDGET-9", "Dockerfile", "30"), kind=AssessmentKind.RPM),
+        ref,
+        AssessmentKind.RPM,
     )
     assert first.id is not None and later.id is not None
     (rerun,) = _occurrences(context, later.id)
@@ -130,7 +148,7 @@ def test_other_report_kinds_record_the_document_only(
 
 
 def test_a_report_with_no_findings_takes_nothing_in(context: Any, ref: UUID) -> None:
-    assessment = record(context, REPORT, ref, AssessmentKind.CONTAINER)
+    assessment = record(context, CONTAINER_REPORT, ref, AssessmentKind.CONTAINER)
     assert assessment.id is not None
     assert _occurrences(context, assessment.id) == []
 

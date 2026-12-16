@@ -78,6 +78,36 @@ def _tag_only(body: dict[str, Any]) -> None:
     body["metadata"]["repository"] = "registry.example.test/widget/widget-operator:v1.2.0"
 
 
+def _code_profile(body: dict[str, Any]) -> None:
+    body["metadata"]["audit_profile"] = "code"
+    body["metadata"]["repository"] = "https://github.com/example/widget-operator"
+
+
+def _no_profile(body: dict[str, Any]) -> None:
+    del body["metadata"]["audit_profile"]
+    body["metadata"]["repository"] = "registry.example.test/widget/widget-operator:v1.2.0"
+
+
+@pytest.mark.parametrize("change", [_code_profile, _no_profile], ids=["code", "absent"])
+def test_a_container_recording_holds_a_container_profile_report(
+    context: Context, ref: UUID, change: Any
+) -> None:
+    doc = container_audit(change)
+    with pytest.raises(ValidationError, match="a container assessment holds a container-profile"):
+        record(context, doc, ref, AssessmentKind.CONTAINER)
+    _nothing_recorded(context, ref, doc)
+
+
+@pytest.mark.parametrize("profile", ["container", "rpm"])
+def test_a_secure_code_recording_never_holds_another_profiles_report(
+    context: Context, ref: UUID, profile: str
+) -> None:
+    doc = container_audit(lambda body: body["metadata"].__setitem__("audit_profile", profile))
+    with pytest.raises(ValidationError, match="a secure_code assessment holds a code-profile"):
+        record(context, doc, ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    _nothing_recorded(context, ref, doc)
+
+
 @pytest.mark.parametrize(
     ("change", "error"),
     [
