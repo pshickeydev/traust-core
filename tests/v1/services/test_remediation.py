@@ -1014,6 +1014,7 @@ def test_prepare_carries_the_latest_validation_and_the_audits_remediation_hint(
         seed.occurrence(scanned, seed.assessment(ref))
         uow.commit()
     raw = json.loads(json.dumps(AUDIT))
+    raw["metadata"]["repository"] = repo.url
     del raw["metadata"]["additional"]  # a legacy, unstamped report: identity is recomputed
     raw["remediation_roadmap"] = [  # recorded canonically, so priorities are the canonical enum
         {**item, "priority": item["priority"].lower()} for item in raw["remediation_roadmap"]

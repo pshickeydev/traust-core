@@ -212,6 +212,19 @@ class HttpsRepoUrl:
         return f"https://{self.host}/{self.path}"
 
 
+def names_other_repository(stated: object, url: str) -> bool:
+    """Whether a stated repository is an https repository whose identity is not `url`'s; an https
+    value that does not parse names another, any other value (absent, a path, prose) names none."""
+    raw = stated.strip() if isinstance(stated, str) else ""
+    if not raw.lower().startswith("https://"):
+        return False
+    try:
+        host = (urlsplit(raw).hostname or "",)
+        return HttpsRepoUrl.parse(raw, host) != HttpsRepoUrl.parse(url, host)
+    except (ValidationError, ValueError):
+        return True
+
+
 @dataclass(frozen=True, slots=True)
 class LocalRepoUrl:
     """A git repository on this machine: an absolute path, cited as `file://…` or a plain path."""

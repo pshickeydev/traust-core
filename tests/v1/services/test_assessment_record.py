@@ -217,8 +217,10 @@ def ledger_writer(context: Context) -> Context:
 def ref(engine: Engine) -> UUID:
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
-        # Onboarded (a default line), so the subject gate admits orders for the repository.
-        saved = seed.repository_ref(seed.repository(), is_default=True)
+        # Onboarded (a default line), so the subject gate admits orders for the repository;
+        # the repository the fixture report names.
+        repository = seed.repository(url=REPOSITORIES[AssessmentKind.SECURE_CODE_CANONICAL])
+        saved = seed.repository_ref(repository, is_default=True)
         uow.commit()
     assert saved.id is not None
     return saved.id
@@ -563,8 +565,16 @@ def test_a_report_published_with_uppercase_priorities_is_recorded_as_published(
     assert held_roadmap_priorities(context, saved) == ["P3"]
 
 
-def authored_report() -> SecurityAuditArtifact:
+def stated_repository(context: Context, ref: UUID) -> str:
+    """The URL a report recorded on `ref` names in `metadata.repository`."""
+    return context.services().portfolio.inventory.resolve(ref)[1].url
+
+
+def authored_report(
+    repository: str = REPOSITORIES[AssessmentKind.SECURE_CODE_CANONICAL],
+) -> SecurityAuditArtifact:
     body = json.loads(fixture("reporting/widget-report.json"))
+    body["metadata"]["repository"] = repository
     body["remediation_roadmap"] = [
         {**item, "priority": "p3", "effort": None} for item in body["remediation_roadmap"]
     ]

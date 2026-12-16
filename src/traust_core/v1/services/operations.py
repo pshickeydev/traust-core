@@ -1233,17 +1233,17 @@ class OpsService:
             self._check_target_binding(order, target)
 
     def _check_target_binding(self, order: RunOrder, target: ComponentTarget | None) -> None:
-        """Bind an assessment recording to the order's server-resolved target (including manifest
-        verification metadata when recorded), never only repository identity."""
+        """Bind an assessment recording to the order's server-resolved target, manifest verification
+        included; a mismatch is the report's content (a payload refusal), never authorization."""
         if order.target_purl is None:
             if target is not None:
-                raise ForbiddenError(
+                raise ValidationError(
                     f"order {order.id}: whole-repository order refuses component report "
                     f"for {target.purl}"
                 )
             return
         if target is None:
-            raise ForbiddenError(
+            raise ValidationError(
                 f"order {order.id}: component target {order.target_purl} required; "
                 "report has no metadata.target"
             )
@@ -1257,7 +1257,7 @@ class OpsService:
             or target.commit.lower() != expected_sha
             or actual_path != expected_path
         ):
-            raise ForbiddenError(
+            raise ValidationError(
                 f"order {order.id}: report target ({actual_purl}, {target.commit}, {actual_path}) "
                 f"does not match leased order target ({expected_purl}, {expected_sha}, "
                 f"{expected_path})"
@@ -1268,7 +1268,7 @@ class OpsService:
             if raw_expected is not None:
                 expected = ComponentTarget.model_validate(raw_expected)
                 if _binding_form(target) != _binding_form(expected):
-                    raise ForbiddenError(
+                    raise ValidationError(
                         f"order {order.id}: report metadata.target does not match server-resolved "
                         "manifest target verification"
                     )

@@ -13,6 +13,7 @@ from traust_core.v1.models.values import (
     LocalRepoUrl,
     RepoPath,
     TimestampError,
+    names_other_repository,
     to_rfc3339,
 )
 
@@ -267,3 +268,37 @@ def test_to_rfc3339_keeps_conforming_timestamps_byte_for_byte_and_pads_bare_date
 def test_to_rfc3339_rejects_what_would_need_an_invented_offset_or_coercion(raw: object) -> None:
     with pytest.raises(TimestampError, match="expected RFC 3339"):
         to_rfc3339(raw)
+
+
+RECORDED = "https://github.com/acme/widget"
+
+
+@pytest.mark.parametrize(
+    ("stated", "other"),
+    [
+        (None, False),
+        ("", False),
+        (7, False),
+        (RECORDED, False),
+        (f"{RECORDED}.git", False),
+        (f"{RECORDED}/", False),
+        ("https://GitHub.com/acme/widget", False),
+        ("  https://github.com/acme/widget  ", False),
+        ("file:///tmp/fixtures/widget", False),
+        ("https://github.com/acme/gadget", True),
+        ("https://gitlab.com/acme/widget", True),
+        ("https://github.com/Acme/Widget", True),
+        ("https://token@github.com/acme/widget", True),
+        ("https://github.com", True),
+        ("https://[github.com/acme/widget", True),
+        ("HTTPS://github.com/acme/gadget", True),
+    ],
+)
+def test_a_stated_repository_names_another_only_by_a_different_https_identity(
+    stated: object, other: bool
+) -> None:
+    assert names_other_repository(stated, RECORDED) is other
+
+
+def test_a_stated_repository_never_names_a_recorded_url_that_does_not_parse() -> None:
+    assert names_other_repository(RECORDED, "file:///tmp/widget")

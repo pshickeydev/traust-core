@@ -443,9 +443,8 @@ RAISED = AUDITED.replace("PR:L", "PR:N")  # 9.1 critical: the crash needs no pri
 
 def audited(context: Context, ref: UUID) -> UUID:
     """The audit finding the crash confirms: the one reported at `AUDITED`."""
-    saved = recording.record(
-        context, recording.authored_report(), ref, AssessmentKind.SECURE_CODE_CANONICAL
-    )
+    doc = recording.authored_report(recording.stated_repository(context, ref))
+    saved = recording.record(context, doc, ref, AssessmentKind.SECURE_CODE_CANONICAL)
     with SqlTraustUnitOfWork(context.database) as uow:
         [found] = [
             o.finding_id

@@ -30,7 +30,10 @@ from traust_core.v1.models.component_target import (
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.operations import (
     AssetName,
+    JobResult,
+    OrderReason,
     OrderRequest,
+    OrderState,
     RecordingStartScope,
     WorkerId,
 )
@@ -367,8 +370,8 @@ def test_lease_rejects_valid_sibling_b_report_on_sibling_a_order(
         timedelta(minutes=30),
     )
 
-    # 1. Valid sibling B report submitted against sibling A's leased order -> ForbiddenError.
-    with pytest.raises(ForbiddenError, match="does not match leased order target"):
+    # 1. Valid sibling B report submitted against sibling A's leased order -> payload refusal.
+    with pytest.raises(ValidationError, match="does not match leased order target"):
         assessments.record_secure_code(
             _report_doc(repo_url=pi.repo_url, commit=pi.commit, target=target_b),
             ref.id,
@@ -380,7 +383,7 @@ def test_lease_rejects_valid_sibling_b_report_on_sibling_a_order(
         )
 
     # 2. Valid whole-repo report (no metadata.target) submitted against component order -> refused.
-    with pytest.raises(ForbiddenError, match=r"has no metadata\.target"):
+    with pytest.raises(ValidationError, match=r"has no metadata\.target"):
         assessments.record_secure_code(
             _report_doc(repo_url=pi.repo_url, commit=pi.commit, target=None),
             ref.id,
@@ -393,7 +396,7 @@ def test_lease_rejects_valid_sibling_b_report_on_sibling_a_order(
 
     # 3. Wrong module_path with same PURL and SHA -> refused.
     tampered_path = target_a.model_copy(update={"module_path": "packages/coding-agent"})
-    with pytest.raises(ForbiddenError, match="does not match leased order target"):
+    with pytest.raises(ValidationError, match="does not match leased order target"):
         assessments.record_secure_code(
             _report_doc(repo_url=pi.repo_url, commit=pi.commit, target=tampered_path),
             ref.id,
@@ -406,7 +409,7 @@ def test_lease_rejects_valid_sibling_b_report_on_sibling_a_order(
 
     # 3b. Direct AssessmentService.record(..., run_order_id=order_a.id) also enforces target
     # binding under OpsService.bound, preventing sibling-B swap through the CLI record door.
-    with pytest.raises(ForbiddenError, match="does not match leased order target"):
+    with pytest.raises(ValidationError, match="does not match leased order target"):
         assessments.record(
             _report_doc(repo_url=pi.repo_url, commit=pi.commit, target=target_b),
             ref.id,
@@ -428,7 +431,7 @@ def test_lease_rejects_valid_sibling_b_report_on_sibling_a_order(
         WorkerId(runner.ref),
         timedelta(minutes=30),
     )
-    with pytest.raises(ForbiddenError, match="whole-repository order refuses component report"):
+    with pytest.raises(ValidationError, match="whole-repository order refuses component report"):
         assessments.record_secure_code(
             _report_doc(repo_url=pi.repo_url, commit=pi.commit, target=target_a),
             ref.id,
@@ -438,6 +441,130 @@ def test_lease_rejects_valid_sibling_b_report_on_sibling_a_order(
             principal=runner,
             lease_generation=whole_order.lease_generation,
         )
+
+
+def _pi_order(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, *, component: bool
+) -> tuple[AssessmentService, OpsService, Principal, Any, Any, ComponentTarget, Any]:
+    pi = build_pi_fixture(tmp_path)
+    repo = seed.repository(url=pi.repo_url)
+    ref = seed.repository_ref(repository_id=repo.id, name="v1.6.0", kind="tag", sha=pi.commit)
+    assessments, ops, runner = _stack(uow, repo.id, pi.repo_url, pi.path)
+    target = ComponentTargetResolver(GitCheckout(ProcessRunner(allowed=("git",)))).resolve(
+        ComponentTargetRequest(
+            purl="pkg:npm/%40earendil-works/pi-ai@1.6.0", repository=pi.repo_url, commit=pi.commit
+        ),
+        pi.path,
+    )
+    bound = (
+        {
+            "target_purl": target.purl,
+            "target_sha": target.commit,
+            "target_module_path": target.module_path,
+        }
+        if component
+        else {}
+    )
+    order = ops.start(
+        OrderRequest(asset=AssetName("sci_scan"), priority=1, repository_id=repo.id, **bound),
+        runner,
+        WorkerId(runner.ref),
+        timedelta(minutes=30),
+    )
+    return assessments, ops, runner, pi, ref, target, order
+
+
+def _record(
+    assessments: AssessmentService,
+    doc: SecurityAuditArtifact,
+    ref: Any,
+    order: Any,
+    principal: Principal,
+) -> Any:
+    return assessments.record_secure_code(
+        doc,
+        ref.id,
+        "1.0.0",
+        Provenance(run_id=order.id, source=SourceType.VULN_SCAN_REPORT, occurred_at=T0),
+        run_order_id=order.id,
+        lease_generation=order.lease_generation,
+        principal=principal,
+    )
+
+
+def test_an_altered_component_target_is_a_payload_refusal_the_runner_closes_failed(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """A report whose target differs from the order's is the runner's bad output (422, the
+    SDK's session-output-invalid), never an authorization refusal that leaves the order leased
+    until its lease expires; the wrong lease holder stays a 403."""
+    assessments, ops, runner, pi, ref, target, order = _pi_order(
+        uow, seed, tmp_path, component=True
+    )
+    altered = target.model_copy(update={"module_path": "packages/coding-agent"})
+    with pytest.raises(ValidationError, match="does not match leased order target"):
+        _record(
+            assessments,
+            _report_doc(repo_url=pi.repo_url, commit=pi.commit, target=altered),
+            ref,
+            order,
+            runner,
+        )
+    stranger = Principal(
+        identity="other-worker", display="Other", kind=ActorKind.MACHINE, verified_by="oidc"
+    )
+    with pytest.raises(ForbiddenError, match="belongs to another runner"):
+        _record(
+            assessments,
+            _report_doc(repo_url=pi.repo_url, commit=pi.commit, target=target),
+            ref,
+            order,
+            stranger,
+        )
+    assert assessments.list_for_order(order.id) == []
+    assert ops.get(order.id).state == OrderState.LEASED
+
+    closed = ops.complete(
+        order.id,
+        WorkerId(runner.ref),
+        JobResult.failed(OrderReason("session-output-invalid")),
+        lease_generation=order.lease_generation,
+    )
+    assert closed.state == OrderState.FAILED
+    assert closed.reason == "session-output-invalid"
+
+
+def test_a_report_naming_another_repository_is_refused_on_both_record_doors(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    assessments, _, runner, pi, ref, _, order = _pi_order(uow, seed, tmp_path, component=False)
+    other = _report_doc(
+        repo_url="https://github.com/example-pi/other", commit=pi.commit, target=None
+    )
+    with pytest.raises(ValidationError, match=r"metadata\.repository does not name"):
+        _record(assessments, other, ref, order, runner)
+    with pytest.raises(ValidationError, match=r"metadata\.repository does not name"):
+        assessments.record(
+            other,
+            ref.id,
+            AssessmentKind.SECURE_CODE_CANONICAL,
+            "skill:secure-code-audit",
+            "1.0.0",
+            Provenance(run_id=order.id, source=SourceType.VULN_SCAN_REPORT, occurred_at=T0),
+            run_order_id=order.id,
+            worker=order.lease_holder,
+            lease_generation=order.lease_generation,
+        )
+    assert assessments.list_for_order(order.id) == []
+
+    recorded = _record(
+        assessments,
+        _report_doc(repo_url=f"{pi.repo_url}.git", commit=pi.commit, target=None),
+        ref,
+        order,
+        runner,
+    )
+    assert [a.id for a in assessments.list_for_order(order.id)] == [recorded.assessment_id]
 
 
 def test_tenant_cache_three_location_report_and_langchain_resolution(
