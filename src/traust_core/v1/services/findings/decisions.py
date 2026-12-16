@@ -112,6 +112,7 @@ from traust_core.v1.services.validation import (
 
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.findings.intake import FindingIntake
     from traust_core.v1.services.operations import OpsService
 
 
@@ -158,9 +159,11 @@ class FindingDecisions:
         hosts: Collection[str] = DEFAULT_FORGE_HOSTS,
         recording: OpsService | None = None,
         cvss: AdvisoryCvssReader | None = None,
+        intake: FindingIntake | None = None,
     ) -> None:
         self._uow = uow
         self._cvss = cvss
+        self._intake = intake  # binds an audit source row to its finding (`_audit_row_findings`)
         self._inventory = Inventory(uow)
         self._log = AssessmentLog(uow)
         self._records = FindingRecords(uow)
@@ -1293,6 +1296,11 @@ class FindingDecisions:
             by_label = {row.id: row for row in labels}
             if len(by_label) != len(labels):
                 raise ValidationError("validation source artifact has ambiguous finding labels")
+            row_bound = (
+                self._audit_row_findings(source, document)
+                if report.kind == "security-audit"
+                else None
+            )
             membership = {
                 occurrence.finding_id
                 for occurrence in uow.occurrences.list_for_assessment(source.id)
@@ -1326,9 +1334,22 @@ class FindingDecisions:
                     )
                 ):
                     raise ValidationError("validation finding fingerprint disagrees with source")
+                if row_bound is not None and row_bound.get(binding_finding.source_id) != finding.id:
+                    raise ValidationError(
+                        "validation finding is not the finding core bound to its source row"
+                    )
                 findings[finding.id] = finding
             sources.append((binding, source))
         return sources, findings
+
+    def _audit_row_findings(
+        self, source: Assessment, document: ReportArtifact
+    ) -> dict[str, UUID | None]:
+        """Each audit row's finding as core's intake binds it: a report need state no stamp."""
+        if self._intake is None:
+            raise ConfigError("validating an audit source needs finding intake (Context wires it)")
+        rows = self._intake.row_findings(source, document)
+        return {row.id: finding_id for row, finding_id in zip(document.findings, rows, strict=True)}
 
     def _validation_assessment(
         self,
