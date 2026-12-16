@@ -1440,6 +1440,11 @@ class FindingDecisions:
             by_label = {row.id: row for row in labels}
             if len(by_label) != len(labels):
                 raise ValidationError("validation source artifact has ambiguous finding labels")
+            row_bound = (
+                self._audit_row_findings(source, document, artifact.id)
+                if report.kind == "security-audit"
+                else None
+            )
             membership = {
                 occurrence.finding_id
                 for occurrence in uow.occurrences.list_for_assessment(source.id)
@@ -1473,9 +1478,24 @@ class FindingDecisions:
                     )
                 ):
                     raise ValidationError("validation finding fingerprint disagrees with source")
+                if row_bound is not None and row_bound.get(binding_finding.source_id) != finding.id:
+                    raise ValidationError(
+                        "validation finding is not the finding core bound to its source row"
+                    )
                 findings[finding.id] = finding
             sources.append((binding, source))
         return sources, findings
+
+    def _audit_row_findings(
+        self, source: Assessment, document: ReportArtifact, artifact_id: UUID
+    ) -> dict[str, UUID | None]:
+        """Each audit row's finding as core's intake binds it: a report need state no stamp."""
+        if self._intake is None:
+            raise ConfigError("validating an audit source needs finding intake (Context wires it)")
+        rows = self._intake.row_findings(
+            source, document, artifact_id=artifact_id, advisories=self._advisories
+        )
+        return {row.id: finding_id for row, finding_id in zip(document.findings, rows, strict=True)}
 
     def _validation_assessment(
         self,
