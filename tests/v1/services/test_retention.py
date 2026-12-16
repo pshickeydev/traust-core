@@ -37,7 +37,7 @@ from traust_core.v1.errors import (
     ValidationError,
 )
 from traust_core.v1.models.analysis_results import ResultKind
-from traust_core.v1.models.artifacts import TriageArtifact
+from traust_core.v1.models.artifacts import SecurityAuditArtifact, TriageArtifact
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.providers.clock import FixedClock
@@ -51,9 +51,11 @@ from traust_core.v1.repositories.objects.s3 import S3ObjectStore
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectRef, ObjectStore
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
+    AssessmentLog,
     Companion,
     PublishSpec,
     PublishSpecs,
+    staged_key,
 )
 from traust_core.v1.services.retention import (
     _CURSOR,
@@ -1096,6 +1098,61 @@ def test_a_rolled_back_publication_is_what_the_orphan_pass_counts(
     found = _bound(uow, seed, store).sweep()
 
     assert found.orphaned == 1 and store.exists(written.key)
+
+
+def _audit_publisher(uow: SqlTraustUnitOfWork, store: ObjectStore) -> ArtifactPublisher:
+    """The security audit spec as Core registers it: the Markdown rendered beside the JSON."""
+    rendered = Companion(ResultKind.SECURITY_AUDIT_MD, lambda doc: b"# audit\n")
+    spec = PublishSpec(SecurityAuditArtifact, companions=(rendered,))
+    return ArtifactPublisher(PublishSpecs(spec), store, uow)
+
+
+def _audit() -> SecurityAuditArtifact:
+    from tests.v1.services.test_assessment_record_findings import finding, report
+
+    return report(finding("AUDIT-1", "src/auth.py", "14"))
+
+
+def test_a_rolled_back_audit_recordings_markdown_is_counted(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """A recorded audit's Markdown gets a row of its own (beside the JSON), so Markdown bytes
+    no row names (a recording that rolled back after staging) are an orphan too."""
+    store = LocalObjectStore(tmp_path)
+    staged = _audit_publisher(uow, store).stage(_audit())
+    markdown = next(o.key for o in staged.objects if str(o.key).endswith("-security-audit.md"))
+    for written in staged.objects:
+        _age(tmp_path, written.key, OLD)
+
+    found = _bound(uow, seed, store).sweep()
+
+    assert staged_key(str(markdown))
+    assert (found.listed, found.orphaned) == (2, 2)  # the JSON and its Markdown
+
+
+def test_a_recorded_audits_markdown_row_names_its_bytes(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    publisher = _audit_publisher(uow, store)
+    audit = _audit()
+    staged = publisher.stage(audit)
+    published = publisher.publish_staged(staged)
+    AssessmentLog(uow).add(
+        seed.new_assessment(),
+        published.artifact_id,
+        sha256_hex(audit.payload),
+        document=staged.artifact,
+        companions=staged.companions,
+    )
+    for written in staged.objects:
+        _age(tmp_path, written.key, OLD)
+    markdown = next(o.key for o in staged.objects if str(o.key).endswith("-security-audit.md"))
+
+    found = _bound(uow, seed, store).sweep()
+
+    assert staged_key(str(markdown))
+    assert (found.listed, found.orphaned, found.young) == (2, 0, 0)
 
 
 def test_a_renderer_never_writes_a_recorded_companions_kind() -> None:

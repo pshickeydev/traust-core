@@ -84,11 +84,14 @@ class JsonInput:
 
 
 # Producer companions `record_companion` gives a row of their own, under
-# `artifacts/<schema>/<digest>-<kind>`; rendered companions have none, so never use these kinds.
+# `artifacts/<schema>/<digest>-<kind>`; a renderer never uses these kinds.
 RECORDED_COMPANIONS = frozenset({ResultKind.REMEDIATION_PATCH})
+# Rendered companions a recording holds as rows of their own (`AssessmentLog.add`): a recorded
+# security audit's Markdown, staged beside its JSON. Other rendered companions get no row.
+RECORDED_RENDERINGS = frozenset({ResultKind.SECURITY_AUDIT_MD})
 _STAGED = re.compile(
     r"[0-9a-f]{64}(\.json|-("
-    + "|".join(sorted(re.escape(k.value) for k in RECORDED_COMPANIONS))
+    + "|".join(sorted(re.escape(k.value) for k in RECORDED_COMPANIONS | RECORDED_RENDERINGS))
     + "))"
 )
 
@@ -168,8 +171,9 @@ def _record_artifact_with_status(
 
 
 def staged_key(uri: str) -> bool:
-    """`artifacts/<schema>/<digest>.json` or a recorded companion beside it: the keys staging
-    writes before a transaction names them."""
+    """`artifacts/<schema>/<digest>.json`, or a recorded companion or recorded rendering (a
+    security audit's Markdown) beside it: the keys staging writes before a transaction names
+    them with rows."""
     parts = uri.split("/")
     return len(parts) == 3 and parts[0] == "artifacts" and _STAGED.fullmatch(parts[2]) is not None
 
