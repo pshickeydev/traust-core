@@ -136,6 +136,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# The kinds whose report Core's report checks (`ReportingService.check`) gate before recording.
+_CHECKED_REPORTS = frozenset({AssessmentKind.SECURE_CODE_CANONICAL, AssessmentKind.RPM})
+
 AUDIT_LINT = Lint(
     {
         CloudConfigAuditArtifact: [CloudConfigCitations()],
@@ -920,7 +923,7 @@ class AssessmentService:
         if schema == ThreatModelArtifact.schema:
             contracts.validate_json("threat-model#/$defs/canonical_write", written.payload)
         elif schema == ReportArtifact.schema:
-            if kind == AssessmentKind.SECURE_CODE_CANONICAL:
+            if kind in _CHECKED_REPORTS:
                 self._check_report(written)
             for source in (doc,) if written is doc else (doc, written):
                 document = contracts.validate_json(schema, source.payload)

@@ -708,3 +708,19 @@ def test_a_valid_report_round_trips_through_json(
     path = tmp_path / "report.json"
     path.write_text(json.dumps(valid_report(), indent=2), encoding="utf-8")
     assert reporting.validate_reports(path)[0].passed
+
+
+@pytest.mark.parametrize(
+    ("repository", "error"),
+    [
+        ("https://git.example.test/rpms/widget", None),
+        ("https://git.example.test/centos-stream/rpms/widget", None),
+        ("registry.example.test/widget@sha256:" + "0" * 64, "does not look like a"),
+        ("widget", "does not look like a"),
+    ],
+)
+def test_an_rpm_audits_repository_is_its_dist_git_url(repository: str, error: str | None) -> None:
+    result = ReportValidation("<test>")
+    meta = {"audit_profile": "rpm", "repository": repository}
+    check_metadata_repository({"metadata": meta}, result)
+    assert [error in e for e in result.errors] == ([True] if error else [])

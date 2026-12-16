@@ -1072,7 +1072,9 @@ and, before staging anything, the report checks `reporting validate` runs
 (`ReportingService.check`: the same contract and content checks, not the strict warnings);
 a report they find errors in is refused (422, every error in the detail) with nothing
 written, and warnings never refuse. Every secure-code recording runs them (`record` with
-kind `secure_code` too), so Core is the one validator. It then shares assessment/artifact
+kind `secure_code` too), and so does every `rpm` recording through `record` (an RPM audit's
+`metadata.repository` is its dist-git URL, the repository-URL rule), so Core is the one
+validator. It then shares assessment/artifact
 recording and existing
 `FindingCandidate.of_report` → `FindingIntake.accept`. The owner fixes kind to
 `secure_code` and assessor to `skill:secure-code-audit`; no report-authored validity
