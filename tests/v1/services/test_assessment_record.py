@@ -45,6 +45,7 @@ from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
     ASSESSMENT_DEGRADED,
     RECORDED_SCHEMAS,
+    REPORT_PROFILES,
     Assessment,
     AssessmentKind,
 )
@@ -117,6 +118,32 @@ def checked(body: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
+IMAGE_DIGEST = "0123456789abcdef" * 4
+REPOSITORIES = {
+    AssessmentKind.SECURE_CODE_CANONICAL: "https://github.com/example/widget",
+    AssessmentKind.CONTAINER: f"registry.example.test/widget/widget-operator@sha256:{IMAGE_DIGEST}",
+    AssessmentKind.RPM: "https://git.example.test/rpms/widget",
+}
+
+
+def profiled(doc: ReportArtifact, kind: AssessmentKind) -> ReportArtifact:
+    """`doc` as `kind`'s skill writes it (`REPORT_PROFILES`): its profile and repository, and
+    for a container audit its image digest as the commit and no git ref; other kinds as is."""
+    if kind not in REPORT_PROFILES:
+        return doc
+    body = json.loads(doc.payload)
+    metadata = {
+        **body["metadata"],
+        "audit_profile": str(REPORT_PROFILES[kind]),
+        "repository": REPOSITORIES[kind],
+    }
+    if kind == AssessmentKind.CONTAINER:
+        metadata = {k: v for k, v in metadata.items() if k not in ("ref", "ref_kind")}
+        metadata["commit"] = IMAGE_DIGEST
+    body["metadata"] = metadata
+    return type(doc).from_document(body)
+
+
 ISOLATION = IsolationReviewArtifact.parse(fixture("assessments/widget-isolation-review.json"))
 _report_body = json.loads(fixture("assessments/widget-audit-report.json"))
 REPORT = ReportArtifact.from_document(
@@ -130,6 +157,7 @@ REPORT = ReportArtifact.from_document(
         }
     )
 )
+CONTAINER_REPORT = profiled(REPORT, AssessmentKind.CONTAINER)
 PROFILE = PrivProfileArtifact.parse(fixture("assessments/widget-operator-priv-profile.json"))
 _threat_body = json.loads(fixture("assessments/widget-threat-model.json"))
 THREATS = ThreatModelArtifact.from_document(
@@ -141,8 +169,8 @@ THREATS = ThreatModelArtifact.from_document(
 
 RECORDABLE: list[tuple[AssessmentKind, ArtifactDocument]] = [
     (AssessmentKind.SECURE_CODE_CANONICAL, SecurityAuditArtifact.parse(REPORT.payload)),
-    (AssessmentKind.CONTAINER, REPORT),
-    (AssessmentKind.RPM, SecurityAuditArtifact.parse(REPORT.payload)),
+    (AssessmentKind.CONTAINER, CONTAINER_REPORT),
+    (AssessmentKind.RPM, profiled(SecurityAuditArtifact.parse(REPORT.payload), AssessmentKind.RPM)),
     (AssessmentKind.BENCHMARK_AUDIT, SecurityAuditArtifact.parse(REPORT.payload)),
     (
         AssessmentKind.VULN_SCAN_CANONICAL,
@@ -289,14 +317,14 @@ def test_the_same_document_from_a_later_run_is_a_new_assessment(
 def test_one_report_recorded_as_two_kinds_is_two_assessments_over_one_published_copy(
     context: Context, ref: UUID
 ) -> None:
-    container = record(context, REPORT, ref, AssessmentKind.CONTAINER)
-    rpm = record(context, REPORT, ref, AssessmentKind.RPM)
+    container = record(context, CONTAINER_REPORT, ref, AssessmentKind.CONTAINER)
+    benchmark = record(context, CONTAINER_REPORT, ref, AssessmentKind.BENCHMARK_AUDIT)
 
-    assert container.id != rpm.id
+    assert container.id != benchmark.id
     with SqlTraustUnitOfWork(context.database) as uow:
         uris = {
             row.uri
-            for a in (container, rpm)
+            for a in (container, benchmark)
             for row in uow.artifacts.list_for_assessment(a.id)  # type: ignore[arg-type]
         }
     assert len(uris) == 1
@@ -511,7 +539,7 @@ def held_roadmap_priorities(context: Context, saved: Assessment) -> list[str]:
 
 
 def _uppercase_priorities() -> ReportArtifact:
-    body = json.loads(REPORT.payload)
+    body = json.loads(CONTAINER_REPORT.payload)
     body["remediation_roadmap"] = [{**i, "priority": "P3"} for i in body["remediation_roadmap"]]
     return ReportArtifact.from_document(body)
 
@@ -554,7 +582,7 @@ def test_report_validity_is_preserved_without_inferring_a_finding_decision(
         finding.pop("disposition", None)
         if validity is not None:
             finding["validation_status"] = validity
-    doc = SecurityAuditArtifact.from_document(body)
+    doc = profiled(SecurityAuditArtifact.from_document(body), kind)
 
     saved = record(context, doc, ref, kind)
 
@@ -691,7 +719,7 @@ def test_authored_finding_kinds_survive_intake_without_creating_decisions(
     body = json.loads(authored_report().payload)
     body["findings"][0]["kind"] = "weakness"
     body["findings"][1]["kind"] = "vulnerability"
-    doc = SecurityAuditArtifact.from_document(body)
+    doc = profiled(SecurityAuditArtifact.from_document(body), kind)
 
     saved = record(context, doc, ref, kind)
 
@@ -780,11 +808,8 @@ def test_a_clean_secure_code_report_records(context: Context, ref: UUID) -> None
     assert record(context, clean, ref, AssessmentKind.SECURE_CODE_CANONICAL).id is not None
 
 
-@pytest.mark.parametrize("kind", [AssessmentKind.CONTAINER, AssessmentKind.RPM])
-def test_only_secure_code_recordings_run_the_report_checks(
-    context: Context, ref: UUID, kind: AssessmentKind
-) -> None:
-    assert record(context, _duplicated(), ref, kind).id is not None
+def test_rpm_recordings_do_not_run_the_report_checks(context: Context, ref: UUID) -> None:
+    assert record(context, _duplicated(), ref, AssessmentKind.RPM).id is not None
 
 
 def test_recording_a_secure_code_report_needs_the_report_checks(
@@ -968,7 +993,7 @@ def test_an_assessment_recorded_for_a_leased_order_is_that_orders_result(
 ) -> None:
     run = order(context, ref)
     saved = context.services().assessment.record(
-        REPORT,
+        CONTAINER_REPORT,
         ref,
         AssessmentKind.CONTAINER,
         "skill:test",
@@ -979,7 +1004,7 @@ def test_an_assessment_recorded_for_a_leased_order_is_that_orders_result(
         lease_generation=run.lease_generation,
     )
     with pytest.raises(ConflictError, match=f"belongs to order {run.id}"):
-        record(context, REPORT, ref, AssessmentKind.CONTAINER)
+        record(context, CONTAINER_REPORT, ref, AssessmentKind.CONTAINER)
     assert saved.run_order_id == run.id
     assert [a.id for a in context.services().assessment.list_for_order(run.id)] == [saved.id]
 

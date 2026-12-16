@@ -21,8 +21,9 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer
 from tests.v1.rest.ops.conftest import runner
+from tests.v1.services import test_assessment_record_findings as reports
 from tests.v1.services.test_assessment_record import REPORT_CHECKS, WHEN
-from tests.v1.services.test_assessment_record_findings import finding, report
+from tests.v1.services.test_assessment_record_findings import finding
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.config import RecordingConfig
 from traust_core.v1.errors import ConfigError, ValidationError
@@ -56,6 +57,13 @@ from traust_core.v1.services.reporting import RenderFormat, ReportingService
 from traust_core.v1.services.reporting.report_markdown import render_report
 
 URL = "/v1/assessment-records"
+
+
+def report(*findings: dict[str, Any]) -> SecurityAuditArtifact:
+    """A secure-code audit stating `findings`: the door this module drives."""
+    return reports.report(*findings, kind=AssessmentKind.SECURE_CODE_CANONICAL)
+
+
 DOC = report(
     finding("AUDIT-1", "src/auth.py", "14-19", kind="weakness", validation_status="confirmed"),
     finding("AUDIT-2", "src/token.py", "40", kind="weakness", cwes=["CWE-287"]),

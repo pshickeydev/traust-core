@@ -39,6 +39,7 @@ from traust_core.v1.models.assessment import (
     ASSESSMENT_DEGRADED,
     REBASELINED_KINDS,
     RECORDED_SCHEMAS,
+    REPORT_PROFILES,
     REPORTED_FINDINGS,
     Artifact,
     Assessment,
@@ -135,6 +136,9 @@ if TYPE_CHECKING:
     from traust_core.v1.services.reporting import ReportingService
 
 log = logging.getLogger(__name__)
+
+# The kinds whose report Core's report checks (`ReportingService.check`) gate before recording.
+_CHECKED_REPORTS = frozenset({AssessmentKind.SECURE_CODE_CANONICAL, AssessmentKind.CONTAINER})
 
 AUDIT_LINT = Lint(
     {
@@ -920,8 +924,8 @@ class AssessmentService:
         if schema == ThreatModelArtifact.schema:
             contracts.validate_json("threat-model#/$defs/canonical_write", written.payload)
         elif schema == ReportArtifact.schema:
-            if kind == AssessmentKind.SECURE_CODE_CANONICAL:
-                self._check_report(written)
+            if kind in _CHECKED_REPORTS:
+                self._check_report(written, kind)
             for source in (doc,) if written is doc else (doc, written):
                 document = contracts.validate_json(schema, source.payload)
                 for finding in document["findings"]:
@@ -941,11 +945,18 @@ class AssessmentService:
             raise ConfigError("recording needs assessment and publisher to share a unit of work")
         return written, self._publisher.stage(written)
 
-    def _check_report(self, doc: AssessmentArtifact) -> None:
-        """Refuse, before anything is staged, a report failing the checks `reporting validate`
-        runs; warnings don't refuse it."""
+    def _check_report(self, doc: AssessmentArtifact, kind: AssessmentKind) -> None:
+        """Refuse, before anything is staged, a report of another kind's profile (the checks
+        read the profile) or failing the checks `reporting validate` runs; warnings don't."""
         if self._reporting is None:
             raise ConfigError(f"recording {doc.name} needs Core's report checks (reporting)")
+        profile, stated = REPORT_PROFILES[kind], doc.metadata.audit_profile
+        unstated_code = stated is None and kind == AssessmentKind.SECURE_CODE_CANONICAL
+        if stated != profile and not unstated_code:
+            raise ValidationError(
+                f"a {kind} assessment holds a {profile}-profile report "
+                f"(metadata.audit_profile {str(profile)!r}), not {stated!r}"
+            )
         checked = self._reporting.check(doc)
         if checked.errors:
             raise ValidationError(

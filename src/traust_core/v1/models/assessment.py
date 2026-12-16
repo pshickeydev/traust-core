@@ -26,6 +26,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.vocabulary import (
     AssessmentKind,
+    AuditProfile,
     ChainSeverity,
     EntryPointKind,
     InterfaceComplexity,
@@ -82,6 +83,13 @@ REPORTED_FINDINGS: dict[AssessmentKind, Callable[[Any, UUID], list[FindingCandid
     AssessmentKind.RPM: lambda doc, r: FindingCandidate.of_report(doc.findings, r),
     AssessmentKind.VULN_SCAN_CANONICAL: lambda doc, r: FindingCandidate.of_scan(doc.findings, r),
     AssessmentKind.FUZZ: lambda doc, r: FindingCandidate.of_fuzz(doc.crashers, r),
+}
+# The report profile (`metadata.audit_profile`) each audit skill's kind writes; a secure-code
+# report may leave it out, since the contract defaults nothing and older writers omit it.
+REPORT_PROFILES: dict[AssessmentKind, AuditProfile] = {
+    AssessmentKind.SECURE_CODE_CANONICAL: AuditProfile.CODE,
+    AssessmentKind.CONTAINER: AuditProfile.CONTAINER,
+    AssessmentKind.RPM: AuditProfile.RPM,
 }
 # Audit kinds whose findings a re-audit may name differently (an LLM's locations drift): a
 # candidate that reports a recorded finding under another identity waits for a person's
