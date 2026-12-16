@@ -20,7 +20,7 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer
 from tests.v1.rest.ops.conftest import runner
-from tests.v1.services.test_assessment_record import WHEN
+from tests.v1.services.test_assessment_record import REPORT_CHECKS, WHEN
 from tests.v1.services.test_assessment_record_findings import finding, report
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.config import RecordingConfig
@@ -274,6 +274,48 @@ def test_new_authored_recording_requires_canonical_report_and_existing_intake_ch
     response = client.post(URL, json=request, headers=runner(context))
     assert response.status_code == 422, response.text
     assert rows(context) == before
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("duplicate", "Duplicate finding ID: AUDIT-1"),
+        ("summary", "findings_summary[high]: count is 1, but 2 finding(s) have severity 'high'"),
+        ("roadmap", "remediation_roadmap references unknown finding ID: GHOST-1"),
+        ("repo-root-dependency", "findings[0] (AUDIT-1): refusing to fingerprint"),
+    ],
+)
+def test_recording_refuses_a_report_failing_cores_report_checks_and_writes_nothing(
+    context: Context, client: TestClient, ref: UUID, fault: str, message: str
+) -> None:
+    document = json.loads(DOC.payload)
+    if fault == "duplicate":
+        document["findings"][1]["id"] = "AUDIT-1"
+    elif fault == "repo-root-dependency":  # an advisory Core doesn't keep: intake keys the path
+        document["metadata"]["date"] = "2026-12-15"
+        document["findings"][0]["locations"] = [{"path": "."}]
+        document["findings"][0]["dependency"] = {"advisory": "GHSA-0000-0000-0000", "module": "m"}
+    elif fault == "summary":
+        [high] = [row for row in document["findings_summary"] if row["severity"] == "high"]
+        high["count"] = 1
+    else:
+        document["remediation_roadmap"][0]["addresses"].append("GHOST-1")
+    request = body(context, ref, SecurityAuditArtifact.from_document(document))
+    before, objects = rows(context), tuple(context.object_store.list())
+    response = client.post(URL, json=request, headers=runner(context))
+    assert response.status_code == 422, response.text
+    assert message in response.json()["detail"]
+    assert rows(context) == before
+    assert tuple(context.object_store.list()) == objects
+
+
+def test_a_report_the_checks_only_warn_about_records(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    checked = REPORT_CHECKS.check(DOC)
+    assert checked.errors == [] and checked.warnings  # its labels aren't canonical finding IDs
+    response = client.post(URL, json=body(context, ref), headers=runner(context))
+    assert response.status_code == 200, response.text
 
 
 def test_schema_permitted_priority_keeps_original_bytes_in_explicit_authored_recording(

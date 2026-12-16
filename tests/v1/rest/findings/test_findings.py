@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer, same_as_in_process
 from tests.v1.rest.findings.conftest import ANALYST
+from tests.v1.services.test_assessment_record import checked
 from traust_core.v1.context import Context
 from traust_core.v1.models.artifacts import ReportArtifact
 from traust_core.v1.models.assessment import AssessmentKind
@@ -338,7 +339,7 @@ def test_a_finding_recorded_from_a_report_carries_its_prose(
     ]
     rows = [{k: v for k, v in f.items() if k != "fingerprint"} for f in raw["findings"]]
     rows[0]["evidence"] = [{"code": 'q := "SELECT * FROM t WHERE id = " + id', "language": "go"}]
-    doc = ReportArtifact.parse(json.dumps({**raw, "findings": rows}).encode())
+    doc = ReportArtifact.from_document(checked({**raw, "findings": rows}))
     audit = services.assessment.record(
         doc,
         ref.id,

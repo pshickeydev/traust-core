@@ -176,6 +176,19 @@ def test_cross_check_violations(change: Callable[[Doc], Any], expected: str) -> 
     assert any(expected in e for e in result.errors), result.errors
 
 
+def test_a_clean_reports_required_roadmap_item_addresses_no_finding() -> None:
+    report = valid_report()
+    report["findings"] = []
+    report["findings_summary"] = [
+        {**row, "count": 0, "finding_ids": []} for row in report["findings_summary"]
+    ]
+    report["executive_summary"]["severity_counts"] = dict.fromkeys(
+        report["executive_summary"]["severity_counts"], 0
+    )
+    report["remediation_roadmap"] = [{**report["remediation_roadmap"][0], "addresses": ["hygiene"]}]
+    assert _cross(report).errors == []
+
+
 def test_peach_review_findings_must_agree_with_applicability() -> None:
     report = _mutated(
         valid_report,

@@ -1254,6 +1254,7 @@ class Context:
             rating=rating,
             recording=ops,
             advisories=StoredAdvisories(uow),
+            reporting=self.reporting,
         )
         portfolio = PortfolioService(
             uow,
