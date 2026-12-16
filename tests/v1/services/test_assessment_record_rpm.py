@@ -4,6 +4,7 @@ they find errors in is refused with nothing written."""
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
@@ -22,9 +23,10 @@ from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
 DIST_GIT = "https://git.example.test/rpms/widget"
+Change = Callable[[dict[str, Any]], None]
 
 
-def rpm_audit(change: Any = None) -> SecurityAuditArtifact:
+def rpm_audit(change: Change | None = None) -> SecurityAuditArtifact:
     """`authored_report` as the RPM skill writes it: the dist-git URL, the audited stream, the
     packaging taxonomy and a coverage record for every review surface."""
     body = json.loads(authored_report().payload)
@@ -86,7 +88,7 @@ def _no_profile(body: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("change", [_code_profile, _no_profile], ids=["code", "absent"])
 def test_an_rpm_recording_holds_an_rpm_profile_report(
-    context: Context, ref: UUID, change: Any
+    context: Context, ref: UUID, change: Change
 ) -> None:
     doc = rpm_audit(change)
     with pytest.raises(ValidationError, match="a rpm assessment holds a rpm-profile"):
@@ -114,7 +116,7 @@ def test_a_secure_code_recording_never_holds_an_rpm_profile_report(
     ids=["duplicate-id", "bad-count", "image-reference", "no-review-surfaces"],
 )
 def test_an_rpm_audit_failing_the_report_checks_records_nothing(
-    context: Context, ref: UUID, change: Any, error: str
+    context: Context, ref: UUID, change: Change, error: str
 ) -> None:
     doc = rpm_audit(change)
     with pytest.raises(ValidationError, match=r"fails \d+ of Core's report checks") as refused:
