@@ -722,7 +722,7 @@ def test_a_container_row_reselects_from_the_build_its_views_were_read_at(
     from traust_core.v1.models.vocabulary import SourceType
     from traust_core.v1.services.findings.service import FindingService
 
-    image = "registry.example:5000/apps/widget@sha256:aaa"
+    image = f"registry.example:5000/apps/widget@sha256:{'a' * 64}"
     body = json.loads(report(_dependency("O-1", "package.json", "example-other")).payload)
     body["metadata"] = body["metadata"] | {"repository": image, "scope": image}
     services = context.services()
