@@ -8,13 +8,19 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import PurePath
 from typing import Any
 from urllib.parse import urlparse
 
+import pydantic
+from pydantic import StrictFloat, StrictInt, StrictStr
+
 from traust_core.v1 import contracts
 from traust_core.v1.errors import UnresolvedTargetError
+from traust_core.v1.models.base import Dto
 from traust_core.v1.models.component_target import normalize_module_path, parse_component_purl
+from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.models.ledger import DocumentVerification
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
@@ -38,6 +44,9 @@ DETERMINISTIC_STEPS_MIN_VERSION = (0, 60, 1)
 # doesn't require it, so reports written before this date stay valid.
 LLM_INTEGRATION_SINCE = "2026-11-02"
 LLM_INTEGRATION = "llm-integration"
+# Severity evidence rules (CVSS remediation plan step 6), for reports and scans dated from this
+# day; earlier ones are not corrected.
+SEVERITY_EVIDENCE_SINCE = "2026-12-21"
 
 RECOMMENDED_CATEGORIES = {
     "injection",
@@ -168,6 +177,73 @@ def _require_llm_integration(
         )
 
 
+class _StatedCvss(Dto):
+    vector: StrictStr
+    score: StrictFloat | StrictInt | None = None
+
+
+class _StatedFinding(Dto):
+    id: StrictStr = "?"
+    severity: StrictStr = ""
+    cvss: _StatedCvss | None = None
+
+
+class StatedEvidence(Dto):
+    """What the severity-evidence check reads of a report or scan, parsed once: the audit date
+    and the findings."""
+
+    audited: str
+    findings: tuple[_StatedFinding, ...] = ()
+
+    @classmethod
+    def of_report(cls, report: Report) -> StatedEvidence | None:
+        meta = report.get("metadata") or {}
+        return cls._parsed(_audit_date(meta), report)
+
+    @classmethod
+    def of_scan(cls, scan: Report) -> StatedEvidence | None:
+        # a scan's own date: never a cumulative stamp its extension bag may carry
+        return cls._parsed(str(scan.get("scanned_at") or ""), scan)
+
+    @classmethod
+    def _parsed(cls, audited: str, document: Report) -> StatedEvidence | None:
+        try:
+            return cls(audited=audited, findings=document.get("findings") or ())
+        except pydantic.ValidationError:
+            return None  # a shape the schema refuses is the schema's error, already reported
+
+
+def _check_cvss(finding: _StatedFinding, name: str, result: ReportValidation) -> None:
+    if finding.cvss is None:
+        return
+    vector = finding.cvss.vector
+    band = severity_of(vector)
+    if band is None:
+        result.error(f"{name}: the CVSS calculator can't score cvss.vector {vector!r}")
+        return
+    if finding.severity.lower() != band:
+        result.error(
+            f"{name}: severity '{finding.severity}' is not '{band}', the CVSS calculator's "
+            f"band for its vector {vector} — the severity is the vector's band (for an "
+            "advisory-backed finding, the selected authority's vector), with no class exempt"
+        )
+    stated, computed = finding.cvss.score, cvss_computed_score(vector)
+    if stated is not None and computed is not None and Decimal(str(stated)) != computed:
+        result.error(
+            f"{name}: cvss.score {stated} is not {computed}, the score the CVSS calculator "
+            f"computes for {vector} — omit the score or state the computed one"
+        )
+
+
+def check_severity_evidence(stated: StatedEvidence | None, result: ReportValidation) -> None:
+    """A report's or scan's findings dated from SEVERITY_EVIDENCE_SINCE: each severity is the
+    calculator's band for its own vector, and any stated score its score."""
+    if stated is None or not _audited_since({"date": stated.audited}, SEVERITY_EVIDENCE_SINCE):
+        return
+    for i, finding in enumerate(stated.findings):
+        _check_cvss(finding, f"findings[{i}] ({finding.id})", result)
+
+
 def _gate(
     meta: dict[str, Any],
     *,
@@ -267,6 +343,8 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
                         f"peach_isolation_review.interfaces[{iface.get('name')}] "
                         f"references unknown finding ID: {fid}"
                     )
+
+    check_severity_evidence(StatedEvidence.of_report(report), result)
 
     lb = report.get("metadata", {}).get("loc_breakdown")
     if lb and lb.get("by_language"):
@@ -1025,6 +1103,8 @@ def cross_validate_vuln_findings(report: Report, result: ReportValidation) -> No
                     f"{fid}: id does not start with '{prefix}' — finding IDs "
                     "must derive from metadata.repo_slug + scanned_ref"
                 )
+
+    check_severity_evidence(StatedEvidence.of_scan(report), result)
 
     sev_actual = Counter(str(f.get("severity", "")).lower() for f in findings)
     declared = {
