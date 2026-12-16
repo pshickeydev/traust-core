@@ -76,6 +76,33 @@ def _surface_uncovered(body: dict[str, Any]) -> None:
     del body["review_surface_coverage"]
 
 
+def _code_profile(body: dict[str, Any]) -> None:
+    body["metadata"]["audit_profile"] = "code"
+
+
+def _no_profile(body: dict[str, Any]) -> None:
+    del body["metadata"]["audit_profile"]
+
+
+@pytest.mark.parametrize("change", [_code_profile, _no_profile], ids=["code", "absent"])
+def test_an_rpm_recording_holds_an_rpm_profile_report(
+    context: Context, ref: UUID, change: Any
+) -> None:
+    doc = rpm_audit(change)
+    with pytest.raises(ValidationError, match="a rpm assessment holds a rpm-profile"):
+        record(context, doc, ref, AssessmentKind.RPM)
+    _nothing_recorded(context, ref, doc)
+
+
+def test_a_secure_code_recording_never_holds_an_rpm_profile_report(
+    context: Context, ref: UUID
+) -> None:
+    doc = rpm_audit()
+    with pytest.raises(ValidationError, match="a secure_code assessment holds a code-profile"):
+        record(context, doc, ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    _nothing_recorded(context, ref, doc)
+
+
 @pytest.mark.parametrize(
     ("change", "error"),
     [

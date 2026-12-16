@@ -17,6 +17,7 @@ from tests.v1.services.test_assessment_record import (
     REPORT,
     checked,
     fixture,
+    profiled,
     provenance,
     record,
 )
@@ -77,7 +78,7 @@ def taken(context: Any, assessment: Assessment) -> dict[str, tuple[str, str, int
 def test_a_container_or_rpm_audit_takes_its_report_findings_in(
     context: Any, ref: UUID, kind: AssessmentKind
 ) -> None:
-    assessment = record(context, AUDIT, ref, kind)
+    assessment = record(context, profiled(AUDIT, kind), ref, kind)
     assert taken(context, assessment) == {
         "WIDGET-1 runs as root": ("high", "Dockerfile", 12),
         "WIDGET-2 runs as root": ("low", "usr/lib/widget/plugin.so", None),
@@ -112,7 +113,10 @@ def test_recording_the_same_run_again_adds_no_finding(context: Any, ref: UUID) -
 def test_the_same_finding_in_a_later_audit_is_the_same_finding(context: Any, ref: UUID) -> None:
     first = record(context, AUDIT, ref, AssessmentKind.CONTAINER)
     later = record(
-        context, report(finding("WIDGET-9", "Dockerfile", "30")), ref, AssessmentKind.RPM
+        context,
+        profiled(report(finding("WIDGET-9", "Dockerfile", "30")), AssessmentKind.RPM),
+        ref,
+        AssessmentKind.RPM,
     )
     assert first.id is not None and later.id is not None
     (rerun,) = _occurrences(context, later.id)
