@@ -20,6 +20,7 @@ from tests.v1.services.test_assessment_record import (
     provenance,
     record,
 )
+from tests.v1.services.test_assessment_record import unchecked as unchecked
 from traust_core.v1.errors import ConfigError, ConflictError, IntegrityError, ValidationError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentKind
@@ -731,7 +732,7 @@ def _gapped(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_rows_sharing_a_label_are_each_identified_by_their_own_dependency(
-    context: Any, ref: UUID
+    context: Any, ref: UUID, unchecked: None
 ) -> None:
     """A report may repeat a label: each row's exposure is its own dependency's, so a gap on
     one advisory's row never reaches the other advisory's finding."""

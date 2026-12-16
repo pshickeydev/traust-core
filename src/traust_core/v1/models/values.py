@@ -24,6 +24,19 @@ _CVE = re.compile(r"CVE-\d{4}-\d{4,}")
 _PATH_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The OCI distribution reference grammar (distribution/reference), pinned to a sha256 digest;
+# a first component is the registry only with a dot or a port, or as localhost.
+_IMAGE_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+_IMAGE_REGISTRY = (
+    rf"(?:{_IMAGE_LABEL}(?:\.{_IMAGE_LABEL})+(?::[0-9]+)?|{_IMAGE_LABEL}:[0-9]+|localhost)"
+)
+_IMAGE_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_IMAGE_REF = re.compile(
+    rf"(?P<name>(?:{_IMAGE_REGISTRY}/)?{_IMAGE_PATH}(?:/{_IMAGE_PATH})*)"
+    r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?"
+    r"@(?P<digest>sha256:[0-9a-f]{64})"
+)
+_IMAGE_NAME_MAX = 255
 
 
 def require_nonblank(value: str, field: str) -> None:
@@ -95,6 +108,25 @@ class RepoPath:
 
     def __str__(self) -> str:
         return self.value
+
+
+@dataclass(frozen=True, slots=True)
+class ImageReference:
+    """A container image pinned by its manifest digest: `[registry/]path[:tag]@sha256:<hex>`."""
+
+    name: str
+    tag: str | None
+    digest: str
+
+    @classmethod
+    def parse(cls, raw: str) -> ImageReference:
+        found = _IMAGE_REF.fullmatch(raw) if isinstance(raw, str) else None
+        if found is None or len(found["name"]) > _IMAGE_NAME_MAX:
+            raise ValidationError(f"not a digest-pinned image reference: {raw!r}")
+        return cls(found["name"], found["tag"], found["digest"])
+
+    def __str__(self) -> str:
+        return f"{self.name}{f':{self.tag}' if self.tag else ''}@{self.digest}"
 
 
 @dataclass(frozen=True, slots=True)

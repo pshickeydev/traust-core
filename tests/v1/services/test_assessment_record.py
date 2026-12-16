@@ -780,11 +780,8 @@ def test_a_clean_secure_code_report_records(context: Context, ref: UUID) -> None
     assert record(context, clean, ref, AssessmentKind.SECURE_CODE_CANONICAL).id is not None
 
 
-@pytest.mark.parametrize("kind", [AssessmentKind.CONTAINER, AssessmentKind.RPM])
-def test_only_secure_code_recordings_run_the_report_checks(
-    context: Context, ref: UUID, kind: AssessmentKind
-) -> None:
-    assert record(context, _duplicated(), ref, kind).id is not None
+def test_rpm_recordings_do_not_run_the_report_checks(context: Context, ref: UUID) -> None:
+    assert record(context, _duplicated(), ref, AssessmentKind.RPM).id is not None
 
 
 def test_recording_a_secure_code_report_needs_the_report_checks(
