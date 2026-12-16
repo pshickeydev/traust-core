@@ -1101,8 +1101,7 @@ def test_a_products_alternative_purls_naming_another_package_make_the_document_u
     never a scope that widens to both."""
 
     def two(doc: dict[str, Any]) -> None:
-        lib = doc["product_tree"]["branches"][0]["branches"][3]["product"]
-        lib["product_identification_helper"]["purls"] = [
+        _defined(doc, "example-lib")["product_identification_helper"]["purls"] = [
             "pkg:rpm/example/example-lib?arch=x86_64",
             other,
         ]
@@ -1118,12 +1117,11 @@ def test_alternative_purls_differing_in_case_only_where_the_type_ignores_it_are_
     one package each, so the document reads."""
 
     def cased(doc: dict[str, Any]) -> None:
-        branches = doc["product_tree"]["branches"][0]["branches"]
-        branches[3]["product"]["product_identification_helper"]["purls"] = [
+        _defined(doc, "example-lib")["product_identification_helper"]["purls"] = [
             "pkg:rpm/example/example-lib?arch=x86_64",
             "pkg:rpm/Example/example-lib?arch=aarch64",
         ]
-        branches[2]["product"]["product_identification_helper"]["purls"] = [
+        _defined(doc, "example-gadget")["product_identification_helper"]["purls"] = [
             "pkg:npm/example-gadget",
             "pkg:npm/Example-Gadget?repository_url=https://registry.example",
         ]
@@ -1137,8 +1135,7 @@ def test_alternative_pypi_purls_differing_only_in_separators_are_one_package() -
     ac42a3f3)."""
 
     def separators(doc: dict[str, Any]) -> None:
-        widget = doc["product_tree"]["branches"][0]["branches"][1]["product"]
-        widget["product_identification_helper"]["purls"] = [
+        _defined(doc, "example-widget")["product_identification_helper"]["purls"] = [
             "pkg:pypi/example.widget",
             "pkg:pypi/Example_Widget",
         ]
@@ -1146,6 +1143,18 @@ def test_alternative_pypi_purls_differing_only_in_separators_are_one_package() -
     widget = _scoped(_v21(separators), CRIT_SCORE)
     assert widget.products["example-widget"].alternatives == ("pkg:pypi/Example_Widget",)
     assert covers(widget, FindingPackage(ecosystem="pypi", name="example-widget"))
+
+
+def _defined(doc: dict[str, Any], product_id: str) -> dict[str, Any]:
+    """The product tree's one branch leaf defining `product_id`, found by id, never position."""
+    pending, found = list(doc["product_tree"]["branches"]), []
+    while pending:
+        branch = pending.pop()
+        if branch.get("product", {}).get("product_id") == product_id:
+            found.append(branch["product"])
+        pending += branch.get("branches", [])
+    (product,) = found
+    return product
 
 
 def _reachable(shown: CvssMatchedScope) -> set[str]:
