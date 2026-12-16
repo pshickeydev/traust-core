@@ -11,8 +11,8 @@ from traust_core.v1.models.dependencies import (
     Ecosystem,
     ExposureDimension,
     ExposureFilter,
-    ExposureRollup,
     ExposureSeriesPoint,
+    ExposureSummaryRow,
     ImpactAnalysis,
     ImpactFilter,
 )
@@ -67,13 +67,14 @@ def summarize_exposure(
     _: Caller,
     group_by: ExposureDimension,
     scoped: bool = False,
-) -> list[ExposureRollup]:
+) -> list[ExposureSummaryRow]:
     """The latest analysis of each commit per advisory, counted per group, largest first.
     `scoped=true` makes `repository_ids` the whole scope even when none are given: an empty
-    scope counts nothing, never the fleet."""
+    scope counts nothing, never the fleet. Advisory rows carry every name the advisory
+    goes by (D13), the display name first."""
     if scoped and not filter.repository_ids:
         filter = filter.model_copy(update={"repository_ids": ()})
-    return exposure.summary(filter, group_by)
+    return exposure.summary_rows(filter, group_by)
 
 
 @router.get("/v1/exposure/timeline", responses=PROBLEMS(401, 422))

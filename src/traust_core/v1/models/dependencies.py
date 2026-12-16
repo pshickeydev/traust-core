@@ -812,9 +812,25 @@ class ExposureCounts(Model):
 
 
 class ExposureRollup(ExposureCounts):
-    """The commits analysed in one group; key is None for commits without that dimension."""
+    """The commits analysed in one group; key is None for commits without that dimension.
+    The published ViewModel's row: the REST response's rows extend it, and the service
+    projects them down so their extra fields never reach the artifact."""
 
     key: str | None = None
+
+
+class ExposureSummaryRow(ExposureRollup):
+    """The REST summary read's row. For the advisory grouping, key is the display name
+    (D13: the CVE alias when one exists, else the canonical identifier) and names
+    carries every name the advisory goes by, display name first — so a reader can show
+    the connections and search by any of them; a CVE assigned later takes over
+    automatically, since display is derived at read. Empty for the other groupings."""
+
+    names: tuple[str, ...] = ()
+
+    def as_rollup(self) -> ExposureRollup:
+        """The view's row: the read's names stay out of published artifacts."""
+        return ExposureRollup(**self.model_dump(exclude={"names"}))
 
 
 class ExposureSeriesPoint(ExposureCounts):

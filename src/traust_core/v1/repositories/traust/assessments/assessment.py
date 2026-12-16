@@ -66,9 +66,11 @@ def _newest(a: Assessment) -> tuple[datetime, UUID | None]:
 class ImpactSummaryRow(NamedTuple):
     """One advisory's standing counts straight from the rows (a `record_scope` shape): the
     worst verdict of the newest run per (advisory, commit), bucketed four ways — positives
-    from `finding.advisory_match`, undetermined from `assessment.status`, clean derived."""
+    from `finding.advisory_match`, undetermined from `assessment.status`, clean derived.
+    `identifier` is the display name (D13: the CVE alias when one exists)."""
 
     identifier: str
+    advisory_id: UUID
     commits: int
     affected: int
     likely_affected: int
@@ -573,6 +575,7 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         stmt = (
             sa.select(
                 key,
+                advisory.id.label("advisory_id"),
                 sa.func.count().label("commits"),
                 sa.func.sum(sa.case((verdict.c.rank == 4, 1), else_=0)).label("affected"),
                 sa.func.sum(sa.case((verdict.c.rank == 3, 1), else_=0)).label("likely_affected"),

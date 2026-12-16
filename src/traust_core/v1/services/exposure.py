@@ -77,6 +77,7 @@ from traust_core.v1.models.dependencies import (
     ExposureFilter,
     ExposureRollup,
     ExposureSeriesPoint,
+    ExposureSummaryRow,
     FeedName,
     FixUptake,
     FixUptakeState,
@@ -3750,10 +3751,19 @@ class ExposureService:
         counted per group at its bucket, largest first: the three safe verdicts merge into
         `not_observed` (the four-bucket ruling — the drill-down answer keeps the full
         split); everything else keeps its own bucket. A commit counts in each product that
-        ships it."""
+        ships it. The published view's projection of `summary_rows`: the REST read's names
+        never reach the artifact."""
+        return [row.as_rollup() for row in self.summary_rows(filter, group_by)]
+
+    def summary_rows(
+        self, filter: ExposureFilter, group_by: ExposureDimension
+    ) -> list[ExposureSummaryRow]:
+        """`summary`'s counts as the REST read's rows: each advisory row carries every
+        name the advisory goes by (D13). record_scope lands a run whole at its
+        preparation time, so the advisory rollup reads rows alone — one indexed query,
+        never a document parse; the ecosystem-filtered document path keeps the canonical
+        key."""
         if group_by == ExposureDimension.ADVISORY and filter.ecosystem is None:
-            # record_scope lands a run whole at its preparation time, so the advisory
-            # rollup reads rows alone — one indexed query, never a document parse
             return self._summary_by_advisory(filter)
         every = _scoped(self._advisory_rows(filter))
         latest = [r for r in _latest(every, filter.as_of) if _of(r, filter)]
@@ -3768,7 +3778,7 @@ class ExposureService:
                 ].append(row)
         return sorted(
             (
-                ExposureRollup.of(
+                ExposureSummaryRow.of(
                     [self._SUMMARY_BUCKET[r.analysis.classification] for r in _worst(found)],
                     key=key,
                 )
@@ -3777,8 +3787,8 @@ class ExposureService:
             key=lambda r: (-r.commits, r.key is None, r.key or ""),
         )
 
-    def _summary_by_advisory(self, filter: ExposureFilter) -> list[ExposureRollup]:
-        """`summary`'s advisory rollup from the rows alone: the newest run per (advisory,
+    def _summary_by_advisory(self, filter: ExposureFilter) -> list[ExposureSummaryRow]:
+        """`summary_rows`' advisory cut from the rows alone: the newest run per (advisory,
         commit) is the rows sharing its preparation time, its members' verdicts read from
         findings and status, and the clean remainder derives. The document path answers
         the ecosystem filter and every other grouping."""
@@ -3792,10 +3802,12 @@ class ExposureService:
                 repository_ids=filter.repository_ids,
                 as_of=filter.as_of,
             )
+        names = self._names_of({row.advisory_id for row in rows}) if rows else {}
         return sorted(
             (
-                ExposureRollup(
+                ExposureSummaryRow(
                     key=row.identifier,
+                    names=self._display_names(names.get(row.advisory_id), row.identifier),
                     commits=row.commits,
                     exposed=row.affected + row.likely_affected + row.undetermined,
                     affected=row.affected,
@@ -3814,6 +3826,14 @@ class ExposureService:
             ),
             key=lambda r: (-r.commits, r.key is None, r.key or ""),
         )
+
+    def _display_names(self, names: AdvisoryNames | None, display: str) -> tuple[str, ...]:
+        """D13: every name the advisory goes by, the display name first — the query's CVE-
+        first key (or a registry whose alias rows are gone) already chose the display, so
+        the rest follow in the registry's order."""
+        if names is None:
+            return (display,)
+        return (display, *(i for i in names.identifiers if i != display))
 
     def timeline(self, filter: ExposureFilter, bucket: TimeBucket) -> list[ExposureSeriesPoint]:
         """`summary`'s counts standing at each bucket's end, from the first analysis to `as_of`
