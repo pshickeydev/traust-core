@@ -8,6 +8,7 @@ from collections.abc import Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
 from threading import Thread
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -705,14 +706,30 @@ def test_authored_fingerprint_stamp_must_agree_with_native_intake(
         assert services.artifacts.payload(receipt.artifact_id) == request["payload"].encode()
 
 
+def harness_label(row: str, sha: str) -> str:
+    """The canonical ID harness_report gives DOC's row `row` (AUDIT-N) on commit `sha`."""
+    return f"EXAMPLE-{sha[:7]}-{int(row.rsplit('-', 1)[1]):03d}"
+
+
+def harness_report(sha: str) -> dict[str, Any]:
+    """DOC as a harness-versioned audit of commit `sha`, with no fingerprints: Core's report
+    checks require canonical finding IDs once `harness_version` is set, so its rows are
+    renamed `EXAMPLE-<shortsha>-00N` everywhere they're named."""
+    text = DOC.payload.decode() if isinstance(DOC.payload, bytes) else DOC.payload
+    for row in ("AUDIT-1", "AUDIT-2"):
+        text = text.replace(f'"{row}"', f'"{harness_label(row, sha)}"')
+    document: dict[str, Any] = json.loads(text)
+    document["metadata"]["commit"] = sha
+    document["metadata"]["additional"] = {"harness_version": "0.1.0-abc1234"}
+    return document
+
+
 def test_a_harness_report_with_no_fingerprints_records_core_computed_identity(
     context: Context, client: TestClient, ref: UUID
 ) -> None:
     services = context.services()
     subject = services.portfolio.inventory.get_ref(ref)
-    document = json.loads(DOC.payload)
-    document["metadata"]["commit"] = subject.sha
-    document["metadata"]["additional"] = {"harness_version": "0.1.0-abc1234"}
+    document = harness_report(subject.sha)
     assert all("fingerprint" not in entry for entry in document["findings"])
     unstamped = SecurityAuditArtifact.from_document(document)
     request = body(context, ref, unstamped)
