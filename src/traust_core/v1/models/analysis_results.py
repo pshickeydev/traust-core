@@ -19,3 +19,9 @@ class ResultKind(StrEnum):
     REMEDIATION_VERIFICATION = "remediation-verification.json"
     REMEDIATION_PATCH = "remediation-patch.diff"
     REPO_STATE = "repo-state.json"
+
+
+# Rendered from a validated document: a view of a source, never a source or evidence itself.
+RENDERED_VIEWS = frozenset(
+    {ResultKind.SECURITY_AUDIT_MD, ResultKind.TRIAGE_MD, ResultKind.THREAT_MODEL_MD}
+)

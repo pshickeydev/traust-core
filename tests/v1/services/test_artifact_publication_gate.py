@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy.engine import Engine
 
 from tests.v1.repositories.tables import conftest as table_fixtures
-from traust_core.v1.errors import DocumentError, ValidationError
+from traust_core.v1.errors import DocumentError, ValidationError, ViewContractError
 from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
 from traust_core.v1.models.integrity import sha256_hex
@@ -195,6 +195,39 @@ def test_a_non_text_companion_is_refused_before_writing(publishing: Publishing) 
     assert list(publishing.objects.list()) == []
     with publishing.uow as uow:
         assert uow.artifacts.latest_imported("report") is None
+
+
+def test_a_companion_that_does_not_render_is_cores_fault_and_writes_nothing(
+    publishing: Publishing, caplog: pytest.LogCaptureFixture
+) -> None:
+    def unrenderable(doc: SecurityAuditArtifact) -> bytes:
+        raise TypeError(f"cannot format {doc.title}")
+
+    publisher = publishing.with_companions(Companion(ResultKind.SECURITY_AUDIT_MD, unrenderable))
+    doc = SecurityAuditArtifact.parse(audit("Sanitized audit evidence."))
+    with (
+        caplog.at_level(logging.ERROR, logger="traust_core.v1.services.artifact_publishing"),
+        pytest.raises(ViewContractError) as err,
+    ):
+        publisher.stage(doc)
+    assert [(i.path, i.message) for i in err.value.issues] == [
+        ("companions/security-audit.md", "does not render")
+    ]
+    assert isinstance(err.value.__cause__, TypeError)
+    assert doc.title not in str(err.value) + caplog.text
+    assert "TypeError" in caplog.text and "security-audit.md" in caplog.text
+    assert list(publishing.objects.list()) == []
+
+
+def test_staging_names_each_rendered_companion_with_its_stored_bytes(
+    publishing: Publishing,
+) -> None:
+    doc = SecurityAuditArtifact.parse(audit("Sanitized audit evidence."))
+    staged = publishing.publisher.stage(doc)
+    (companion,) = staged.companions
+    assert companion.kind == ResultKind.SECURITY_AUDIT_MD
+    assert companion.stored == staged.objects[1]
+    assert publishing.objects.get(companion.stored) == markdown(doc)
 
 
 def test_a_pem_placeholder_with_remaining_key_material_is_still_rejected(

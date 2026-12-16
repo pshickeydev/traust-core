@@ -9,9 +9,11 @@ import uuid
 import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Protocol, runtime_checkable
+from urllib.parse import unquote, urlsplit
 
 from traust_core.v1.errors import IntegrityError, NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.integrity import sha256_hex
@@ -59,6 +61,33 @@ class ObjectStore(Protocol):
         ...
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]: ...
+
+
+@runtime_checkable
+class WriteTimes(Protocol):
+    """Optional: when the bytes at a key were last written, so a pass can spare fresh ones."""
+
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        """The last write's time; None when the key holds no bytes."""
+        ...
+
+
+@runtime_checkable
+class CreateOnly(Protocol):
+    """Optional: write bytes only where none are, so two writers never both think they won."""
+
+    def put_new(self, key: ObjectKey, data: bytes) -> bool:
+        """Write `data` at `key` unless something is there; whether this call wrote it."""
+        ...
+
+
+@runtime_checkable
+class Locates(Protocol):
+    """Optional: which of this store's keys an absolute location (a row's `uri`) names."""
+
+    def key_at(self, uri: str) -> ObjectKey | None:
+        """The key `uri` locates in this store; None when it names somewhere else."""
+        ...
 
 
 @runtime_checkable
@@ -194,7 +223,67 @@ class LocalObjectStore:
         return ObjectRef(key, sha256_hex(data), len(data))
 
     def exists(self, key: ObjectKey) -> bool:
-        return self._path(self._rooted(missing_ok=True), key).is_file()
+        path = self._path(self._rooted(missing_ok=True), key)
+        try:
+            return stat.S_ISREG(path.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as e:  # a denied probe is not an absent key
+            raise RepositoryError(f"LocalObjectStore: stat {key} failed") from e
+
+    def key_at(self, uri: str) -> ObjectKey | None:
+        """A `file://` location (no host, or `localhost`) under this store's root, its path
+        decoded as a URI path is and resolved as the root is (the root may be configured
+        through a symlink); a malformed location names nothing."""
+        try:
+            parts = urlsplit(uri)
+            if parts.scheme != "file" or parts.netloc.lower() not in ("", "localhost"):
+                return None
+            located = Path(unquote(parts.path)).resolve()
+            relative = located.relative_to(self._rooted(missing_ok=True))
+            return ObjectKey.parse(relative.as_posix())
+        except (ValueError, ValidationError, OSError, RuntimeError):
+            return None
+
+    def put_new(self, key: ObjectKey, data: bytes) -> bool:
+        path = self._path(self._rooted(create=True), key)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for _ in range(10):
+                tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                except FileExistsError:
+                    continue  # another writer's temp name: never ours to touch
+                break
+            else:
+                raise OSError(f"no free temp name beside {path}")
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: create {key} failed") from e
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())  # whole bytes on disk before the key can name them
+            try:
+                os.link(tmp, path)  # a hard link never replaces: the key is ours or another's
+            except FileExistsError:
+                return False
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: create {key} failed") from e
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        return True
+
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        try:
+            modified = self._path(self._rooted(), key).stat().st_mtime
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: stat {key} failed") from e
+        return datetime.fromtimestamp(modified, UTC)
 
     def delete(self, key: ObjectKey) -> None:
         # Silent on a missing key, like every object store's delete: a pass that lost a race
@@ -227,12 +316,24 @@ class LocalObjectStore:
             scope = None
         root = self._rooted(missing_ok=True)
         start = root if scope is None else self._path(root, scope)
-        for path in sorted(start.rglob("*")) if start.is_dir() else ():
-            if path.is_file() and not path.is_symlink():
-                try:
-                    yield ObjectKey.parse(path.relative_to(root).as_posix())
-                except ValidationError:
-                    continue
+        if not start.is_dir():
+            return
+
+        def refused(error: OSError) -> None:
+            # a directory the walk cannot read is not an empty one: say so, never skip it
+            raise RepositoryError(f"LocalObjectStore: list {prefix!r} failed") from error
+
+        found = []
+        for directory, _, names in os.walk(start, onerror=refused):
+            for name in names:
+                path = Path(directory) / name
+                if path.is_file() and not path.is_symlink():
+                    found.append(path)
+        for path in sorted(found):
+            try:
+                yield ObjectKey.parse(path.relative_to(root).as_posix())
+            except ValidationError:
+                continue
 
 
 class InMemoryObjectStore:

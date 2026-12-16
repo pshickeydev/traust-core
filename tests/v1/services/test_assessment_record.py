@@ -276,7 +276,7 @@ def test_an_unpublished_document_is_published_and_held_by_the_assessment(
         WHEN,
     )
     with SqlTraustUnitOfWork(context.database) as uow:
-        [held] = uow.artifacts.list_for_assessment(assessment.id)  # type: ignore[arg-type]
+        [held] = uow.artifacts.list_for_assessment(assessment.id, kind=doc.schema)  # type: ignore[arg-type]
         published = uow.artifacts.find(None, sha256_hex(doc.payload))
     assert (held.kind, held.digest) == (doc.schema, sha256_hex(doc.payload))
     assert published is not None and published.uri == held.uri
@@ -532,7 +532,7 @@ def test_mitigation_write_gate_validates_the_actual_bytes_not_a_forged_view(
 
 def held_roadmap_priorities(context: Context, saved: Assessment) -> list[str]:
     with SqlTraustUnitOfWork(context.database) as uow:
-        [held] = uow.artifacts.list_for_assessment(saved.id)
+        [held] = uow.artifacts.list_for_assessment(saved.id, kind="report")
     assert held.id is not None
     restored = context.artifact_publisher(PublishSpecs(PublishSpec(ReportArtifact))).get(held.id)
     return [r.priority for r in restored.remediation_roadmap]
@@ -590,7 +590,7 @@ def test_report_validity_is_preserved_without_inferring_a_finding_decision(
         repository_id = uow.repository_refs.get(ref).repository_id
         findings = uow.findings.list_for_repository(repository_id)
         occurrences = uow.occurrences.list_for_assessment(saved.id)
-        [held] = uow.artifacts.list_for_assessment(saved.id)
+        [held] = uow.artifacts.list_for_assessment(saved.id, kind="report")
         assert all(not uow.decisions.list_for_finding(finding.id) for finding in findings)
     takes_findings = kind in (
         AssessmentKind.SECURE_CODE_CANONICAL,
@@ -731,7 +731,7 @@ def test_authored_finding_kinds_survive_intake_without_creating_decisions(
         assert by_title[body["findings"][1]["title"]].kind == "vulnerability"
         assert by_title[body["findings"][2]["title"]].kind is None
         assert all(not uow.decisions.list_for_finding(finding.id) for finding in findings)
-        [held] = uow.artifacts.list_for_assessment(saved.id)
+        [held] = uow.artifacts.list_for_assessment(saved.id, kind="report")
     views = context.services().findings.list_by_ids([finding.id for finding in findings])
     assert {view.finding.id: view.finding.kind for view in views} == {
         finding.id: finding.kind for finding in findings
@@ -773,7 +773,7 @@ def test_report_sizes_priorities_and_independent_blocking_survive_recording(
     doc = SecurityAuditArtifact.from_document(body)
     saved = record(context, doc, ref, AssessmentKind.SECURE_CODE_CANONICAL)
     with SqlTraustUnitOfWork(context.database) as uow:
-        [held] = uow.artifacts.list_for_assessment(saved.id)
+        [held] = uow.artifacts.list_for_assessment(saved.id, kind="report")
     assert held.id is not None
     restored = context.artifact_publisher(PublishSpecs(PublishSpec(ReportArtifact))).get(held.id)
     assert restored.payload == doc.payload
@@ -944,7 +944,7 @@ def test_report_effort_cutover_does_not_tighten_unrelated_severity_override_note
     doc = SecurityAuditArtifact.from_document(body)
     saved = record(context, doc, ref, AssessmentKind.SECURE_CODE_CANONICAL)
     with SqlTraustUnitOfWork(context.database) as uow:
-        [held] = uow.artifacts.list_for_assessment(saved.id)
+        [held] = uow.artifacts.list_for_assessment(saved.id, kind="report")
     assert held.id is not None
     restored = context.artifact_publisher(PublishSpecs(PublishSpec(ReportArtifact))).get(held.id)
     assert restored.payload == doc.payload

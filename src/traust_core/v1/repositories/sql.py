@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import copy_context
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Self, TypeVar
+from urllib.parse import unquote
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.pool import SingletonThreadPool, StaticPool
+from sqlalchemy.util import asbool
 
-from traust_core.v1.errors import ConflictError, NotFoundError, RepositoryError
+from traust_core.v1.errors import ConfigError, ConflictError, NotFoundError, RepositoryError
 
 _WRITE_INTENT = "traust_write_intent"
 _T = TypeVar("_T")
@@ -211,6 +216,121 @@ def apply_schema(engine: Engine, statements: Iterable[str]) -> None:
         raise RepositoryError("apply schema failed", operation="apply_schema") from e
 
 
+# The platform default file VFSes, whose locks every other default connection honours (not
+# unix-dotfile, unix-flock, ...: a lock of another kind never excludes the default's writers)
+_DEFAULT_LOCKING_VFS = frozenset({"unix", "win32", "win32-longpath"})
+
+
+# Every name schema-qualified, the operator too, so nothing on a role's search_path (a
+# function, a table, a `=` for names) can stand in for either value
+_POSTGRES_IDENTITY = sa.text(
+    "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system()), "
+    "(SELECT oid FROM pg_catalog.pg_database "
+    "WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())"
+)
+
+
+# The refusals an identity read meets on a restricted or managed server, by SQLSTATE
+_REFUSALS = {"42501": "permission denied", "42883": "no such function", "0A000": "not supported"}
+
+
+def _refusal(error: SQLAlchemyError) -> str:
+    """A bounded reason for a refused read: the driver's SQLSTATE (named when it is a known
+    refusal), else the error's type; never the server's message text."""
+    sqlstate = getattr(getattr(error, "orig", None), "sqlstate", None)
+    if not isinstance(sqlstate, str):
+        return type(error).__name__
+    known = _REFUSALS.get(sqlstate)
+    return f"{known} (SQLSTATE {sqlstate})" if known else f"SQLSTATE {sqlstate}"
+
+
+def store_identity(connection: Connection) -> str:
+    """The database engine's own identity of the store `connection` is open on, an opaque
+    string no row carries, so a copy of the rows never copies it:
+
+    - `postgresql:<system_identifier>:<oid>`: the cluster's `pg_control_system()`
+      identifier and `pg_database.oid` of `current_database()`. A `pg_dump` restore or a
+      `CREATE DATABASE ... TEMPLATE` clone gets a new OID; the OID alone repeats across
+      clusters (a fresh cluster's first database is usually 16384), so it is never used alone.
+    - `sqlite:<st_dev>:<st_ino>:<path>`: the main database file SQLite opened (read through
+      the connection, never from the configured URL), resolved, with its device and inode. A
+      copied or restored file is a new file, so a new identity; a moved one is too.
+
+    Either value unreadable (a role denied it, a managed platform answering NULL) refuses with
+    the reason (`ConfigError`): a partial identity is never returned."""
+    dialect = connection.dialect.name
+    if dialect == "postgresql":
+        try:
+            sysid, oid = connection.execute(_POSTGRES_IDENTITY).one()
+        except SQLAlchemyError as e:
+            raise ConfigError(
+                "the database's identity (pg_control_system().system_identifier and "
+                f"pg_database.oid) can't be read: {_refusal(e)}"
+            ) from e
+        if sysid is None or oid is None:
+            raise ConfigError(
+                "the database answered only part of its identity (pg_control_system()."
+                "system_identifier and pg_database.oid), and a partial identity is never used"
+            )
+        return f"postgresql:{sysid}:{oid}"
+    if dialect == "sqlite":
+        try:
+            listed = connection.exec_driver_sql("PRAGMA database_list").all()
+        except SQLAlchemyError as e:
+            raise RepositoryError("the SQLite store's file is unreadable") from e
+        file = next((row[2] for row in listed if row[1] == "main"), "")
+        if not file:
+            raise ConfigError("an in-memory or temporary SQLite store has no identity")
+        return _file_identity(file)
+    raise ConfigError(f"a {dialect} store has no identity core can read")
+
+
+def _sqlite_filename(url: sa.URL) -> str:
+    """The filename in a SQLite URL as SQLite reads it (the forms `in_memory` refuses aside):
+    decoded only in URI mode and only when it begins with `file:`, any other filename taken
+    literally, percent signs and all."""
+    path = url.database or ""
+    if asbool(url.query.get("uri", False)) and path.startswith("file:"):
+        path = path.removeprefix("file:")
+        if path.startswith("//"):  # file://authority/path
+            path = "/" + path[2:].partition("/")[2]
+        path = unquote(path)
+    return path
+
+
+def _opened_filename(engine: Engine) -> str:
+    """The filename SQLite is handed when `engine` connects, as SQLite reads it: the dialect's
+    own connect argument (SQLAlchemy makes a plain path absolute and collapses `..`, and
+    appends the URL's SQLite options to a `file:` URI), ending where SQLite's filename ends."""
+    (target, *_), params = engine.dialect.create_connect_args(engine.url)
+    target = str(target)
+    if params.get("uri") and target.startswith("file:"):
+        target = "file:" + re.split(r"[?#]", target.removeprefix("file:"), maxsplit=1)[0]
+    query = {"uri": "true"} if params.get("uri") else {}
+    return _sqlite_filename(sa.URL.create("sqlite", database=target, query=query))
+
+
+def _relative_sqlite(url: sa.URL) -> bool:
+    """Whether a SQLite URL's filename is relative, so resolved against the working directory
+    each time a connection opens."""
+    return url.get_backend_name() == "sqlite" and not Path(_sqlite_filename(url)).is_absolute()
+
+
+def _file_identity(file: str) -> str:
+    """`sqlite:<st_dev>:<st_ino>:<path>` of the file `file` names now, resolved. A path with a
+    control character has none (a marker never names one); a file that is gone or can't be
+    read is a store failure (`RepositoryError`), never an identity."""
+    try:
+        path = Path(file).resolve(strict=True)
+        found = path.stat()
+    except (OSError, RuntimeError) as e:  # 3.11/3.12 raise RuntimeError for a symlink loop
+        reason = e.strerror if isinstance(e, OSError) else "a symlink loop"
+        raise RepositoryError(f"the SQLite store's file is gone or unreadable: {reason}") from e
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in str(path)):
+        raise ConfigError("a SQLite store whose path holds a control character has no identity")
+    return f"sqlite:{found.st_dev}:{found.st_ino}:{path}"
+
+
 class SqlUnitOfWork:
     """Re-entrant shared transaction; a failed nested scope makes it rollback-only."""
 
@@ -306,6 +426,87 @@ class SqlUnitOfWork:
         self.connection.rollback()
         self.connection.info[_WRITE_INTENT] = False
         self._rollback_only = False
+
+    def in_memory(self) -> bool:
+        """Whether this engine's store isn't plainly durable: SQLite `:memory:`, a
+        single-connection pool, or in URI mode anything but a file on the platform's default
+        locking VFS with no other option (a decoded `:memory:` filename, `memdb`, `nolock`,
+        `mode`, `cache`, `unix-dotfile`, ...). Its scopes may share one connection, its writers
+        may not exclude one another, or the store may vanish with its last connection. Asked of
+        the engine, never by checking a connection out."""
+        url = self._engine.url
+        if url.get_backend_name() != "sqlite":
+            return False
+        if isinstance(self._engine.pool, (SingletonThreadPool, StaticPool)):
+            return True
+        database = url.database or ""
+        if database in ("", ":memory:"):
+            return True
+        if not asbool(url.query.get("uri", False)):
+            return False  # without URI mode SQLite opens the path as a file and ignores the rest
+        path = database.removeprefix("file:")
+        if path.startswith("//"):  # file://authority/path, or no path at all: a temporary db
+            _, slash, rest = path[2:].partition("/")
+            path = slash + rest
+        filename = unquote(path)
+        return (
+            filename in ("", ":memory:")  # a pathless file: URI is a private temporary database
+            # options or a fragment inside the filename (or encoded) can't be validated here,
+            # and SQLite may end the filename at an escaped NUL (%00), leaving it empty
+            or any(mark in path or mark in filename for mark in ("?", "#", "\x00"))
+            or bool(set(url.query) - {"uri", "vfs"})
+            or url.query.get("vfs", "unix") not in _DEFAULT_LOCKING_VFS
+        )
+
+    def store_identity(self) -> str:
+        """The database engine's identity of this store (`store_identity`); a store that isn't
+        plainly durable (`in_memory`) has none."""
+        self._refuse_unidentifiable()
+        with self as uow:
+            return store_identity(uow.connection)
+
+    def _refuse_unidentifiable(self) -> None:
+        """Refuse a store with no identity before any scope opens (a caller's pending write
+        stays committable)."""
+        if self.in_memory():
+            raise ConfigError("an in-memory SQLite store has no identity")
+        if _relative_sqlite(self._engine.url):
+            raise ConfigError(
+                "a relative SQLite path has no identity: it names whatever file the working "
+                "directory holds when a connection opens; configure an absolute path"
+            )
+
+    @contextmanager
+    def identified(self) -> Iterator[tuple[Self, str]]:
+        """A scope of its own and the identity of the store it reads, so what it reads comes
+        from the database that identity names. On PostgreSQL the identity is the server's, read
+        on the scope's connection. On SQLite a pooled connection can outlive a replacement of
+        its file and keep reading the old one, so the scope's connection is new, made by the
+        engine's own pool settings and creator (a fresh pool, never a pooled connection); the
+        path SQLite is handed must name the file it opened both before it opens and after the
+        scope's reads (`RepositoryError` otherwise). A store with no identity is refused before
+        any scope opens."""
+        self._refuse_unidentifiable()
+        if self._engine.url.get_backend_name() != "sqlite":
+            with self.independent() as uow:
+                yield uow, uow.store_identity()  # type: ignore[misc]
+            return
+        before = _file_identity(_opened_filename(self._engine))
+        engine = sa.create_engine(self._engine.url, pool=self._engine.pool.recreate())
+        try:
+            with type(self)(engine) as uow:
+                identity = uow.store_identity()
+                if identity != before:
+                    raise RepositoryError("the database changed while it was read")
+                yield uow, identity
+            if _file_identity(_opened_filename(self._engine)) != identity:
+                raise RepositoryError("the database changed while it was read")
+        finally:
+            engine.dispose()
+
+    def file_backed(self) -> bool:
+        """Whether the store is a SQLite file (no server answers for its identity)."""
+        return self._engine.url.get_backend_name() == "sqlite"
 
     def independent(self) -> SqlUnitOfWork:
         """A sibling scope over the same engine: its own connection and transaction, so
