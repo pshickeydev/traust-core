@@ -640,7 +640,11 @@ def test_authored_fingerprint_stamp_must_agree_with_native_intake(
     request = body(context, ref, SecurityAuditArtifact.from_document(document))
     before = rows(context)
     result = client.post(URL, json=request, headers=runner(context))
-    if stamp not in {"matching", "legacy-matching"}:
+    if stamp == "algo-only":
+        detail = result.json()["detail"]
+        assert result.status_code == 422 and "is a dependency of 'fingerprint_algo'" in detail
+        assert rows(context) == before
+    elif stamp not in {"matching", "legacy-matching"}:
         assert result.status_code == 422 and "stamp mismatch" in result.json()["detail"]
         assert rows(context) == before
     else:
@@ -649,6 +653,27 @@ def test_authored_fingerprint_stamp_must_agree_with_native_intake(
         saved = services.findings.intake.get(receipt.intake.findings[candidate.label])
         assert (saved.fingerprint_algo, saved.fingerprint) == (native.algo, native.value)
         assert services.artifacts.payload(receipt.artifact_id) == request["payload"].encode()
+
+
+def test_a_harness_report_with_no_fingerprints_records_core_computed_identity(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    services = context.services()
+    subject = services.portfolio.inventory.get_ref(ref)
+    document = json.loads(DOC.payload)
+    document["metadata"]["commit"] = subject.sha
+    document["metadata"]["additional"] = {"harness_version": "0.1.0-abc1234"}
+    assert all("fingerprint" not in entry for entry in document["findings"])
+    unstamped = SecurityAuditArtifact.from_document(document)
+    request = body(context, ref, unstamped)
+    result = client.post(URL, json=request, headers=runner(context))
+    assert result.status_code == 200, result.text
+    receipt = AssessmentRecordResult.model_validate(result.json())
+    for candidate in FindingCandidate.of_report(unstamped.findings, subject.repository_id):
+        native = services.findings.intake.fingerprint(candidate)
+        saved = services.findings.intake.get(receipt.intake.findings[candidate.label])
+        assert (saved.fingerprint_algo, saved.fingerprint) == (native.algo, native.value)
+    assert services.artifacts.payload(receipt.artifact_id) == request["payload"].encode()
 
 
 def test_same_principal_reclaim_during_staging_fences_the_old_first_write(
