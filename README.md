@@ -1081,8 +1081,9 @@ Core is the one validator. A container audit's `metadata.repository` is its imag
 digest (`ImageReference`, the container profile); every other audit's, an RPM audit's dist-git
 URL included, is its repository URL; a new secure-code write whose https `metadata.repository`
 names a repository other than the one it records on (`names_other_repository`: `HttpsRepoUrl`
-identity, so `.git`, a trailing slash and host case fold) is refused (422); a replay of a recorded
-report is never re-checked. A leased recording whose `metadata.target` differs from the order's
+identity, so `.git`, a trailing slash and host case fold while path case does not, as Core keys
+repositories; a value that does not parse, a port, a control character, names another) is
+refused (422); a replay of a recorded report is never re-checked. A leased recording whose `metadata.target` differs from the order's
 server-resolved target (a component order without one, a whole-repository order with one) is the
 report's content, so it is refused as a payload (422, `ValidationError`); the wrong lease holder,
 asset or repository scope stays an authorization refusal (403). The checks read the profile, so a checked kind's report

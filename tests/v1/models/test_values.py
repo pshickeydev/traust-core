@@ -49,6 +49,12 @@ def test_repo_url_accepts(raw: str) -> None:
         "https://github.com:not-a-port/org/repo",
         "https://github.com:99999/org/repo",
         "https://[::1/org/repo",
+        "https://github.com:0/org/repo",
+        "https://github.com/org/re\tpo",
+        "https://github.com/org/re\npo",
+        "https://github.com/org/re\rpo",
+        "https://git\thub.com/org/repo",
+        "https://github.com/org/repo\x7f",
     ],
 )
 def test_repo_url_rejects(raw: str) -> None:
@@ -292,6 +298,9 @@ RECORDED = "https://github.com/acme/widget"
         ("https://github.com", True),
         ("https://[github.com/acme/widget", True),
         ("HTTPS://github.com/acme/gadget", True),
+        ("https://github.com:0/acme/widget", True),
+        ("https://github.com/acme/wid\tget", True),
+        ("https://github.com/acme/wid\nget", True),
     ],
 )
 def test_a_stated_repository_names_another_only_by_a_different_https_identity(
@@ -300,5 +309,5 @@ def test_a_stated_repository_names_another_only_by_a_different_https_identity(
     assert names_other_repository(stated, RECORDED) is other
 
 
-def test_a_stated_repository_never_names_a_recorded_url_that_does_not_parse() -> None:
+def test_a_stated_https_repository_names_another_when_the_recorded_url_does_not_parse() -> None:
     assert names_other_repository(RECORDED, "file:///tmp/widget")

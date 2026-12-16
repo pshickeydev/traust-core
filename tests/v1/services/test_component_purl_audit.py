@@ -11,6 +11,7 @@ from uuid import UUID
 import pytest
 
 from tests.fixtures.component_purl.builder import (
+    PinnedFixture,
     build_langchain_fixture,
     build_pi_fixture,
     build_spring_fixture,
@@ -20,7 +21,12 @@ from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import T0, Seed
 from traust_core.v1.errors import ForbiddenError, NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import RunManifestArtifact, SecurityAuditArtifact
-from traust_core.v1.models.assessment import AssessmentFilter, AssessmentKind, DiffRequest
+from traust_core.v1.models.assessment import (
+    AssessmentFilter,
+    AssessmentKind,
+    AssessmentRecordResult,
+    DiffRequest,
+)
 from traust_core.v1.models.common import PageRequest, Provenance
 from traust_core.v1.models.component_target import (
     ComponentTarget,
@@ -28,6 +34,7 @@ from traust_core.v1.models.component_target import (
     ComponentTargetStrategy,
 )
 from traust_core.v1.models.identity import Principal
+from traust_core.v1.models.inventory import RepositoryRef
 from traust_core.v1.models.operations import (
     AssetName,
     JobResult,
@@ -35,6 +42,7 @@ from traust_core.v1.models.operations import (
     OrderRequest,
     OrderState,
     RecordingStartScope,
+    RunOrder,
     WorkerId,
 )
 from traust_core.v1.models.values import GitSha, LocalRepoUrl
@@ -443,9 +451,18 @@ def test_lease_rejects_valid_sibling_b_report_on_sibling_a_order(
         )
 
 
-def _pi_order(
-    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, *, component: bool
-) -> tuple[AssessmentService, OpsService, Principal, Any, Any, ComponentTarget, Any]:
+PiOrder = tuple[
+    AssessmentService,
+    OpsService,
+    Principal,
+    PinnedFixture,
+    RepositoryRef,
+    ComponentTarget,
+    RunOrder,
+]
+
+
+def _pi_order(uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, *, component: bool) -> PiOrder:
     pi = build_pi_fixture(tmp_path)
     repo = seed.repository(url=pi.repo_url)
     ref = seed.repository_ref(repository_id=repo.id, name="v1.6.0", kind="tag", sha=pi.commit)
@@ -477,10 +494,10 @@ def _pi_order(
 def _record(
     assessments: AssessmentService,
     doc: SecurityAuditArtifact,
-    ref: Any,
-    order: Any,
+    ref: RepositoryRef,
+    order: RunOrder,
     principal: Principal,
-) -> Any:
+) -> AssessmentRecordResult:
     return assessments.record_secure_code(
         doc,
         ref.id,
