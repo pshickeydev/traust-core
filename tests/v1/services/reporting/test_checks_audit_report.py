@@ -778,3 +778,37 @@ def test_a_valid_report_round_trips_through_json(
     path = tmp_path / "report.json"
     path.write_text(json.dumps(valid_report(), indent=2), encoding="utf-8")
     assert reporting.validate_reports(path)[0].passed
+
+
+@pytest.mark.parametrize(
+    ("repository", "error"),
+    [
+        ("https://git.example.test/rpms/widget", None),
+        ("https://git.example.test/centos-stream/rpms/widget", None),
+        ("registry.example.test/widget@sha256:" + "0" * 64, "does not look like a"),
+        ("widget", "does not look like a"),
+    ],
+)
+def test_an_rpm_audits_repository_is_its_dist_git_url(repository: str, error: str | None) -> None:
+    result = ReportValidation("<test>")
+    meta = {"audit_profile": "rpm", "repository": repository}
+    check_metadata_repository({"metadata": meta}, result)
+    assert [error in e for e in result.errors] == ([True] if error else [])
+
+
+@pytest.mark.parametrize(
+    ("profile", "required"),
+    [("rpm", False), ("code", True), ("container", True), (None, True)],
+)
+def test_the_peach_review_is_required_from_0_15_except_on_an_rpm_audit(
+    context: CheckContext, profile: str | None, required: bool
+) -> None:
+    """A packaging repository is no tenant boundary (contracts: peach_isolation_review)."""
+    r = consistency_report()
+    del r["peach_isolation_review"]
+    if profile is not None:
+        r["metadata"]["audit_profile"] = profile
+    errors = [e for e in _cross(r).errors if "peach_isolation_review is required" in e]
+    assert bool(errors) is required
+    warned = [w for w in _strict_warnings(r, context) if "peach_isolation_review" in w]
+    assert bool(warned) is required

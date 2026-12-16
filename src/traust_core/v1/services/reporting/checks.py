@@ -561,7 +561,11 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
             "(SHORTSHA component of canonical finding IDs)"
         )
 
-    if _gate(meta, legacy=CONSISTENCY_MIN_VERSION) and "peach_isolation_review" not in report:
+    if (
+        _gate(meta, legacy=CONSISTENCY_MIN_VERSION)
+        and _isolation_reviewed(meta)
+        and "peach_isolation_review" not in report
+    ):
         result.error(
             "peach_isolation_review is required for harness >= 0.15.0 — "
             "record {applicable: false, rationale: <why>} for "
@@ -570,6 +574,12 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
 
     _cross_validate_dispositions(report, result)
     _cross_validate_review_surfaces(report, result)
+
+
+def _isolation_reviewed(meta: dict[str, Any]) -> bool:
+    """Whether the audit's profile records a PEACH review: a packaging repository (rpm) is no
+    tenant boundary (contracts: peach_isolation_review)."""
+    return meta.get("audit_profile") != AuditProfile.RPM
 
 
 def _is_container(report: Report) -> bool:
@@ -1608,10 +1618,11 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
             "counts feed the campaign dashboards"
         )
     if "peach_isolation_review" not in report:
-        result.warn(
-            "Strict: missing 'peach_isolation_review' (record applicable:false "
-            "with rationale if the component is single-tenant)"
-        )
+        if _isolation_reviewed(meta):
+            result.warn(
+                "Strict: missing 'peach_isolation_review' (record applicable:false "
+                "with rationale if the component is single-tenant)"
+            )
     else:
         pr = report["peach_isolation_review"]
         rationale = str(pr.get("rationale") or "")
