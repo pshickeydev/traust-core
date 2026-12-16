@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from traust_core.v1.errors import IntegrityError, NotFoundError
+from traust_core.v1.models.analysis_results import RENDERED_VIEWS
 from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.findings import (
     Finding,
@@ -185,7 +186,8 @@ class FindingViewQuery:
         documents: defaultdict[UUID, set[UUID]] = defaultdict(set)
         for assessment, artifact in log.documents(assessments, None):
             assert assessment.id is not None and artifact.id is not None
-            documents[assessment.id].add(artifact.id)
+            if artifact.kind not in RENDERED_VIEWS:
+                documents[assessment.id].add(artifact.id)
         for finding_id, ids in assessment_ids.items():
             for assessment_id in ids:
                 evidence[finding_id].update(documents[assessment_id])

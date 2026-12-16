@@ -9,6 +9,7 @@ from sqlalchemy.engine import Engine
 from tests.v1.repositories.tables.conftest import Seed, saved_id
 from tests.v1.services.findings.test_reads import ALICE, NOW, T0, service
 from tests.v1.services.findings.test_reads import engine as engine
+from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.attestation import AttestationDecision
 from traust_core.v1.models.common import PageRequest
@@ -247,3 +248,24 @@ def test_review_evidence_collects_historical_current_and_direct_artifact_provena
         sorted({saved_id(artifact) for artifact in (*held, direct)}, key=str)
     )
     assert saved_id(excluded) not in case.evidence_artifact_ids
+
+
+def test_review_evidence_excludes_a_rendered_view_of_a_held_report(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repository = seed.repository()
+        ref = seed.repository_ref(repository)
+        finding = seed.finding(repository)
+        audit = seed.assessment(ref, occurred_at=T0)
+        seed.occurrence(finding, audit)
+        report = seed.artifact(audit, kind="report")
+        rendered = seed.artifact(audit, kind=ResultKind.SECURITY_AUDIT_MD.value)
+        seed.review_item(finding, reason="analyst_review")
+        uow.commit()
+    (case,) = (
+        service(engine)
+        .review.cases(ReviewFilter(finding_id=saved_id(finding)), PageRequest())
+        .items
+    )
+    assert saved_id(report) in case.evidence_artifact_ids
+    assert saved_id(rendered) not in case.evidence_artifact_ids

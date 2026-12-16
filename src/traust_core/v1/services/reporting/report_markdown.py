@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from traust_core.v1.models.cvss import cvss_computed_score
+
 Report = dict[str, Any]
 
 # Report content is authored under prompt-injection pressure from hostile repositories: escape
@@ -135,7 +137,7 @@ def _metadata(meta: Report) -> str:
     if len(present) >= 4:
         parts.append(_table(["Field", "Value"], [[f"**{lbl}**", str(val)] for lbl, val in present]))
     else:
-        parts.append("\n".join(f"**{label}:** {value}" for label, value in present))
+        parts.append("\n".join(f"**{label}:** {_clean_inline(value)}" for label, value in present))
 
     if lb and lb.get("by_language"):
         rows = sorted(lb["by_language"].items(), key=lambda kv: kv[1], reverse=True)
@@ -188,7 +190,7 @@ def _finding(f: Report) -> str:
     if f.get("owasp_llm_references"):
         meta_rows.append(["**OWASP LLM**", ", ".join(f["owasp_llm_references"])])
     if f.get("cvss"):
-        meta_rows.append(["**CVSS**", f"{f['cvss']['score']} — `{f['cvss']['vector']}`"])
+        meta_rows.append(["**CVSS**", _cvss(f["cvss"]["vector"], f["cvss"].get("score"))])
     for loc in f["locations"]:
         loc_str = f"`{loc['path']}"
         if loc.get("lines"):
@@ -215,6 +217,11 @@ def _finding(f: Report) -> str:
         parts += ["", "**Attack pattern**\n", _clean_block(f["attack_pattern"])]
     parts += ["", "**Remediation**\n", _clean_block(f["remediation"])]
     return "\n".join(parts)
+
+
+def _cvss(vector: str, stated: float | None) -> str:
+    score = cvss_computed_score(vector) if stated is None else stated
+    return f"{'—' if score is None else score} — `{vector}`"
 
 
 def _findings(findings: list[Report]) -> str:

@@ -958,7 +958,11 @@ remain eligible. A field's request-ness is judged by the file declaring the fiel
 not the handler's imports.
 
 Publisher output is read by artifact ID. Companion documents are rendered from the validated
-primary and stored by digest, but only the primary is an artifact-row document.
+primary and stored by digest; publishing alone indexes only the primary. Recording a security
+audit renders its Markdown (`security-audit.md`, the `reporting.render` view, a vector-only
+finding showing the calculator's score) and holds it as its own artifact row on the same
+assessment, never listed as a validation source or review evidence. A renderer failure is
+Core's fault (`ViewContractError`, 500) and writes nothing.
 The sole rendering exception, pending human review (XWING-2355), is the
 [remediation git patch](#remediation-patch-retention), which retains digest-bound
 producer text and has its own artifact row.
@@ -1074,6 +1078,9 @@ then shares assessment/artifact recording and existing
 or resolution becomes a decision. `AssessmentRecordResult` returns native
 `assessment_id`, `artifact_id`, and `intake` (`IntakeResult`, whose `findings` maps
 original labels to native UUIDs and `created` names newly admitted findings).
+The assessment also holds the report's rendered Markdown as its own `security-audit.md`
+artifact: `GET /v1/assessments/{assessment_id}/artifacts?kind=security-audit.md`, then the
+content door. Recording takes JSON only; reports recorded before this hold no Markdown row.
 `provenance.occurred_at` is immutable event data, not lease authority. Capture the
 generation before execution; never read the current lease to stamp an earlier
 attempt's output. Under the lease lock,

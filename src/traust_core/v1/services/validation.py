@@ -16,6 +16,7 @@ from traust_core.v1.errors import (
     NotFoundError,
     ValidationError,
 )
+from traust_core.v1.models.analysis_results import RENDERED_VIEWS
 from traust_core.v1.models.artifacts import (
     ValidationArtifact,
     ValidationAuthorizationArtifact,
@@ -396,7 +397,11 @@ class ValidationService:
                     findings=prepared.findings,
                     prepared_at=prepared.prepared_at,
                     selected=tuple(selected),
-                    source_artifacts=tuple(self._publisher.list_for_assessment(assessment_id)),
+                    source_artifacts=tuple(
+                        artifact
+                        for artifact in self._publisher.list_for_assessment(assessment_id)
+                        if artifact.kind not in RENDERED_VIEWS
+                    ),
                     threat_model=prepared.threat_model,
                 )
             )

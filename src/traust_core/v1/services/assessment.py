@@ -927,7 +927,8 @@ class AssessmentService:
                     f"{schema}#/$defs/canonical_write/allOf/1/properties/{collection}",
                     document[collection],
                 )
-        if artifact is not None:
+        # A reference carries no rendered companions; staging the document writes them.
+        if artifact is not None and (self._publisher is None or not self._publisher.renders(doc)):
             return doc, artifact
         if self._publisher is None:
             raise ConfigError(f"recording {doc.name} needs a publisher to publish it")
@@ -977,7 +978,10 @@ class AssessmentService:
                 prepared, reference = self._prepare_record(doc, assessment, artifact)
                 assert isinstance(reference, ArtifactRef)
                 doc, artifact_id = prepared, reference.id
-            recorded, report = self._log.add(assessment, artifact_id, digest, document=doc)
+            companions = artifact.companions if isinstance(artifact, StagedArtifact) else ()
+            recorded, report = self._log.add(
+                assessment, artifact_id, digest, document=doc, companions=companions
+            )
             uow.commit()
         return self._read(recorded), report
 

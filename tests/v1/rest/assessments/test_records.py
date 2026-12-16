@@ -25,11 +25,14 @@ from tests.v1.services.test_assessment_record_findings import finding, report
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.config import RecordingConfig
 from traust_core.v1.errors import ConfigError, ValidationError
+from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
-from traust_core.v1.models.assessment import AssessmentKind, AssessmentRecordResult
+from traust_core.v1.models.assessment import Artifact, AssessmentKind, AssessmentRecordResult
 from traust_core.v1.models.common import Provenance
+from traust_core.v1.models.cvss import cvss_computed_score
 from traust_core.v1.models.findings import FindingCandidate, IntakeResult
 from traust_core.v1.models.identity import Credential, Principal
+from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.operations import (
     JobResult,
     OrderReason,
@@ -48,6 +51,8 @@ from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpec
 from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.identity import IdentityConfig
+from traust_core.v1.services.reporting import RenderFormat, ReportingService
+from traust_core.v1.services.reporting.report_markdown import render_report
 
 URL = "/v1/assessment-records"
 DOC = report(
@@ -366,7 +371,10 @@ def test_matching_published_provenance_records_the_audit_role(
     result = AssessmentRecordResult.model_validate(response.json())
     with SqlTraustUnitOfWork(context.database) as uow:
         rows = uow.artifacts.list_for_assessment(result.assessment_id)
-    assert [(row.kind, row.role) for row in rows] == [("report", "baseline")]
+    assert sorted((row.kind, row.role) for row in rows) == [
+        ("report", "baseline"),
+        (ResultKind.SECURITY_AUDIT_MD.value, None),
+    ]
 
 
 @pytest.mark.parametrize("fault", ["missing-artifact", "wrong-digest"])
@@ -402,7 +410,7 @@ def interrupted_orders(monkeypatch: pytest.MonkeyPatch) -> list[RunOrder]:
             assert len(taken.created) == 2
             occurrences = uow.occurrences.list_for_assessment(assessment_id)
             assert {row.finding_id for row in occurrences} == set(taken.created)
-            (attached,) = uow.artifacts.list_for_assessment(assessment_id)
+            (attached,) = uow.artifacts.list_for_assessment(assessment_id, kind="report")
             assert uow.artifacts.find(None, attached.digest) is not None
             interrupted.append(order)
         raise ValidationError("intake failed after writing")
@@ -522,7 +530,7 @@ def test_sdk_claim_reclaim_recording(context: Context, ref: UUID, tmp_path: Path
     run_sdk(context, tmp_path, ref, repository_id, "core_reclaim", "TestCoreClaimReclaim")
     with SqlTraustUnitOfWork(context.database) as uow:
         (audit,) = uow.assessments.list_for_run_order(order.id)
-        (report,) = uow.artifacts.list_for_assessment(audit.id)
+        (report,) = uow.artifacts.list_for_assessment(audit.id, kind="report")
         reclaimed = uow.run_orders.get(order.id)
         assert reclaimed.state == OrderState.SUCCEEDED
         assert reclaimed.lease_generation == 2
@@ -761,6 +769,128 @@ def test_overlapping_authored_requests_decide_replay_at_the_serialized_write(
         assert response.status_code == 409 and "different bytes" in response.json()["detail"]
     with SqlTraustUnitOfWork(context.database) as uow:
         (audit,) = uow.assessments.list_for_run_order(UUID(outer["run_order_id"]))
-        (report,) = uow.artifacts.list_for_assessment(audit.id)
+        (report,) = uow.artifacts.list_for_assessment(audit.id, kind="report")
         assert (audit.id, report.id) == (saved.assessment_id, saved.artifact_id)
         assert len(uow.occurrences.list_for_assessment(audit.id)) == 2
+
+
+MARKDOWN = ResultKind.SECURITY_AUDIT_MD.value
+VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+
+
+def scored(vector: str = VECTOR) -> SecurityAuditArtifact:
+    score = cvss_computed_score(vector)
+    assert score is not None
+    return report(
+        finding("AUDIT-1", "src/auth.py", "14", cvss={"vector": vector, "score": float(score)})
+    )
+
+
+def markdown_row(context: Context, assessment_id: UUID) -> Artifact:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        held = uow.artifacts.list_for_assessment(assessment_id)
+    assert sorted((row.kind, row.role) for row in held) == [
+        ("report", "baseline"),
+        (MARKDOWN, None),
+    ]
+    (row,) = (row for row in held if row.kind == MARKDOWN)
+    return row
+
+
+def test_a_recorded_audit_holds_its_rendered_markdown_as_its_own_artifact(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    doc = scored()
+    response = client.post(URL, json=body(context, ref, doc), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    row = markdown_row(context, result.assessment_id)
+    expected = render_report(json.loads(doc.payload)).encode()
+    assert row.digest == sha256_hex(expected)
+    assert row.assessment_id == result.assessment_id and row.id != result.artifact_id
+    assert context.services().artifacts.payload(row.id) == expected
+    score = cvss_computed_score(VECTOR)
+    assert f"{float(score)} — `{VECTOR}`".encode() in expected
+
+
+def test_the_markdown_row_is_found_by_kind_and_served_through_the_content_door(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    doc = scored()
+    response = client.post(URL, json=body(context, ref, doc), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    listed = client.get(
+        f"/v1/assessments/{result.assessment_id}/artifacts",
+        params={"kind": MARKDOWN},
+        headers=bearer(context),
+    )
+    assert listed.status_code == 200, listed.text
+    (row,) = [Artifact.model_validate(item) for item in listed.json()]
+    assert (row.kind, row.assessment_id, row.role) == (MARKDOWN, result.assessment_id, None)
+    content = client.get(f"/v1/artifacts/{row.id}/content", headers=bearer(context))
+    assert content.status_code == 200, content.text
+    assert content.content == render_report(json.loads(doc.payload)).encode()
+    metadata = client.get(f"/v1/artifacts/{row.id}", headers=bearer(context))
+    assert Artifact.model_validate(metadata.json()) == row
+
+
+def test_a_report_the_renderer_cannot_render_is_refused_and_records_nothing(
+    context: Context, client: TestClient, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Markdown is rendered before anything is written: a renderer that fails is Core's
+    fault (500, no exception text) and records no assessment, row or object."""
+
+    def unrenderable(self: ReportingService, document: object, format: RenderFormat) -> str:
+        raise KeyError("a-document-value")
+
+    monkeypatch.setattr(ReportingService, "render", unrenderable)
+    request = body(context, ref, scored())
+    before, objects = rows(context), tuple(context.object_store.list())
+    response = client.post(URL, json=request, headers=runner(context))
+    assert response.status_code == 500, response.text
+    assert response.headers["content-type"] == "application/problem+json"
+    assert "a-document-value" not in response.text
+    assert rows(context) == before
+    assert tuple(context.object_store.list()) == objects
+
+
+def test_a_vector_only_audit_records_its_markdown_with_the_calculators_score(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    """D14: the report states the vector; the Markdown shows Core's calculator score."""
+    doc = report(finding("AUDIT-1", "src/auth.py", "14", cvss={"vector": VECTOR}))
+    response = client.post(URL, json=body(context, ref, doc), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    stored = context.services().artifacts.payload(markdown_row(context, result.assessment_id).id)
+    assert stored == render_report(json.loads(doc.payload)).encode()
+    assert f"{cvss_computed_score(VECTOR)} — `{VECTOR}`".encode() in stored
+
+
+def test_an_audit_recorded_by_published_reference_also_holds_its_markdown(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    doc = scored()
+    publisher = context.artifact_publisher(PublishSpecs(PublishSpec(SecurityAuditArtifact)))
+    request = body(context, ref, doc)
+    request["provenance"]["artifact"] = publisher.publish_ref(doc).model_dump(mode="json")
+    response = client.post(URL, json=request, headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    row = markdown_row(context, result.assessment_id)
+    expected = render_report(json.loads(doc.payload)).encode()
+    assert context.services().artifacts.payload(row.id) == expected
+
+
+def test_validation_sources_exclude_the_rendered_markdown(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    response = client.post(URL, json=body(context, ref, scored()), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    markdown = markdown_row(context, result.assessment_id)
+    (finding_id,) = result.intake.findings.values()
+    prepared = context.services().validation.prepare(finding_id)
+    sources = {artifact.id for artifact in prepared.source_artifacts}
+    assert result.artifact_id in sources and markdown.id not in sources

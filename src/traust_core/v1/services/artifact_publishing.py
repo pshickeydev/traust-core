@@ -18,6 +18,7 @@ from traust_core.v1.errors import (
     NotFoundError,
     RemovedSecretError,
     ValidationError,
+    ViewContractError,
 )
 from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import (
@@ -507,12 +508,24 @@ class AssessmentLog:
         digest: str,
         *,
         document: ArtifactDocument | None = None,
+        companions: Sequence[RenderedCompanion] = (),
     ) -> tuple[Assessment, Artifact]:
-        """A new assessment holding the published artifact, committed with the caller's work."""
+        """A new assessment holding the published artifact and each rendered companion as its
+        own row, committed with the caller's work."""
         with self._uow as uow:
             assessment = self.open(assessment)
             assert assessment.id is not None
             artifact = self.attach(assessment.id, artifact_id, digest, document=document)
+            for companion in companions:
+                record_artifact(
+                    uow,
+                    Artifact(
+                        assessment_id=assessment.id,
+                        digest=companion.stored.sha256,
+                        kind=companion.kind.value,
+                        uri=str(companion.stored.key),
+                    ),
+                )
             uow.commit()
         return assessment, artifact
 
@@ -563,11 +576,20 @@ class PublishResult(Dto):
 
 
 @dataclass(frozen=True, slots=True)
+class RenderedCompanion:
+    """A spec-rendered companion's stored bytes; recording names them with their own row."""
+
+    kind: ResultKind
+    stored: ObjectRef
+
+
+@dataclass(frozen=True, slots=True)
 class StagedArtifact(Generic[A]):
     artifact: A
     objects: tuple[ObjectRef, ...]
     started: float
     _publisher: ArtifactPublisher = field(repr=False)
+    companions: tuple[RenderedCompanion, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -578,6 +600,18 @@ class StagedCompanion:
     primary: ObjectRef
     started: float
     _publisher: ArtifactPublisher = field(repr=False)
+
+
+def _rendered(name: str, companion: Companion[A], artifact: A) -> bytes:
+    try:
+        return companion.render(artifact)
+    except Exception as e:
+        # the class only: a renderer's message can quote the document
+        log.error(
+            "%s companion %s does not render: %s", name, companion.kind.value, type(e).__name__
+        )
+        path = f"companions/{companion.kind.value}"
+        raise ViewContractError(name, [Issue(path, "does not render")]) from e
 
 
 class ArtifactPublisher:
@@ -629,7 +663,7 @@ class ArtifactPublisher:
         spec = self._specs.get(artifact.name)
         artifact = spec.artifact.parse(artifact.payload)
         self._check_secrets(spec.name, "$", artifact.text_fragments())
-        companions = [(c.kind, c.render(artifact)) for c in spec.companions]
+        companions = [(c.kind, _rendered(spec.name, c, artifact)) for c in spec.companions]
         for kind, data in companions:
             path = f"companions/{kind.value}"
             try:
@@ -645,13 +679,23 @@ class ArtifactPublisher:
                 ObjectKey.parse(f"{prefix}/{sha256_hex(artifact.payload)}.json"), artifact.payload
             )
         ]
-        for kind, data in companions:
-            written.append(
+        rendered = tuple(
+            RenderedCompanion(
+                kind,
                 self._objects.put(
                     ObjectKey.parse(f"{prefix}/{sha256_hex(data)}-{kind.value}"), data
-                )
+                ),
             )
-        return StagedArtifact(artifact, tuple(written), started, self)
+            for kind, data in companions
+        )
+        written += [c.stored for c in rendered]
+        return StagedArtifact(artifact, tuple(written), started, self, rendered)
+
+    def renders(self, artifact: ArtifactDocument) -> bool:
+        """Whether staging the document writes rendered companions beside it."""
+        return artifact.name in self._specs.names() and bool(
+            self._specs.get(artifact.name).companions
+        )
 
     def publish_staged(self, staged: StagedArtifact[A]) -> PublishResult:
         """Publish staged metadata; the caller may attach it in the same transaction."""
