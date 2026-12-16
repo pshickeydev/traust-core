@@ -20,6 +20,7 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, commit_all, contract_db, git
 from tests.v1.repositories.tables.conftest import Seed
+from tests.v1.services.test_assessment_record import checked
 from tests.v1.services.test_recording_authority import LEASE, OWNER
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.config import ProcessConfig, RecordingConfig
@@ -1019,7 +1020,7 @@ def test_prepare_carries_the_latest_validation_and_the_audits_remediation_hint(
     ]
     rows = [{k: v for k, v in f.items() if k != "fingerprint"} for f in raw["findings"]]
     rows[2] |= {"fingerprint": stamped.fingerprint, "fingerprint_algo": stamped.fingerprint_algo}
-    doc = ReportArtifact.parse(json.dumps({**raw, "findings": rows}).encode())
+    doc = ReportArtifact.from_document(checked({**raw, "findings": rows}))
     audit = services.assessment.record(
         doc, ref.id, AssessmentKind.SECURE_CODE_CANONICAL, "skill:audit", "1", provenance()
     )

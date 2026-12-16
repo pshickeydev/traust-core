@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -8,6 +9,7 @@ from traust_core.v1.models.values import (
     CveId,
     GitSha,
     HttpsRepoUrl,
+    ImageReference,
     LocalRepoUrl,
     RepoPath,
     TimestampError,
@@ -129,6 +131,71 @@ def test_git_sha() -> None:
     for bad in ["A" * 40, "a" * 39, "-" + "a" * 39]:
         with pytest.raises(ValidationError):
             GitSha.parse(bad)
+
+
+DIGEST = "sha256:" + "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize(
+    ("raw", "name", "tag"),
+    [
+        (f"reg.example.test/widget/operator@{DIGEST}", "reg.example.test/widget/operator", None),
+        (f"reg.example.test:5000/apps/widget@{DIGEST}", "reg.example.test:5000/apps/widget", None),
+        (f"reg.example.test/apps/widget:v1.2.0@{DIGEST}", "reg.example.test/apps/widget", "v1.2.0"),
+        (f"localhost:5000/widget@{DIGEST}", "localhost:5000/widget", None),
+        (f"[2001:db8::1]:5000/apps/widget@{DIGEST}", "[2001:db8::1]:5000/apps/widget", None),
+        (f"[2001:db8::1]/apps/widget@{DIGEST}", "[2001:db8::1]/apps/widget", None),
+        (f"widget@{DIGEST}", "widget", None),
+        (f"example/widget_x.y__z-w@{DIGEST}", "example/widget_x.y__z-w", None),
+    ],
+)
+def test_image_reference_accepts_an_image_pinned_by_digest(
+    raw: str, name: str, tag: str | None
+) -> None:
+    image = ImageReference.parse(raw)
+    assert (image.name, image.tag, image.digest) == (name, tag, DIGEST)
+    assert str(image) == raw
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "registry.example.test/apps/widget",
+        "registry.example.test/apps/widget:v1.2.0",
+        "https://registry.example.test/apps/widget@" + DIGEST,
+        "https://github.com/example/widget",
+        "registry.example.test/apps/Widget@" + DIGEST,
+        "Example/widget@" + DIGEST,
+        "[2001:db8::1]@" + DIGEST,
+        "[2001:db8::g]/widget@" + DIGEST,
+        "[]/widget@" + DIGEST,
+        "example:tag/widget@" + DIGEST,
+        "registry.example.test/apps/widget@sha256:abc",
+        "registry.example.test/apps/widget@sha256:" + "A" * 64,
+        "registry.example.test/apps/widget@sha512:" + "a" * 128,
+        "<registry.example.test/apps/widget@" + DIGEST + ">",
+        " registry.example.test/apps/widget@" + DIGEST,
+        "registry.example.test/apps/widget@" + DIGEST + "\n",
+        "registry.example.test//widget@" + DIGEST,
+        "registry.example.test/apps/-widget@" + DIGEST,
+        "registry.example.test/apps/widget:-v1@" + DIGEST,
+        "registry.example.test/apps/widget:" + "v" * 129 + "@" + DIGEST,
+        "a" * 256 + "@" + DIGEST,
+        "registry.example.test/apps/widgét@" + DIGEST,
+    ],
+)
+def test_image_reference_refuses_anything_but_an_image_pinned_by_digest(raw: str) -> None:
+    with pytest.raises(ValidationError, match="digest-pinned image reference"):
+        ImageReference.parse(raw)
+
+
+def test_image_reference_refuses_a_hostile_value_in_linear_time() -> None:
+    hostile = "a" + "-a" * 200_000 + "!"
+    started = time.perf_counter()
+    with pytest.raises(ValidationError, match="digest-pinned image reference"):
+        ImageReference.parse(hostile + "/x@" + DIGEST)
+    assert time.perf_counter() - started < 0.5
 
 
 def test_cve_id() -> None:

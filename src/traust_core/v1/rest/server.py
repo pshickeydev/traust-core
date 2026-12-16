@@ -15,11 +15,12 @@ from pathlib import Path
 from traust_core.v1.context import Config, Context, StoreState
 from traust_core.v1.context.serve import hand_config, hand_role, handed_config, handed_role
 from traust_core.v1.data_migrations import DataMigration, DataMigrationError
-from traust_core.v1.errors import ConfigError
+from traust_core.v1.errors import ConfigError, RepositoryError, ValidationError
 from traust_core.v1.models.operations import WorkerId
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.rest.roles import Role
 from traust_core.v1.services.reports import ReportWorker
+from traust_core.v1.services.retention import ORPHAN_GRACE, IncompletePass, Orphans
 
 _REST_EXTRA = {"fastapi", "starlette", "uvicorn"}
 _UNTRUSTED = "this config does not trust its local issuer: set identity.trust_local: true"
@@ -31,13 +32,22 @@ log = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "sweep":
+        if not args.orphans and (args.bind or args.rebind):
+            parser.error("--bind and --rebind belong to --orphans")
+        if args.orphans and args.full:
+            parser.error("--full belongs to the retention pass, not --orphans")
     config = Config.from_file(args.config) if args.config else Config()
     if args.command == "token":
         print(_token(config, args.identity, machine=args.machine))
         return
     if args.command == "sweep":
-        _sweep(config, full=args.full)
+        if args.orphans:
+            _sweep_orphans(config, bind=args.bind, rebind=args.rebind)
+        else:
+            _sweep(config, full=args.full)
         return
     if args.command == "db":
         raise SystemExit(_db_upgrade(Context(config), args))
@@ -149,6 +159,40 @@ def _sweep(config: Config, *, full: bool = False) -> None:
         )
     if not swept.complete:
         raise SystemExit(1)
+
+
+def _sweep_orphans(config: Config, *, bind: bool, rebind: bool) -> None:
+    """The one-shot orphan count: staged artifact bytes no row names, past the grace period;
+    nothing is deleted (that is a follow-up). `bind` first binds the store to this catalog's
+    identity, `rebind` takes it over from another identity. A refusal or a store failure fails
+    the command with its reason, never a traceback; a count a failure ended early also prints
+    what it counted before."""
+    context = Context(config)
+    context.configure_logging()
+    try:
+        orphans = context.orphans(context.unit_of_work(SqlTraustUnitOfWork))
+        if bind or rebind:
+            print(f"the store is bound to catalog {orphans.bind(rebind=rebind)}")
+        found = orphans.sweep()
+    except IncompletePass as e:
+        # what it counted, and why it stopped (the reason, never just its type)
+        print(f"{_orphan_tally(e.found, hint=False)}, stopped on {e.stopped}: {e.reason}")
+        raise SystemExit(1) from e
+    except (ConfigError, RepositoryError, ValidationError) as e:
+        # a string SystemExit prints only its message; the cause stays for whoever catches it
+        raise SystemExit(f"orphan sweep refused: {e}") from e
+    print(_orphan_tally(found))
+
+
+def _orphan_tally(found: Orphans, *, hint: bool = True) -> str:
+    """The count's line; `hint` adds the --bind hint for an unbound store (never on a count a
+    failure stopped, whose reason is what to act on)."""
+    unbound = "; the store is not bound to this catalog's identity (--bind)"
+    return (
+        f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past "
+        f"{ORPHAN_GRACE}, {found.young} still inside it; none deleted"
+        + ("" if found.bound or not hint else unbound)
+    )
 
 
 def _rate_card(config_path: Path | None) -> Path | None:
@@ -293,6 +337,24 @@ def _parser() -> argparse.ArgumentParser:
         "--full",
         action="store_true",
         help="walk each kind from its oldest expired row, ignoring where the last pass stopped",
+    )
+    sweep.add_argument(
+        "--orphans",
+        action="store_true",
+        help="instead, count the staged artifact bytes no row names, past the grace period "
+        "(it deletes nothing)",
+    )
+    sweep.add_argument(
+        "--bind",
+        action="store_true",
+        help="with --orphans, first bind the store to this catalog's identity (once, by the "
+        "catalog that wrote it)",
+    )
+    sweep.add_argument(
+        "--rebind",
+        action="store_true",
+        help="with --orphans, take the store over from the identity it is bound to (a restored "
+        "or cloned catalog has a new one): deliberate, only when this catalog owns the store",
     )
     db = commands.add_parser("db", help="the store's db-contract channel")
     db_commands = db.add_subparsers(dest="db_command", required=True)

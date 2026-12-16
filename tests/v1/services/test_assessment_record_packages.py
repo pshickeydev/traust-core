@@ -28,6 +28,7 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings.identity import IdentityPolicy, canon_repo
 
 engine, context, ref = recording.engine, recording.context, recording.ref
+unchecked = recording.unchecked
 
 ADVISORY = "CVE-2099-0101"
 
@@ -277,7 +278,7 @@ def test_a_fork_filed_where_a_package_less_import_was_is_its_own_fork_finding(
 
 @pytest.mark.parametrize("fork_first", [False, True])
 def test_two_rows_sharing_a_label_are_a_fork_and_an_import(
-    context: Any, ref: UUID, fork_first: bool
+    context: Any, ref: UUID, fork_first: bool, unchecked: None
 ) -> None:
     _store_advisory(context, ADVISORY)
     rows = [_widget("W-1", "package.json"), _widget("W-1", "vendor/widget.js", fork=True)]
@@ -468,7 +469,7 @@ def _stamped(context: Any, finding_ids: list[UUID]) -> dict[UUID, str | None]:
 
 @pytest.mark.parametrize("fork_first", [False, True])
 def test_rows_sharing_a_label_are_each_their_own_dependency(
-    context: Any, ref: UUID, fork_first: bool
+    context: Any, ref: UUID, fork_first: bool, unchecked: None
 ) -> None:
     """A label two rows share names neither's dependency for the other: each is filed against
     its own package, both are stamped, and both are reported created."""
@@ -503,7 +504,7 @@ def test_a_purl_names_the_ecosystem_an_advisory_leaves_ambiguous(
     _link_packages(context, advisory_id, ("npm", "example-widget"), ("pypi", "example-widget"))
     entry = _widget("W-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
     entry["dependency"].pop("ecosystem")
-    assessment = record(context, report(entry), ref, kind)
+    assessment = record(context, report(entry, kind=kind), ref, kind)
     assert assessment.id is not None
     with SqlTraustUnitOfWork(context.database) as uow:
         (occurrence,) = uow.occurrences.list_for_assessment(assessment.id)
@@ -1219,7 +1220,8 @@ def test_a_report_from_before_forks_still_binds_its_fork_row(
     if kept:
         _store_advisory(context, ADVISORY)
     entry = _widget("F-1", "third_party/widget/index.js", fork=True)
-    assessment = record(context, report(entry), ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    secure_code = AssessmentKind.SECURE_CODE_CANONICAL
+    assessment = record(context, report(entry, kind=secure_code), ref, secure_code)
     (found,) = _filed(context, ref, entry)
     with SqlTraustUnitOfWork(context.database) as uow:
         repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
@@ -1263,7 +1265,10 @@ def test_a_canonical_audits_exposure_row_binds_on_the_strict_door(context: Any, 
     row binds on `intake_bindings` and on its finding's page, never refused as uncovered."""
     _store_advisory(context, ADVISORY)
     assessment = record(
-        context, report(_widget("W-1", "package.json")), ref, AssessmentKind.SECURE_CODE_CANONICAL
+        context,
+        report(_widget("W-1", "package.json"), kind=AssessmentKind.SECURE_CODE_CANONICAL),
+        ref,
+        AssessmentKind.SECURE_CODE_CANONICAL,
     )
     services = context.services()
     with SqlTraustUnitOfWork(context.database) as uow:

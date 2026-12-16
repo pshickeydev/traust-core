@@ -20,6 +20,8 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
+from tests.v1.services.test_assessment_record import checked
+from tests.v1.services.test_assessment_record import unchecked as unchecked
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import ReportArtifact
@@ -626,7 +628,7 @@ def recorded_audit(context: Context) -> tuple[Any, tuple[UUID, ...]]:
     ]
     rows = [{k: v for k, v in f.items() if k != "fingerprint"} for f in raw["findings"]]
     rows[0]["evidence"] = [{"code": 'q := "SELECT * FROM t WHERE id = " + id', "language": "go"}]
-    doc = ReportArtifact.parse(json.dumps({**raw, "findings": rows}).encode())
+    doc = ReportArtifact.from_document(checked({**raw, "findings": rows}))
     audit = services.assessment.record(
         doc, ref.id, AssessmentKind.SECURE_CODE_CANONICAL, "skill:audit", "1", provenance()
     )
@@ -753,7 +755,7 @@ def report_doc(rows: list[dict[str, Any]]) -> ReportArtifact:
     raw["remediation_roadmap"] = [
         {**item, "priority": item["priority"].lower()} for item in raw["remediation_roadmap"]
     ]
-    return ReportArtifact.parse(json.dumps({**raw, "findings": rows}).encode())
+    return ReportArtifact.from_document(checked({**raw, "findings": rows}))
 
 
 def test_a_newer_unreadable_report_leaves_the_older_reports_prose(context: Context) -> None:
@@ -845,7 +847,9 @@ def test_report_less_occurrences_cost_the_prose_read_nothing(context: Context) -
     assert statements() == few
 
 
-def test_rows_sharing_a_label_each_give_their_own_finding_its_prose(context: Context) -> None:
+def test_rows_sharing_a_label_each_give_their_own_finding_its_prose(
+    context: Context, unchecked: None
+) -> None:
     """Two rows may share a label while naming different findings: each finding's page and
     fix hint read its own row, never the other's (the per-row binding, Qodo #554)."""
     services = context.services()

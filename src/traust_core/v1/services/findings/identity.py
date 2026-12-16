@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable, Sequence
 from uuid import UUID
 
+from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.findings import (
     ExposureKey,
@@ -66,6 +67,19 @@ def title_similarity(a: str | None, b: str | None) -> float:
 def location_anchor(location: FingerprintLocation) -> str:
     """`path`, else `resource`: an IaC resource name survives its file moving."""
     return canon_path(location.path) or canon_path(location.resource)
+
+
+def require_anchor(locations: Sequence[FingerprintLocation]) -> None:
+    """Intake's refusal of a finding no location anchors: every path is a repo-root marker,
+    which canonicalizes to empty and collapses its identity to (repo, '', cwe)."""
+    if not any(location_anchor(loc) for loc in locations):
+        raise ValidationError(
+            "refusing to fingerprint a finding with no usable location: every path in "
+            f"{[loc.path for loc in locations]!r} canonicalizes to empty. Name the "
+            "artifact the finding concerns, or use a controlled pseudo-path from "
+            "traust-contracts enums/v1/repo-scope-path.json "
+            f"({', '.join(contracts.enum_values('repo-scope-path'))})"
+        )
 
 
 def primary_cwe(finding: FingerprintInput) -> str:
@@ -148,17 +162,11 @@ class IdentityPolicy:
     def match_key(self, finding: FingerprintInput, *, strict: bool = False) -> Fingerprint:
         """The current recipe; a distro package's adds its distribution and a fork's its
         marker, each only when set. strict refuses a finding with no usable location."""
-        paths = _paths_v3(finding)
-        if strict and not paths:
-            raise ValidationError(
-                "refusing to fingerprint a finding with no usable location: every path in "
-                f"{[loc.path for loc in finding.locations]!r} canonicalizes to empty. Name the "
-                "artifact the finding concerns, or use a controlled pseudo-path from "
-                "traust-contracts enums/v1/repo-scope-path.json"
-            )
+        if strict:
+            require_anchor(finding.locations)
         digest = _digest(
             finding.repo,
-            paths,
+            _paths_v3(finding),
             _cwe_v3(finding),
             fork=finding.fork,
             distribution=finding.distribution,

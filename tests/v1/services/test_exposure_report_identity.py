@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.engine import Engine
 
+from tests.v1.services.test_assessment_record import checked
 from tests.v1.services.test_exposure_impact import (
     GHSA,
     SAMPLE,
@@ -67,7 +68,7 @@ def _report(path: str = "go.mod") -> SecurityAuditArtifact:
         k: (1 if k == "high" else 0) for k in body["executive_summary"]["severity_counts"]
     }
     body["remediation_roadmap"] = [{**body["remediation_roadmap"][0], "addresses": [first["id"]]}]
-    return SecurityAuditArtifact.from_document(body)
+    return SecurityAuditArtifact.from_document(checked(body))
 
 
 def _services(engine: Engine, tmp_path: Path) -> Any:
@@ -223,7 +224,7 @@ def _audit_of(*rows: dict[str, Any]) -> SecurityAuditArtifact:
         for k in body["executive_summary"]["severity_counts"]
     }
     body["remediation_roadmap"] = [{**body["remediation_roadmap"][0], "addresses": ids}]
-    return SecurityAuditArtifact.from_document(body)
+    return SecurityAuditArtifact.from_document(checked(body))
 
 
 def _row(label: str, path: str, vector: str, **dependency: Any) -> dict[str, Any]:
@@ -301,11 +302,11 @@ def test_one_advisory_across_scanning_points_is_one_finding_with_each_its_own_ev
         )
     )
     audit = _audit_of(
-        _row("GRPC-1", "go.mod", VECTOR),
-        _row("FORK-1", "third_party/grpc/server.go", V_FORK, fork=True),
-        _row("LIB-A", "Containerfile", V_A, module="example-lib", ecosystem="rpm",
+        _row("GRPC-0123456-001", "go.mod", VECTOR),
+        _row("FORK-0123456-001", "third_party/grpc/server.go", V_FORK, fork=True),
+        _row("LIB_A-0123456-001", "Containerfile", V_A, module="example-lib", ecosystem="rpm",
              purl="pkg:rpm/vendor-a/example-lib@1.0-1?arch=x86_64"),
-        _row("LIB-B", "Containerfile", V_B, module="example-lib", ecosystem="rpm",
+        _row("LIB_B-0123456-001", "Containerfile", V_B, module="example-lib", ecosystem="rpm",
              purl="pkg:rpm/vendor-b/example-lib@1.0-1?arch=x86_64"),
     )  # fmt: skip
     scan_id = recorded(swept, AssessmentKind.VULN_SCAN_CANONICAL, 21)
@@ -335,8 +336,18 @@ def test_one_advisory_across_scanning_points_is_one_finding_with_each_its_own_ev
         audit,
         advisories=services.findings._advisories,
     )
-    own = dict(zip(["GRPC-1", "FORK-1", "LIB-A", "LIB-B"], rows, strict=True))
-    assert len(set(own.values())) == 4 and own["GRPC-1"] == finding_id
-    for label, vector in (("FORK-1", V_FORK), ("LIB-A", V_A), ("LIB-B", V_B)):
+    own = dict(
+        zip(
+            ["GRPC-0123456-001", "FORK-0123456-001", "LIB_A-0123456-001", "LIB_B-0123456-001"],
+            rows,
+            strict=True,
+        )
+    )
+    assert len(set(own.values())) == 4 and own["GRPC-0123456-001"] == finding_id
+    for label, vector in (
+        ("FORK-0123456-001", V_FORK),
+        ("LIB_A-0123456-001", V_A),
+        ("LIB_B-0123456-001", V_B),
+    ):
         view = views[own[label]]
         assert view.cvss is not None and view.cvss.vector == vector  # its own basis

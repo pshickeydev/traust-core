@@ -5,30 +5,56 @@ pruned document keeps its row (id, digest, uri) and its content answers 404, whi
 still reads. Kinds the config does not name are kept forever, and assessment-held documents are
 never pruned — they are the audit record, not a cadence's snapshot.
 
-A window bounds the bytes some artifact row names. Bytes no row names — a report's companions,
-written beside it under `artifacts/<schema>/<digest>-<kind>` — are the orphaned-object GC's,
-which is still a NEED in `services.artifact_publishing`.
+A window bounds the bytes some artifact row names. Bytes no row names are what a recording left
+when its transaction rolled back after staging; `OrphanedObjects` counts those older than a
+grace period (deleting them is a follow-up) and reports whether the store is bound to this
+database's engine identity (`repositories.sql.store_identity`). A recorded security audit's
+Markdown has a row of its own beside the JSON, so it counts like any staged key; other
+rendered companions, which never get a row, are left alone.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
+from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from enum import StrEnum
 from uuid import UUID
 
-from traust_core.v1.errors import NotFoundError, RepositoryError, ValidationError
+from traust_core.v1.errors import (
+    ConfigError,
+    IntegrityError,
+    NotFoundError,
+    RepositoryError,
+    ValidationError,
+)
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.base import Dto
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore, ReclamationCheck
+from traust_core.v1.repositories.objects.store import (
+    CreateOnly,
+    Locates,
+    ObjectKey,
+    ObjectStore,
+    ReclamationCheck,
+    WriteTimes,
+)
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
-from traust_core.v1.services.artifact_publishing import ArtifactLane
+from traust_core.v1.services.artifact_publishing import ArtifactLane, staged_key
 
 log = logging.getLogger(__name__)
 _BATCH = 500  # expired documents read per page of one kind's pass
 _CURSOR = "state/retention/{kind}.json"  # where a kind's pass resumes, in the store it prunes
+# Staging and its transaction share one call; bytes younger than this may still be published.
+ORPHAN_GRACE = timedelta(days=7)
+_ARTIFACTS = "artifacts"
+# The database the store's orphans are judged against: {"identity": "<store_identity>"}
+_CATALOG = "state/orphans/catalog.json"
+# What `store_identity` writes, and so all a marker may name (no control characters)
+_IDENTITY = re.compile(r"postgresql:[0-9]+:[0-9]+|sqlite:[0-9]+:[0-9]+:/[^\x00-\x1f\x7f]*")
 
 
 class Pruned(Dto):
@@ -207,3 +233,157 @@ class ArtifactRetention:
             self._objects.put(key, json.dumps(document).encode())
         except RepositoryError as e:
             log.warning("artifact retention kind=%s: cursor not saved (%s)", kind, type(e).__name__)
+
+
+class UnreadableBinding(RepositoryError):
+    """The store's marker was read but names no database identity: only a deliberate --rebind
+    replaces it (a failed or racing read never is)."""
+
+
+class OrphanAge(StrEnum):
+    """How old unnamed staged bytes are; each is a tally `Orphans` reports."""
+
+    ORPHANED = "orphaned"  # past ORPHAN_GRACE
+    YOUNG = "young"  # inside it: an upload may still be publishing
+
+
+class Orphans(Dto):
+    """One orphan count: artifact objects listed, staged bytes no row names past the grace
+    period, those still inside it, and whether the store is bound to this database's
+    identity."""
+
+    listed: int = 0
+    orphaned: int = 0
+    young: int = 0
+    bound: bool = False
+
+
+class IncompletePass(RepositoryError):
+    """A store or database failure ended the orphan count early. `found` is what it counted
+    before, `stopped` the failure's type and `reason` its message; the cause is chained."""
+
+    def __init__(self, found: Orphans, cause: Exception) -> None:
+        super().__init__(f"the orphan count stopped after {found.listed} listed: {cause}")
+        self.found = found
+        self.stopped = type(cause).__name__
+        self.reason = str(cause)
+
+
+class OrphanedObjects:
+    """Count the staged artifact bytes no row names, past `ORPHAN_GRACE`: what a recording left
+    when its transaction rolled back after staging. This release only counts them; deleting
+    them is a follow-up. The store is bound to this database's engine identity (`bind`;
+    `repositories.sql.store_identity`, which a restored, cloned or copied database never
+    shares), so the count reports whether this database is the one the store belongs to."""
+
+    def __init__(self, objects: ObjectStore, uow: AssessmentsUnitOfWork, clock: Clock) -> None:
+        self._objects = objects
+        self._rows = ArtifactLane(uow)
+        self._clock = clock
+
+    def bind(self, *, rebind: bool = False) -> str:
+        """Bind the store to this database's identity: an operator's call, made once. The
+        marker is created only where none is, so racing binds never both win. A store bound to
+        another identity (or whose marker is unreadable) is re-bound only with `rebind`: a
+        maintenance handoff, made after the former database stopped using the store. Refused
+        when the identity can't be read whole."""
+        self._rows.require_durable()
+        identity = self._rows.identity()
+        if not isinstance(self._objects, CreateOnly):
+            raise ConfigError("the object store cannot create a key only where none is")
+        marker = ObjectKey.parse(_CATALOG)
+        payload = json.dumps({"identity": identity}).encode()
+        try:
+            bound = self._bound_to()
+        except UnreadableBinding:
+            if not rebind:
+                raise
+            self._objects.put(marker, payload)
+            log.warning("orphan store re-bound to catalog %s over an unreadable marker", identity)
+            return identity
+        if bound == identity:
+            return identity
+        if bound is not None and not rebind:
+            raise ConfigError(
+                f"the store is bound to catalog {bound}, not {identity}: re-bind deliberately "
+                "(--rebind) only if this catalog now owns it"
+            )
+        if bound is not None:
+            self._objects.put(marker, payload)
+            log.warning("orphan store re-bound from catalog %s to %s", bound, identity)
+        elif not self._objects.put_new(marker, payload) and self._bound_to() != identity:
+            raise ConfigError("another catalog bound the store first")
+        return identity
+
+    def sweep(self) -> Orphans:
+        """Count the orphans; delete nothing. A store or database failure mid-count raises
+        `IncompletePass`, carrying what it counted."""
+        self._rows.require_durable()
+        if not isinstance(self._objects, WriteTimes):
+            raise ConfigError("the object store cannot tell when bytes were written")
+        tally: Counter[str] = Counter()
+        bound = False
+        cutoff = self._clock.now() - ORPHAN_GRACE
+        try:
+            self._objects.ready()
+            staged: dict[str, OrphanAge] = {}
+            for key in self._objects.list(_ARTIFACTS):
+                tally["listed"] += 1
+                if not staged_key(str(key)):
+                    continue
+                try:
+                    written = self._objects.written_at(key)
+                except ValidationError:
+                    continue  # a key that resolves outside the store is never touched
+                if written is None:
+                    continue
+                staged[str(key)] = OrphanAge.YOUNG if written > cutoff else OrphanAge.ORPHANED
+            # The rows are read once, after the walk: append-only, so a row committed while
+            # the walk ran is seen, and nothing is read twice.
+            identity, uris = self._rows.identified_uris()
+            bound = identity is not None and self._bound_to() == identity
+            named = _located(uris, self._objects)
+            tally.update(age.value for key, age in staged.items() if key not in named)
+        except (RepositoryError, ValidationError) as e:
+            raise IncompletePass(Orphans(**tally, bound=bound), e) from e
+        found = Orphans(**tally, bound=bound)
+        if found.orphaned or found.young:
+            log.info(
+                "orphan count listed=%d orphaned=%d young=%d",
+                found.listed,
+                found.orphaned,
+                found.young,
+            )
+        return found
+
+    def _bound_to(self) -> str | None:
+        marker = ObjectKey.parse(_CATALOG)
+        if not self._objects.exists(marker):  # a never-written local root holds no marker
+            return None
+        for attempt in range(2):
+            try:
+                raw = self._objects.get(self._objects.stat(marker))
+                break
+            except NotFoundError:
+                return None
+            except IntegrityError as e:  # re-bound between the two reads: read it again
+                if attempt:
+                    raise RepositoryError("the store's catalog binding changed while read") from e
+        try:
+            identity = json.loads(raw)["identity"]
+            if not isinstance(identity, str) or not _IDENTITY.fullmatch(identity):
+                # never an identity core writes: never echoed into a refusal or a log line
+                raise TypeError("identity is not a store identity")
+            return identity
+        except (ValueError, KeyError, TypeError, RecursionError) as e:
+            raise UnreadableBinding("the store's catalog binding is unreadable") from e
+
+
+def _located(uris: set[str], objects: ObjectStore) -> set[str]:
+    """The keys rows locate in `objects`: a uri that is the key itself, or an absolute location
+    the store says is its own (`Locates.key_at`: this root, bucket and prefix). A digest only
+    verifies the bytes at a row's own location, so it never names a key."""
+    located = {uri for uri in uris if "://" not in uri}
+    if isinstance(objects, Locates):
+        located |= {str(key) for uri in uris if "://" in uri if (key := objects.key_at(uri))}
+    return located

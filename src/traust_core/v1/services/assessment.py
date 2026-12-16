@@ -39,6 +39,7 @@ from traust_core.v1.models.assessment import (
     ASSESSMENT_DEGRADED,
     REBASELINED_KINDS,
     RECORDED_SCHEMAS,
+    REPORT_PROFILES,
     REPORTED_FINDINGS,
     Artifact,
     Assessment,
@@ -132,8 +133,14 @@ from traust_core.v1.services.portfolio import Inventory
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import StoredAdvisories
     from traust_core.v1.services.operations import OpsService
+    from traust_core.v1.services.reporting import ReportingService
 
 log = logging.getLogger(__name__)
+
+# The kinds whose report Core's report checks (`ReportingService.check`) gate before recording.
+_CHECKED_REPORTS = frozenset(
+    {AssessmentKind.SECURE_CODE_CANONICAL, AssessmentKind.CONTAINER, AssessmentKind.RPM}
+)
 
 AUDIT_LINT = Lint(
     {
@@ -209,8 +216,10 @@ class AssessmentService:
         rating: RatingPolicy | None = None,  # rate_threats only
         recording: OpsService | None = None,
         advisories: StoredAdvisories | None = None,  # record doors: report dependency identity
+        reporting: ReportingService | None = None,  # record doors: report content checks
     ) -> None:
         self._advisories = advisories
+        self._reporting = reporting
         self._uow = uow
         self._inventory = Inventory(uow, hosts)
         self._log = AssessmentLog(uow)
@@ -917,6 +926,8 @@ class AssessmentService:
         if schema == ThreatModelArtifact.schema:
             contracts.validate_json("threat-model#/$defs/canonical_write", written.payload)
         elif schema == ReportArtifact.schema:
+            if kind in _CHECKED_REPORTS:
+                self._check_report(written, kind)
             for source in (doc,) if written is doc else (doc, written):
                 document = contracts.validate_json(schema, source.payload)
                 for finding in document["findings"]:
@@ -927,13 +938,39 @@ class AssessmentService:
                     f"{schema}#/$defs/canonical_write/allOf/1/properties/{collection}",
                     document[collection],
                 )
-        if artifact is not None:
+        # A reference carries no rendered companions; staging the document writes them.
+        if artifact is not None and (self._publisher is None or not self._publisher.renders(doc)):
             return doc, artifact
         if self._publisher is None:
             raise ConfigError(f"recording {doc.name} needs a publisher to publish it")
         if self._publisher._uow is not self._uow:
             raise ConfigError("recording needs assessment and publisher to share a unit of work")
         return written, self._publisher.stage(written)
+
+    def _check_report(self, doc: AssessmentArtifact, kind: AssessmentKind) -> None:
+        """Refuse, before anything is staged, a report of another kind's profile (the checks
+        read the profile) or failing the checks `reporting validate` runs; warnings don't."""
+        if self._reporting is None:
+            raise ConfigError(f"recording {doc.name} needs Core's report checks (reporting)")
+        profile, stated = REPORT_PROFILES[kind], doc.metadata.audit_profile
+        unstated_code = stated is None and kind == AssessmentKind.SECURE_CODE_CANONICAL
+        if stated != profile and not unstated_code:
+            raise ValidationError(
+                f"a {kind} assessment holds a {profile}-profile report "
+                f"(metadata.audit_profile {str(profile)!r}), not {stated!r}"
+            )
+        checked = self._reporting.check(doc)
+        if checked.errors:
+            raise ValidationError(
+                f"the {doc.name} document fails {len(checked.errors)} of Core's report checks: "
+                + "; ".join(checked.errors)
+            )
+        if checked.warnings:
+            log.info(
+                "the %s document passes Core's report checks with %d warning(s)",
+                doc.name,
+                len(checked.warnings),
+            )
 
     def _recorded(
         self, assessment: Assessment, schema: str, digests: tuple[str, ...]
@@ -977,7 +1014,10 @@ class AssessmentService:
                 prepared, reference = self._prepare_record(doc, assessment, artifact)
                 assert isinstance(reference, ArtifactRef)
                 doc, artifact_id = prepared, reference.id
-            recorded, report = self._log.add(assessment, artifact_id, digest, document=doc)
+            companions = artifact.companions if isinstance(artifact, StagedArtifact) else ()
+            recorded, report = self._log.add(
+                assessment, artifact_id, digest, document=doc, companions=companions
+            )
             uow.commit()
         return self._read(recorded), report
 

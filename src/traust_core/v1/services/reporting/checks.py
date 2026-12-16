@@ -21,14 +21,17 @@ import pydantic
 from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
 
 from traust_core.v1 import contracts
-from traust_core.v1.errors import UnresolvedTargetError
+from traust_core.v1.errors import UnresolvedTargetError, ValidationError
 from traust_core.v1.models.base import Dto
 from traust_core.v1.models.component_target import normalize_module_path, parse_component_purl
 from traust_core.v1.models.cvss import cvss_computed_score, severity_of
+from traust_core.v1.models.integrity import FingerprintInput
 from traust_core.v1.models.ledger import DocumentVerification
-from traust_core.v1.models.vocabulary import ImpactClassification, Severity
+from traust_core.v1.models.values import ImageReference
+from traust_core.v1.models.vocabulary import AuditProfile, ImpactClassification, Severity
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
+from traust_core.v1.services.findings.identity import require_anchor
 
 Report = dict[str, Any]
 
@@ -52,6 +55,10 @@ LLM_INTEGRATION = "llm-integration"
 # Severity and dependency evidence rules (CVSS remediation plan step 6), for reports and scans
 # dated from this day; earlier ones are not corrected.
 SEVERITY_EVIDENCE_SINCE = "2026-12-21"
+# What Core's record door refuses on a new write is an error for audits dated from this day;
+# earlier ones keep validating (a repo-root location only warns, per the contract's staging).
+CANONICAL_WRITE_SINCE = "2026-12-15"
+_EFFORT = "report#/$defs/effort"
 _ELIMINATING = frozenset(
     {ImpactClassification.VERSION_NOT_IN_RANGE, ImpactClassification.NOT_IMPORTED}
 )
@@ -350,6 +357,41 @@ def check_severity_evidence(stated: StatedEvidence | None, result: ReportValidat
         _check_cvss(finding, name, result)
 
 
+def _legacy_effort(where: str, field: str, value: object) -> str | None:
+    if not contracts.schema_errors(_EFFORT, value):
+        return None
+    sizes = ", ".join(s for s in contracts.schema("report")["$defs"]["effort"]["enum"] if s)
+    return (
+        f"{where}: {field} {value!r} is a legacy label Core refuses on a new write — state a "
+        f"size ({sizes}), or null when the size is unknown; blocking is the separate "
+        "blocked_external flag"
+    )
+
+
+def check_canonical_write(report: Report, result: ReportValidation) -> None:
+    """What Core's record door refuses on a new write, so a session fixes it before recording:
+    a finding no location anchors (intake's identity rule) and a legacy effort label (the
+    canonical-write contract's `effort`)."""
+    new = _audited_since(report.get("metadata") or {}, CANONICAL_WRITE_SINCE)
+    findings = report.get("findings", [])
+    for i, f in enumerate(findings):
+        try:
+            require_anchor(FingerprintInput.from_report(f, None).locations)
+        except ValidationError as refused:
+            (result.error if new else result.warn)(f"findings[{i}] ({f.get('id')}): {refused}")
+    if not new:
+        return
+    efforts = [
+        (f"findings[{i}] ({f.get('id')})", "remediation_effort", f) for i, f in enumerate(findings)
+    ] + [
+        (f"remediation_roadmap[{j}]", "effort", item)
+        for j, item in enumerate(report.get("remediation_roadmap", []))
+    ]
+    for where, name, entry in efforts:
+        if name in entry and (message := _legacy_effort(where, name, entry[name])):
+            result.error(message)
+
+
 def _gate(
     meta: dict[str, Any],
     *,
@@ -415,7 +457,8 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
     if missing:
         result.error(f"Findings not listed in any findings_summary entry: {sorted(missing)}")
 
-    for item in report.get("remediation_roadmap", []):
+    # the contract requires a roadmap item even on a clean report, where it can address no finding
+    for item in report.get("remediation_roadmap", []) if findings else ():
         for fid in item.get("addresses", []):
             if fid not in finding_id_set:
                 result.error(f"remediation_roadmap references unknown finding ID: {fid}")
@@ -451,6 +494,7 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
                     )
 
     check_severity_evidence(StatedEvidence.of_report(report), result)
+    check_canonical_write(report, result)
 
     lb = report.get("metadata", {}).get("loc_breakdown")
     if lb and lb.get("by_language"):
@@ -463,6 +507,7 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
 
     # A warning, not an error, so historical reports keep validating.
     repo_raw = str((report.get("metadata") or {}).get("repository") or "")
+    container = _is_container(report)
     if repo_raw:
         if repo_raw.startswith("<") or repo_raw.rstrip().endswith(">"):
             result.warn(
@@ -474,8 +519,10 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
                 "metadata.repository contains whitespace/multiple URLs "
                 f"({repo_raw[:80]!r}) — use exactly one repository URL"
             )
-        elif not re.match(r"^(https?://|git@)", repo_raw.strip()) and not _is_local_fixture_url(
-            repo_raw
+        elif (
+            not container
+            and not re.match(r"^(https?://|git@)", repo_raw.strip())
+            and not _is_local_fixture_url(repo_raw)
         ):
             result.warn(
                 f"metadata.repository ({repo_raw[:80]!r}) is not a URL — "
@@ -514,7 +561,11 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
             "(SHORTSHA component of canonical finding IDs)"
         )
 
-    if _gate(meta, legacy=CONSISTENCY_MIN_VERSION) and "peach_isolation_review" not in report:
+    if (
+        _gate(meta, legacy=CONSISTENCY_MIN_VERSION)
+        and _isolation_reviewed(meta)
+        and "peach_isolation_review" not in report
+    ):
         result.error(
             "peach_isolation_review is required for harness >= 0.15.0 — "
             "record {applicable: false, rationale: <why>} for "
@@ -525,9 +576,20 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
     _cross_validate_review_surfaces(report, result)
 
 
+def _isolation_reviewed(meta: dict[str, Any]) -> bool:
+    """Whether the audit's profile records a PEACH review: a packaging repository (rpm) is no
+    tenant boundary (contracts: peach_isolation_review)."""
+    return meta.get("audit_profile") != AuditProfile.RPM
+
+
+def _is_container(report: Report) -> bool:
+    return (report.get("metadata") or {}).get("audit_profile") == AuditProfile.CONTAINER
+
+
 def check_metadata_repository(report: Report, result: ReportValidation) -> None:
     """`metadata.repository` is the first field of the cross-scan fingerprint, so a malformed
-    value silently yields a wrong identity: an error."""
+    value silently yields a wrong identity: an error. A container audit names its image pinned
+    by digest there (the container profile), any other audit its repository URL."""
     repo = (report.get("metadata") or {}).get("repository")
     if repo is None or not str(repo).strip():
         result.error(
@@ -544,6 +606,16 @@ def check_metadata_repository(report: Report, result: ReportValidation) -> None:
             f"({s[:60]}) — the brackets are hashed into the fingerprint. "
             "Strip them."
         )
+        return
+    if _is_container(report):
+        try:
+            ImageReference.parse(repo_raw)
+        except ValidationError:
+            result.error(
+                f"metadata.repository {repo_raw[:100]!r} is not a digest-pinned image reference "
+                "(<registry>/<namespace>/<image>@sha256:<64 hex>) — a container audit's "
+                "identity is its image's manifest digest, never a tag or a source URL"
+            )
         return
     if _is_local_fixture_url(repo_raw):
         result.warn(
@@ -1495,7 +1567,11 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
             "Strict: metadata.repository missing — org-index and repo-graph "
             "cannot attribute this report to a repository"
         )
-    elif not _repository_parses(repo_url) and not _is_local_fixture_url(repo_raw):
+    elif (
+        not _is_container(report)
+        and not _repository_parses(repo_url)
+        and not _is_local_fixture_url(repo_raw)
+    ):
         result.warn(
             f"Strict: metadata.repository {repo_url!r} does not parse as "
             "https://<host>/<org>/<repo> — build_org_index.py skips such "
@@ -1542,10 +1618,11 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
             "counts feed the campaign dashboards"
         )
     if "peach_isolation_review" not in report:
-        result.warn(
-            "Strict: missing 'peach_isolation_review' (record applicable:false "
-            "with rationale if the component is single-tenant)"
-        )
+        if _isolation_reviewed(meta):
+            result.warn(
+                "Strict: missing 'peach_isolation_review' (record applicable:false "
+                "with rationale if the component is single-tenant)"
+            )
     else:
         pr = report["peach_isolation_review"]
         rationale = str(pr.get("rationale") or "")

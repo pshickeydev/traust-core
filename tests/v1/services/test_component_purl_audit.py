@@ -197,6 +197,7 @@ def _stack(
         publisher=ArtifactPublisher(PublishSpecs(PublishSpec(SecurityAuditArtifact)), objects, uow),
         findings=findings,
         recording=ops,
+        reporting=ReportingService((), None),
     )
     return assessments, ops, runner
 

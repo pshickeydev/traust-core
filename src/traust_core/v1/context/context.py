@@ -60,6 +60,7 @@ from traust_core.v1.errors import (
     StoreRefused,
     ValidationError,
 )
+from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import (
     AdrRegistryArtifact,
     BelowRangePacketsArtifact,
@@ -85,6 +86,7 @@ from traust_core.v1.models.artifacts import (
     PrivProfileArtifact,
     ProductDefinitionsMapArtifact,
     RemediationArtifact,
+    RenderFormat,
     RepoLivenessArtifact,
     ReportArtifact,
     RepoStateArtifact,
@@ -178,6 +180,7 @@ from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
+    Companion,
     PublishSpec,
     PublishSpecs,
     RedactionPolicy,
@@ -283,7 +286,7 @@ from traust_core.v1.services.remediation_scheduling import RemediationScheduling
 from traust_core.v1.services.repo_checkout import RepoCheckoutService
 from traust_core.v1.services.reporting import ReportingService
 from traust_core.v1.services.reports import ReportService
-from traust_core.v1.services.retention import ArtifactRetention
+from traust_core.v1.services.retention import ArtifactRetention, OrphanedObjects
 from traust_core.v1.services.validation import ValidationRecords, ValidationService
 
 log = logging.getLogger(__name__)
@@ -863,6 +866,9 @@ class Context:
             atlas_catalog=self.atlas_catalog,
         )
 
+    def _security_audit_markdown(self, doc: SecurityAuditArtifact) -> bytes:
+        return self.reporting.render(doc, RenderFormat.MARKDOWN).encode()
+
     @cached_property
     def _store_engine(self) -> Engine:
         """The configured store's engine - one pool per Context, shared by the
@@ -1090,6 +1096,10 @@ class Context:
             return None
         return ArtifactRetention(self.object_store, uow, self.clock, windows)
 
+    def orphans(self, uow: AssessmentsUnitOfWork) -> OrphanedObjects:
+        """The pass over staged artifact bytes no row names."""
+        return OrphanedObjects(self.object_store, uow, self.clock)
+
     def services(self) -> Services:
         return self._wire(SqlTraustUnitOfWork(self.database), PortfolioPolicy())
 
@@ -1221,7 +1231,12 @@ class Context:
                 PublishSpecs(
                     PublishSpec(CloudConfigAuditArtifact),
                     PublishSpec(ReportArtifact),
-                    PublishSpec(SecurityAuditArtifact),
+                    PublishSpec(
+                        SecurityAuditArtifact,
+                        companions=(
+                            Companion(ResultKind.SECURITY_AUDIT_MD, self._security_audit_markdown),
+                        ),
+                    ),
                     PublishSpec(VulnFindingsArtifact),
                     PublishSpec(ThreatModelArtifact),
                     PublishSpec(IsolationReviewArtifact),
@@ -1239,6 +1254,7 @@ class Context:
             rating=rating,
             recording=ops,
             advisories=StoredAdvisories(uow),
+            reporting=self.reporting,
         )
         portfolio = PortfolioService(
             uow,

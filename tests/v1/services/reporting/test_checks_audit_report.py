@@ -176,6 +176,19 @@ def test_cross_check_violations(change: Callable[[Doc], Any], expected: str) -> 
     assert any(expected in e for e in result.errors), result.errors
 
 
+def test_a_clean_reports_required_roadmap_item_addresses_no_finding() -> None:
+    report = valid_report()
+    report["findings"] = []
+    report["findings_summary"] = [
+        {**row, "count": 0, "finding_ids": []} for row in report["findings_summary"]
+    ]
+    report["executive_summary"]["severity_counts"] = dict.fromkeys(
+        report["executive_summary"]["severity_counts"], 0
+    )
+    report["remediation_roadmap"] = [{**report["remediation_roadmap"][0], "addresses": ["hygiene"]}]
+    assert _cross(report).errors == []
+
+
 def test_peach_review_findings_must_agree_with_applicability() -> None:
     report = _mutated(
         valid_report,
@@ -446,6 +459,76 @@ def test_metadata_repository_is_the_fingerprint_root(repository: str | None, err
     assert [error in e for e in result.errors] == ([True] if error else [])
 
 
+IMAGE = "registry.example.test/widget/widget-operator@sha256:" + "0123456789abcdef" * 4
+
+
+def container_report() -> Doc:
+    """`valid_report` as the container skill writes it: the image pinned by digest names the
+    target and its digest hex is the commit."""
+    report = valid_report()
+    report["metadata"].update(
+        audit_profile="container", repository=IMAGE, commit="0123456789abcdef" * 4
+    )
+    return report
+
+
+@pytest.mark.parametrize(
+    ("repository", "error"),
+    [
+        (IMAGE, None),
+        (IMAGE.replace("@", ":v1.2.0@"), None),
+        ("registry.example.test:5000/apps/widget@sha256:" + "a" * 64, None),
+        ("registry.example.test/widget/widget-operator:v1.2.0", "not a digest-pinned image"),
+        ("https://github.com/example/widget-operator", "not a digest-pinned image"),
+        ("file:///fixtures/canaries/example-app", "not a digest-pinned image"),
+        ("registry.example.test/widget/widget-operator@sha256:abc", "not a digest-pinned image"),
+        (IMAGE + " ", "not a digest-pinned image"),
+        (f"<{IMAGE}>", "wrapped in markdown autolink brackets"),
+        (None, "metadata.repository is absent"),
+    ],
+)
+def test_a_container_audits_repository_is_its_image_pinned_by_digest(
+    repository: str | None, error: str | None
+) -> None:
+    result = ReportValidation("<test>")
+    meta = {"audit_profile": "container", "repository": repository}
+    check_metadata_repository({"metadata": meta}, result)
+    assert [error in e for e in result.errors] == ([True] if error else [])
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize("profile", ["code", "rpm", None])
+def test_an_image_reference_is_no_repository_for_any_other_profile(profile: str | None) -> None:
+    result = ReportValidation("<test>")
+    check_metadata_repository({"metadata": {"audit_profile": profile, "repository": IMAGE}}, result)
+    assert [e for e in result.errors if "does not look like a" in e] != []
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_container_audit_passes_the_file_door_with_no_url_advice(
+    reporting: ReportingService, tmp_path: Path, strict: bool
+) -> None:
+    (result,) = reporting.validate_reports(
+        write(tmp_path, "widget-container-audit.json", container_report()), strict=strict
+    )
+    assert result.passed, result.errors
+    advice = [w for w in result.warnings if "metadata.repository" in w]
+    assert advice == []
+
+
+def test_a_container_audit_naming_a_source_url_fails_the_file_door(
+    reporting: ReportingService, tmp_path: Path
+) -> None:
+    report = container_report()
+    report["metadata"]["repository"] = "https://github.com/example/widget-operator"
+    (result,) = reporting.validate_reports(write(tmp_path, "widget-container-audit.json", report))
+    assert [e for e in result.errors if "metadata.repository" in e] == [
+        "metadata.repository 'https://github.com/example/widget-operator' is not a "
+        "digest-pinned image reference (<registry>/<namespace>/<image>@sha256:<64 hex>) — a "
+        "container audit's identity is its image's manifest digest, never a tag or a source URL"
+    ]
+
+
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize(
     "repository",
@@ -695,3 +778,37 @@ def test_a_valid_report_round_trips_through_json(
     path = tmp_path / "report.json"
     path.write_text(json.dumps(valid_report(), indent=2), encoding="utf-8")
     assert reporting.validate_reports(path)[0].passed
+
+
+@pytest.mark.parametrize(
+    ("repository", "error"),
+    [
+        ("https://git.example.test/rpms/widget", None),
+        ("https://git.example.test/centos-stream/rpms/widget", None),
+        ("registry.example.test/widget@sha256:" + "0" * 64, "does not look like a"),
+        ("widget", "does not look like a"),
+    ],
+)
+def test_an_rpm_audits_repository_is_its_dist_git_url(repository: str, error: str | None) -> None:
+    result = ReportValidation("<test>")
+    meta = {"audit_profile": "rpm", "repository": repository}
+    check_metadata_repository({"metadata": meta}, result)
+    assert [error in e for e in result.errors] == ([True] if error else [])
+
+
+@pytest.mark.parametrize(
+    ("profile", "required"),
+    [("rpm", False), ("code", True), ("container", True), (None, True)],
+)
+def test_the_peach_review_is_required_from_0_15_except_on_an_rpm_audit(
+    context: CheckContext, profile: str | None, required: bool
+) -> None:
+    """A packaging repository is no tenant boundary (contracts: peach_isolation_review)."""
+    r = consistency_report()
+    del r["peach_isolation_review"]
+    if profile is not None:
+        r["metadata"]["audit_profile"] = profile
+    errors = [e for e in _cross(r).errors if "peach_isolation_review is required" in e]
+    assert bool(errors) is required
+    warned = [w for w in _strict_warnings(r, context) if "peach_isolation_review" in w]
+    assert bool(warned) is required

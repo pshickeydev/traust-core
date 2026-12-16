@@ -21,6 +21,7 @@ from sqlalchemy.engine import Engine
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
 from tests.v1.services.findings.test_reads import service as finding_service
+from tests.v1.services.test_assessment_record import REPORT_CHECKS, checked
 from traust_core.v1.errors import NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import BenchmarkTargetArtifact, SecurityAuditArtifact
 from traust_core.v1.models.assessment import AssessmentKind
@@ -121,7 +122,9 @@ def bench(engine: Engine) -> Bench:
     findings = finding_service(engine)
     service = DetectionQualityService(uow, findings, publisher)
     # a campaign audit holds re-audit identity moves, so recording it needs the finding service
-    assessments = AssessmentService(findings._uow, findings.intake, findings=findings)
+    assessments = AssessmentService(
+        findings._uow, findings.intake, findings=findings, reporting=REPORT_CHECKS
+    )
     return Bench(uow, publisher, assessments, service, ref)
 
 
@@ -177,27 +180,29 @@ def report(*findings: dict[str, Any], repository: str = REPO, **kw: Any) -> Secu
         "severity_counts": dict.fromkeys(SEVERITIES, 0),
     }
     return SecurityAuditArtifact.from_document(
-        {
-            "title": "Security Assessment",
-            "metadata": {
-                "date": "2026-07-18",
-                "scope": "Whole repository",
-                "repository": repository,
-            },
-            "executive_summary": {**summary, **kw.pop("executive_summary", {})},
-            "severity_criteria": [
-                {"level": level, "definition": "Synthetic severity definition"}
-                for level in SEVERITIES[:4]
-            ],
-            "findings": list(findings),
-            "findings_summary": [
-                {"severity": level, "count": 0, "finding_ids": []} for level in SEVERITIES[:4]
-            ],
-            "remediation_roadmap": [
-                {"priority": "p3", "action": "Synthetic maintenance task", "addresses": ["all"]}
-            ],
-            **kw,
-        }
+        checked(
+            {
+                "title": "Security Assessment",
+                "metadata": {
+                    "date": "2026-07-18",
+                    "scope": "Whole repository",
+                    "repository": repository,
+                },
+                "executive_summary": {**summary, **kw.pop("executive_summary", {})},
+                "severity_criteria": [
+                    {"level": level, "definition": "Synthetic severity definition"}
+                    for level in SEVERITIES[:4]
+                ],
+                "findings": list(findings),
+                "findings_summary": [
+                    {"severity": level, "count": 0, "finding_ids": []} for level in SEVERITIES[:4]
+                ],
+                "remediation_roadmap": [
+                    {"priority": "p3", "action": "Synthetic maintenance task", "addresses": ["all"]}
+                ],
+                **kw,
+            }
+        )
     )
 
 

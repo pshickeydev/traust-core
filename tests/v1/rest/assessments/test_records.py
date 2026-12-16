@@ -8,6 +8,7 @@ from collections.abc import Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
 from threading import Thread
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,16 +21,20 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer
 from tests.v1.rest.ops.conftest import runner
-from tests.v1.services.test_assessment_record import WHEN
-from tests.v1.services.test_assessment_record_findings import finding, report
+from tests.v1.services import test_assessment_record_findings as reports
+from tests.v1.services.test_assessment_record import REPORT_CHECKS, WHEN
+from tests.v1.services.test_assessment_record_findings import finding
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.config import RecordingConfig
 from traust_core.v1.errors import ConfigError, ValidationError
+from traust_core.v1.models.analysis_results import ResultKind
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
-from traust_core.v1.models.assessment import AssessmentKind, AssessmentRecordResult
+from traust_core.v1.models.assessment import Artifact, AssessmentKind, AssessmentRecordResult
 from traust_core.v1.models.common import Provenance
+from traust_core.v1.models.cvss import cvss_computed_score
 from traust_core.v1.models.findings import FindingCandidate, IntakeResult
 from traust_core.v1.models.identity import Credential, Principal
+from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.operations import (
     JobResult,
     OrderReason,
@@ -48,8 +53,17 @@ from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpec
 from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.identity import IdentityConfig
+from traust_core.v1.services.reporting import RenderFormat, ReportingService
+from traust_core.v1.services.reporting.report_markdown import render_report
 
 URL = "/v1/assessment-records"
+
+
+def report(*findings: dict[str, Any]) -> SecurityAuditArtifact:
+    """A secure-code audit stating `findings`: the door this module drives."""
+    return reports.report(*findings, kind=AssessmentKind.SECURE_CODE_CANONICAL)
+
+
 DOC = report(
     finding("AUDIT-1", "src/auth.py", "14-19", kind="weakness", validation_status="confirmed"),
     finding("AUDIT-2", "src/token.py", "40", kind="weakness", cwes=["CWE-287"]),
@@ -271,6 +285,48 @@ def test_new_authored_recording_requires_canonical_report_and_existing_intake_ch
     assert rows(context) == before
 
 
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("duplicate", "Duplicate finding ID: AUDIT-1"),
+        ("summary", "findings_summary[high]: count is 1, but 2 finding(s) have severity 'high'"),
+        ("roadmap", "remediation_roadmap references unknown finding ID: GHOST-1"),
+        ("repo-root-dependency", "findings[0] (AUDIT-1): refusing to fingerprint"),
+    ],
+)
+def test_recording_refuses_a_report_failing_cores_report_checks_and_writes_nothing(
+    context: Context, client: TestClient, ref: UUID, fault: str, message: str
+) -> None:
+    document = json.loads(DOC.payload)
+    if fault == "duplicate":
+        document["findings"][1]["id"] = "AUDIT-1"
+    elif fault == "repo-root-dependency":  # an advisory Core doesn't keep: intake keys the path
+        document["metadata"]["date"] = "2026-12-15"
+        document["findings"][0]["locations"] = [{"path": "."}]
+        document["findings"][0]["dependency"] = {"advisory": "GHSA-0000-0000-0000", "module": "m"}
+    elif fault == "summary":
+        [high] = [row for row in document["findings_summary"] if row["severity"] == "high"]
+        high["count"] = 1
+    else:
+        document["remediation_roadmap"][0]["addresses"].append("GHOST-1")
+    request = body(context, ref, SecurityAuditArtifact.from_document(document))
+    before, objects = rows(context), tuple(context.object_store.list())
+    response = client.post(URL, json=request, headers=runner(context))
+    assert response.status_code == 422, response.text
+    assert message in response.json()["detail"]
+    assert rows(context) == before
+    assert tuple(context.object_store.list()) == objects
+
+
+def test_a_report_the_checks_only_warn_about_records(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    checked = REPORT_CHECKS.check(DOC)
+    assert checked.errors == [] and checked.warnings  # its labels aren't canonical finding IDs
+    response = client.post(URL, json=body(context, ref), headers=runner(context))
+    assert response.status_code == 200, response.text
+
+
 def test_schema_permitted_priority_keeps_original_bytes_in_explicit_authored_recording(
     context: Context, client: TestClient, ref: UUID
 ) -> None:
@@ -366,7 +422,10 @@ def test_matching_published_provenance_records_the_audit_role(
     result = AssessmentRecordResult.model_validate(response.json())
     with SqlTraustUnitOfWork(context.database) as uow:
         rows = uow.artifacts.list_for_assessment(result.assessment_id)
-    assert [(row.kind, row.role) for row in rows] == [("report", "baseline")]
+    assert sorted((row.kind, row.role) for row in rows) == [
+        ("report", "baseline"),
+        (ResultKind.SECURITY_AUDIT_MD.value, None),
+    ]
 
 
 @pytest.mark.parametrize("fault", ["missing-artifact", "wrong-digest"])
@@ -402,7 +461,7 @@ def interrupted_orders(monkeypatch: pytest.MonkeyPatch) -> list[RunOrder]:
             assert len(taken.created) == 2
             occurrences = uow.occurrences.list_for_assessment(assessment_id)
             assert {row.finding_id for row in occurrences} == set(taken.created)
-            (attached,) = uow.artifacts.list_for_assessment(assessment_id)
+            (attached,) = uow.artifacts.list_for_assessment(assessment_id, kind="report")
             assert uow.artifacts.find(None, attached.digest) is not None
             interrupted.append(order)
         raise ValidationError("intake failed after writing")
@@ -522,7 +581,7 @@ def test_sdk_claim_reclaim_recording(context: Context, ref: UUID, tmp_path: Path
     run_sdk(context, tmp_path, ref, repository_id, "core_reclaim", "TestCoreClaimReclaim")
     with SqlTraustUnitOfWork(context.database) as uow:
         (audit,) = uow.assessments.list_for_run_order(order.id)
-        (report,) = uow.artifacts.list_for_assessment(audit.id)
+        (report,) = uow.artifacts.list_for_assessment(audit.id, kind="report")
         reclaimed = uow.run_orders.get(order.id)
         assert reclaimed.state == OrderState.SUCCEEDED
         assert reclaimed.lease_generation == 2
@@ -640,7 +699,11 @@ def test_authored_fingerprint_stamp_must_agree_with_native_intake(
     request = body(context, ref, SecurityAuditArtifact.from_document(document))
     before = rows(context)
     result = client.post(URL, json=request, headers=runner(context))
-    if stamp not in {"matching", "legacy-matching"}:
+    if stamp == "algo-only":
+        detail = result.json()["detail"]
+        assert result.status_code == 422 and "is a dependency of 'fingerprint_algo'" in detail
+        assert rows(context) == before
+    elif stamp not in {"matching", "legacy-matching"}:
         assert result.status_code == 422 and "stamp mismatch" in result.json()["detail"]
         assert rows(context) == before
     else:
@@ -649,6 +712,43 @@ def test_authored_fingerprint_stamp_must_agree_with_native_intake(
         saved = services.findings.intake.get(receipt.intake.findings[candidate.label])
         assert (saved.fingerprint_algo, saved.fingerprint) == (native.algo, native.value)
         assert services.artifacts.payload(receipt.artifact_id) == request["payload"].encode()
+
+
+def harness_label(row: str, sha: str) -> str:
+    """The canonical ID harness_report gives DOC's row `row` (AUDIT-N) on commit `sha`."""
+    return f"EXAMPLE-{sha[:7]}-{int(row.rsplit('-', 1)[1]):03d}"
+
+
+def harness_report(sha: str) -> dict[str, Any]:
+    """DOC as a harness-versioned audit of commit `sha`, with no fingerprints: Core's report
+    checks require canonical finding IDs once `harness_version` is set, so its rows are
+    renamed `EXAMPLE-<shortsha>-00N` everywhere they're named."""
+    text = DOC.payload.decode() if isinstance(DOC.payload, bytes) else DOC.payload
+    for row in ("AUDIT-1", "AUDIT-2"):
+        text = text.replace(f'"{row}"', f'"{harness_label(row, sha)}"')
+    document: dict[str, Any] = json.loads(text)
+    document["metadata"]["commit"] = sha
+    document["metadata"]["additional"] = {"harness_version": "0.1.0-abc1234"}
+    return document
+
+
+def test_a_harness_report_with_no_fingerprints_records_core_computed_identity(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    services = context.services()
+    subject = services.portfolio.inventory.get_ref(ref)
+    document = harness_report(subject.sha)
+    assert all("fingerprint" not in entry for entry in document["findings"])
+    unstamped = SecurityAuditArtifact.from_document(document)
+    request = body(context, ref, unstamped)
+    result = client.post(URL, json=request, headers=runner(context))
+    assert result.status_code == 200, result.text
+    receipt = AssessmentRecordResult.model_validate(result.json())
+    for candidate in FindingCandidate.of_report(unstamped.findings, subject.repository_id):
+        native = services.findings.intake.fingerprint(candidate)
+        saved = services.findings.intake.get(receipt.intake.findings[candidate.label])
+        assert (saved.fingerprint_algo, saved.fingerprint) == (native.algo, native.value)
+    assert services.artifacts.payload(receipt.artifact_id) == request["payload"].encode()
 
 
 def test_same_principal_reclaim_during_staging_fences_the_old_first_write(
@@ -761,6 +861,128 @@ def test_overlapping_authored_requests_decide_replay_at_the_serialized_write(
         assert response.status_code == 409 and "different bytes" in response.json()["detail"]
     with SqlTraustUnitOfWork(context.database) as uow:
         (audit,) = uow.assessments.list_for_run_order(UUID(outer["run_order_id"]))
-        (report,) = uow.artifacts.list_for_assessment(audit.id)
+        (report,) = uow.artifacts.list_for_assessment(audit.id, kind="report")
         assert (audit.id, report.id) == (saved.assessment_id, saved.artifact_id)
         assert len(uow.occurrences.list_for_assessment(audit.id)) == 2
+
+
+MARKDOWN = ResultKind.SECURITY_AUDIT_MD.value
+VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+
+
+def scored(vector: str = VECTOR) -> SecurityAuditArtifact:
+    score = cvss_computed_score(vector)
+    assert score is not None
+    return report(
+        finding("AUDIT-1", "src/auth.py", "14", cvss={"vector": vector, "score": float(score)})
+    )
+
+
+def markdown_row(context: Context, assessment_id: UUID) -> Artifact:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        held = uow.artifacts.list_for_assessment(assessment_id)
+    assert sorted((row.kind, row.role) for row in held) == [
+        ("report", "baseline"),
+        (MARKDOWN, None),
+    ]
+    (row,) = (row for row in held if row.kind == MARKDOWN)
+    return row
+
+
+def test_a_recorded_audit_holds_its_rendered_markdown_as_its_own_artifact(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    doc = scored()
+    response = client.post(URL, json=body(context, ref, doc), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    row = markdown_row(context, result.assessment_id)
+    expected = render_report(json.loads(doc.payload)).encode()
+    assert row.digest == sha256_hex(expected)
+    assert row.assessment_id == result.assessment_id and row.id != result.artifact_id
+    assert context.services().artifacts.payload(row.id) == expected
+    score = cvss_computed_score(VECTOR)
+    assert f"{float(score)} — `{VECTOR}`".encode() in expected
+
+
+def test_the_markdown_row_is_found_by_kind_and_served_through_the_content_door(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    doc = scored()
+    response = client.post(URL, json=body(context, ref, doc), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    listed = client.get(
+        f"/v1/assessments/{result.assessment_id}/artifacts",
+        params={"kind": MARKDOWN},
+        headers=bearer(context),
+    )
+    assert listed.status_code == 200, listed.text
+    (row,) = [Artifact.model_validate(item) for item in listed.json()]
+    assert (row.kind, row.assessment_id, row.role) == (MARKDOWN, result.assessment_id, None)
+    content = client.get(f"/v1/artifacts/{row.id}/content", headers=bearer(context))
+    assert content.status_code == 200, content.text
+    assert content.content == render_report(json.loads(doc.payload)).encode()
+    metadata = client.get(f"/v1/artifacts/{row.id}", headers=bearer(context))
+    assert Artifact.model_validate(metadata.json()) == row
+
+
+def test_a_report_the_renderer_cannot_render_is_refused_and_records_nothing(
+    context: Context, client: TestClient, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Markdown is rendered before anything is written: a renderer that fails is Core's
+    fault (500, no exception text) and records no assessment, row or object."""
+
+    def unrenderable(self: ReportingService, document: object, format: RenderFormat) -> str:
+        raise KeyError("a-document-value")
+
+    monkeypatch.setattr(ReportingService, "render", unrenderable)
+    request = body(context, ref, scored())
+    before, objects = rows(context), tuple(context.object_store.list())
+    response = client.post(URL, json=request, headers=runner(context))
+    assert response.status_code == 500, response.text
+    assert response.headers["content-type"] == "application/problem+json"
+    assert "a-document-value" not in response.text
+    assert rows(context) == before
+    assert tuple(context.object_store.list()) == objects
+
+
+def test_a_vector_only_audit_records_its_markdown_with_the_calculators_score(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    """D14: the report states the vector; the Markdown shows Core's calculator score."""
+    doc = report(finding("AUDIT-1", "src/auth.py", "14", cvss={"vector": VECTOR}))
+    response = client.post(URL, json=body(context, ref, doc), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    stored = context.services().artifacts.payload(markdown_row(context, result.assessment_id).id)
+    assert stored == render_report(json.loads(doc.payload)).encode()
+    assert f"{cvss_computed_score(VECTOR)} — `{VECTOR}`".encode() in stored
+
+
+def test_an_audit_recorded_by_published_reference_also_holds_its_markdown(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    doc = scored()
+    publisher = context.artifact_publisher(PublishSpecs(PublishSpec(SecurityAuditArtifact)))
+    request = body(context, ref, doc)
+    request["provenance"]["artifact"] = publisher.publish_ref(doc).model_dump(mode="json")
+    response = client.post(URL, json=request, headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    row = markdown_row(context, result.assessment_id)
+    expected = render_report(json.loads(doc.payload)).encode()
+    assert context.services().artifacts.payload(row.id) == expected
+
+
+def test_validation_sources_exclude_the_rendered_markdown(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    response = client.post(URL, json=body(context, ref, scored()), headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    markdown = markdown_row(context, result.assessment_id)
+    (finding_id,) = result.intake.findings.values()
+    prepared = context.services().validation.prepare(finding_id)
+    sources = {artifact.id for artifact in prepared.source_artifacts}
+    assert result.artifact_id in sources and markdown.id not in sources
