@@ -1131,6 +1131,23 @@ def test_alternative_purls_differing_in_case_only_where_the_type_ignores_it_are_
     assert _scoped(_v21(cased), LIB_SCORE).products["example-lib"].alternatives
 
 
+def test_alternative_pypi_purls_differing_only_in_separators_are_one_package() -> None:
+    """PyPI names one package however its separators are spelled (PEP 503, `package_name`,
+    which finding matching uses too): such alternatives read, and each matches (Qodo
+    ac42a3f3)."""
+
+    def separators(doc: dict[str, Any]) -> None:
+        widget = doc["product_tree"]["branches"][0]["branches"][1]["product"]
+        widget["product_identification_helper"]["purls"] = [
+            "pkg:pypi/example.widget",
+            "pkg:pypi/Example_Widget",
+        ]
+
+    widget = _scoped(_v21(separators), CRIT_SCORE)
+    assert widget.products["example-widget"].alternatives == ("pkg:pypi/Example_Widget",)
+    assert covers(widget, FindingPackage(ecosystem="pypi", name="example-widget"))
+
+
 def _reachable(shown: CvssMatchedScope) -> set[str]:
     """The product ids a consumer reaches from `matched` through the serialized relationships."""
     seen: set[str] = set()

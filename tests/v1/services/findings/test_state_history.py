@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -333,8 +334,10 @@ def test_a_whole_store_fold_reads_each_batchs_packages_once(engine: Engine) -> N
         CvssPublisher,
         CvssScore,
         CvssSource,
+        FindingPackage,
         cvss_computed_score,
     )
+    from traust_core.v1.repositories.contract import TraustUnitOfWork
     from traust_core.v1.services.exposure import StoredPackages
 
     nist, own = (
@@ -402,7 +405,9 @@ def test_a_whole_store_fold_reads_each_batchs_packages_once(engine: Engine) -> N
     reads: list[int] = []
 
     class Counted(StoredPackages):
-        def filed(self, uow, filed):  # type: ignore[no-untyped-def]
+        def filed(
+            self, uow: TraustUnitOfWork, filed: Mapping[UUID, tuple[UUID, str | None]]
+        ) -> dict[UUID, FindingPackage]:
             reads.append(len(filed))
             return super().filed(uow, filed)
 

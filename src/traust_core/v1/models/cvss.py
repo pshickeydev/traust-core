@@ -1074,18 +1074,17 @@ def _spelling(purl: str) -> str:
 
 
 def _alternative(purl: str) -> tuple[object, ...]:
-    """What CSAF lets one product's alternative package URLs share: all but their qualifiers,
-    names compared as their type compares them (`package_key`) and a distro namespace in any
-    case; an unparsable URL is only itself."""
+    """What CSAF lets one product's alternative package URLs share: all but their qualifiers.
+    The package compares by the identity finding matching uses (`Purl.package_id`, folded as
+    its type compares names), a distro namespace in any case; an unparsable URL is only itself."""
     from traust_core.v1.models.purl import Purl, package_key  # see `_one_package`
 
     if (parsed := Purl.try_parse(purl)) is None:
         return (purl,)
-    namespace = parsed.distribution or parsed.namespace
     return (
         parsed.type,
-        package_key(parsed.type, namespace) if namespace else None,
-        package_key(parsed.type, parsed.name),
+        parsed.distribution,
+        package_key(parsed.type, parsed.package_id),
         parsed.version,
         parsed.subpath,
     )
