@@ -21,7 +21,12 @@ from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
 from traust_core.v1.models.cvss import cvss_base_score
-from traust_core.v1.models.findings import AdvisoryMatch, FindingDependency, SkillInput
+from traust_core.v1.models.findings import (
+    AdvisoryMatch,
+    FindingDependency,
+    SkillInput,
+    SortDirection,
+)
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import ProductMembership
 from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderState
@@ -247,6 +252,15 @@ class AdvisoryNames(Model):
     identifiers: tuple[str, ...]
 
     @property
+    def display(self) -> str:
+        return display_name(self.identifiers[0], self.identifiers[1:])
+
+    @property
+    def display_first(self) -> tuple[str, ...]:
+        display = self.display
+        return (display, *(i for i in self.identifiers if i != display))
+
+    @property
     def cves(self) -> tuple[str, ...]:
         """The CVE ids among the names, upper-cased, once each."""
         return tuple(dict.fromkeys(i.upper() for i in self.identifiers if _CVE_NAME.fullmatch(i)))
@@ -259,6 +273,11 @@ class AdvisoryNames(Model):
                 f"GHSA-{i[5:].lower()}" for i in self.identifiers if _GHSA_NAME.fullmatch(i)
             )
         )
+
+
+def display_name(canonical: str, aliases: Sequence[str]) -> str:
+    """D13: the CVE alias when there is one, else the source's id (MAL-/GHSA- have no CVE)."""
+    return next((a for a in aliases if a.startswith("CVE-")), canonical)
 
 
 _CVE_NAME = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
@@ -426,8 +445,7 @@ class AdvisoryRecord(Model):
 
     @property
     def display_id(self) -> AdvisoryIdentifier:
-        """The CVE alias when there is one, else the source's id (MAL-/GHSA- have no CVE)."""
-        return next((a for a in self.aliases if a.startswith("CVE-")), self.identifier)
+        return AdvisoryIdentifier(display_name(self.identifier, self.aliases))
 
     def package(self, ecosystem: Ecosystem, name: str) -> AffectedPackage | None:
         return next((p for p in self.affected if (p.ecosystem, p.name) == (ecosystem, name)), None)
@@ -792,6 +810,16 @@ EXPOSED = frozenset(
     }
 )
 
+# The summary's four buckets: the safe verdicts merge into not_observed.
+SUMMARY_BUCKET: Mapping[ImpactClassification, ImpactClassification] = {
+    ImpactClassification.AFFECTED: ImpactClassification.AFFECTED,
+    ImpactClassification.LIKELY_AFFECTED: ImpactClassification.LIKELY_AFFECTED,
+    ImpactClassification.INCONCLUSIVE: ImpactClassification.INCONCLUSIVE,
+    ImpactClassification.NOT_OBSERVED: ImpactClassification.NOT_OBSERVED,
+    ImpactClassification.VERSION_NOT_IN_RANGE: ImpactClassification.NOT_OBSERVED,
+    ImpactClassification.NOT_IMPORTED: ImpactClassification.NOT_OBSERVED,
+}
+
 
 class ExposureCounts(Model):
     commits: int
@@ -802,35 +830,70 @@ class ExposureCounts(Model):
     @classmethod
     def of(cls, found: Sequence[ImpactClassification], **fields: Any) -> Self:
         """The counts of the latest verdicts `found`, one per commit and advisory."""
+        return cls.tallied(Counter(found), **fields)
+
+    @classmethod
+    def tallied(cls, tally: Mapping[ImpactClassification, int], **fields: Any) -> Self:
         return cls(
-            commits=len(found),
-            exposed=sum(c in EXPOSED for c in found),
-            affected=found.count(ImpactClassification.AFFECTED),
-            by_classification=Counter(found),
+            commits=sum(tally.values()),
+            exposed=sum(n for c, n in tally.items() if c in EXPOSED),
+            affected=tally.get(ImpactClassification.AFFECTED, 0),
+            by_classification={c: n for c, n in tally.items() if n},
             **fields,
         )
 
 
 class ExposureRollup(ExposureCounts):
     """The commits analysed in one group; key is None for commits without that dimension.
-    The published ViewModel's row: the REST response's rows extend it, and the service
-    projects them down so their extra fields never reach the artifact."""
+    An advisory row's key is its display name and `names` every name it goes by (D13)."""
 
     key: str | None = None
-
-
-class ExposureSummaryRow(ExposureRollup):
-    """The REST summary read's row. For the advisory grouping, key is the display name
-    (D13: the CVE alias when one exists, else the canonical identifier) and names
-    carries every name the advisory goes by, display name first — so a reader can show
-    the connections and search by any of them; a CVE assigned later takes over
-    automatically, since display is derived at read. Empty for the other groupings."""
-
     names: tuple[str, ...] = ()
 
-    def as_rollup(self) -> ExposureRollup:
-        """The view's row: the read's names stay out of published artifacts."""
-        return ExposureRollup(**self.model_dump(exclude={"names"}))
+
+class ExposureSort(StrEnum):
+    KEY = "key"
+    COMMITS = "commits"
+    EXPOSED = "exposed"
+    AFFECTED = "affected"
+
+
+class ExposurePage(Model):
+    items: tuple[ExposureRollup, ...]
+    total: int  # the rows matching the window's search, across every page
+
+
+class ExposureWindow(Model):
+    """One page of a summary: the rows whose key or any name contains `q`, ordered by
+    `sort`; ties keep the summary's own order (largest first)."""
+
+    q: str = Field(default="", max_length=200)
+    sort: ExposureSort = ExposureSort.COMMITS
+    direction: SortDirection = SortDirection.DESC
+    limit: int = Field(default=50, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+    def page(self, rollups: Sequence[ExposureRollup]) -> ExposurePage:
+        needle = self.q.strip().casefold()
+        found = [
+            r
+            for r in rollups
+            if not needle or any(needle in n.casefold() for n in (r.key or "", *r.names))
+        ]
+        found.sort(key=self._value, reverse=self.direction is SortDirection.DESC)
+        return ExposurePage(
+            items=tuple(found[self.offset : self.offset + self.limit]), total=len(found)
+        )
+
+    def _value(self, rollup: ExposureRollup) -> tuple[int, str]:
+        if self.sort is ExposureSort.KEY:
+            return (0, (rollup.key or "").casefold())
+        counts = {
+            ExposureSort.COMMITS: rollup.commits,
+            ExposureSort.EXPOSED: rollup.exposed,
+            ExposureSort.AFFECTED: rollup.affected,
+        }
+        return (counts[self.sort], "")
 
 
 class ExposureSeriesPoint(ExposureCounts):

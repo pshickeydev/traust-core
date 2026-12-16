@@ -20,6 +20,9 @@ from traust_core.v1.models.dependencies import (
     AffectedPackage,
     AffectedSpan,
     Dependency,
+    ExposureRollup,
+    ExposureSort,
+    ExposureWindow,
     ImpactEvidence,
     ImpactInput,
     Version,
@@ -31,6 +34,7 @@ from traust_core.v1.models.findings import (
     DependencyGap,
     FindingContext,
     FindingDependency,
+    SortDirection,
     SubjectRef,
 )
 from traust_core.v1.models.vocabulary import (
@@ -637,3 +641,49 @@ def test_the_gap_vocabulary_lives_beside_the_verdict_and_keeps_its_findings_path
     from traust_core.v1.models import findings, vocabulary
 
     assert findings.DependencyGap is vocabulary.DependencyGap
+
+
+def _rollup(key: str, commits: int, affected: int, *aliases: str) -> ExposureRollup:
+    return ExposureRollup(
+        key=key,
+        names=(key, *aliases),
+        commits=commits,
+        exposed=affected,
+        affected=affected,
+        by_classification={},
+    )
+
+
+_SUMMARY = (
+    _rollup("CVE-2026-0003", 9, 1, "GHSA-cccc-cccc-cccc"),
+    _rollup("CVE-2026-0001", 5, 5, "GO-2026-0001"),
+    _rollup("GHSA-bbbb-bbbb-bbbb", 5, 0),
+)
+
+
+@pytest.mark.parametrize(
+    ("window", "keys", "total"),
+    [
+        (ExposureWindow(), ["CVE-2026-0003", "CVE-2026-0001", "GHSA-bbbb-bbbb-bbbb"], 3),
+        (ExposureWindow(q="go-2026"), ["CVE-2026-0001"], 1),
+        (ExposureWindow(q=" ghsa-CCCC "), ["CVE-2026-0003"], 1),
+        (
+            ExposureWindow(sort=ExposureSort.AFFECTED),
+            ["CVE-2026-0001", "CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (
+            ExposureWindow(sort=ExposureSort.KEY, direction=SortDirection.ASC),
+            ["CVE-2026-0001", "CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (ExposureWindow(limit=1, offset=1), ["CVE-2026-0001"], 3),
+        (ExposureWindow(offset=5), [], 3),
+    ],
+)
+def test_a_summary_window_searches_every_name_sorts_and_pages(
+    window: ExposureWindow, keys: list[str], total: int
+) -> None:
+    page = window.page(_SUMMARY)
+    assert [r.key for r in page.items] == keys
+    assert page.total == total

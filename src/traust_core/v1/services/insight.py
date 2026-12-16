@@ -49,7 +49,6 @@ from traust_core.v1.models.cvss import CvssSource
 from traust_core.v1.models.dependencies import (
     ExposureDimension,
     ExposureFilter,
-    ExposureRollup,
     NoManifestSbomError,
     UnresolvedManifest,
     malicious_id,
@@ -100,6 +99,7 @@ from traust_core.v1.models.insight import (
     ExecutivePanel,
     ExecutiveSummary,
     ExposureDashboard,
+    ExposureRow,
     FindingHeadline,
     FindingsRollup,
     FindingsTrend,
@@ -3242,9 +3242,13 @@ class ExposureView:
         every = ExposureFilter(as_of=as_of)
         model = ExposureDashboard(
             as_of=as_of,
-            by_advisory=tuple(self._exposure.summary(every, ExposureDimension.ADVISORY)),
-            by_product=tuple(self._exposure.summary(every, ExposureDimension.PRODUCT)),
-            by_classification=tuple(
+            by_advisory=ExposureRow.of_rollups(
+                self._exposure.summary(every, ExposureDimension.ADVISORY)
+            ),
+            by_product=ExposureRow.of_rollups(
+                self._exposure.summary(every, ExposureDimension.PRODUCT)
+            ),
+            by_classification=ExposureRow.of_rollups(
                 self._exposure.summary(every, ExposureDimension.CLASSIFICATION)
             ),
         )
@@ -3270,7 +3274,7 @@ class ExposureView:
         return Report(title="Dependency exposure", generated_at=generated_at, sections=sections)
 
 
-def _malicious(rollups: Sequence[ExposureRollup]) -> list[ExposureRollup]:
+def _malicious(rollups: Sequence[ExposureRow]) -> list[ExposureRow]:
     return [r for r in rollups if r.key and malicious_id(r.key)]
 
 
@@ -4624,7 +4628,7 @@ class ExecutiveSummaryView:
                 wildcard_rules=sum(p.wildcard_rules or 0 for p in profiles),
                 flags=dict(sum((Counter(p.flags) for p in profiles), Counter()).most_common()),
             ),
-            exposure=tuple(
+            exposure=ExposureRow.of_rollups(
                 self._exposure.summary(
                     ExposureFilter(as_of=filter.as_of), ExposureDimension.ADVISORY
                 )[:_TOP_N]

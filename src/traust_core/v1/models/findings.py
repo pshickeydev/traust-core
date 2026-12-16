@@ -582,9 +582,7 @@ class FindingCandidate(Model):
     cvss_score: Decimal | None = None
     confidence: Confidence | None = None
     exposure: ExposureKey | None = None
-    # How surely the finding is the advisory its exposure names (finding.advisory_match);
-    # defaults to confirmed — the scanner lanes never qualify theirs, an impact analysis
-    # reaching only the manifest tier files probable
+    # scanner lanes never qualify theirs; a manifest-tier impact verdict files probable
     advisory_match: AdvisoryMatch = AdvisoryMatch.CONFIRMED
     package: StatedPackage | None = None
     # A policy check: identity is `rule` on `resources` (every resource the check names, located

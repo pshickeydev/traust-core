@@ -28,7 +28,7 @@ from traust_core.v1.repositories.traust.assessments.occurrence import (
 from traust_core.v1.repositories.unit_of_work import UnitOfWork
 
 if TYPE_CHECKING:
-    from traust_core.v1.repositories.contract import AssessmentReads
+    from traust_core.v1.repositories.contract import AssessmentReads, ImpactReads
 
 TABLES = (ASSESSMENT, ARTIFACT, OCCURRENCE, LOCATION)
 
@@ -42,6 +42,7 @@ class AssessmentsUnitOfWork(UnitOfWork, Protocol):
 
     assessments: AssessmentRepository
     assessment_reads: AssessmentReads
+    impact_reads: ImpactReads
     artifacts: ArtifactRepository
     occurrences: OccurrenceRepository
     locations: LocationRepository

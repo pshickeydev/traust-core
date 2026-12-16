@@ -38,7 +38,6 @@ from traust_core.v1.models.dependencies import (
     DependencyVia,
     ExposureDimension,
     ExposureFilter,
-    ExposureSummaryRow,
     ImpactAnswer,
     ImpactClassification,
     ImpactEvidence,
@@ -49,6 +48,7 @@ from traust_core.v1.models.dependencies import (
     Version,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
+from traust_core.v1.models.insight import ExposureRow
 from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderRequest
 from traust_core.v1.models.vocabulary import (
     ActorKind,
@@ -2062,13 +2062,11 @@ def test_the_summary_names_the_advisory_by_its_cve_alias(engine: Engine, tmp_pat
     docs = [item.document("4.17.20") for item in prepared]
     service.record_scope(head, prepared, docs)
 
-    [row] = service.summary_rows(ExposureFilter(), ExposureDimension.ADVISORY)
+    [row] = service.summary(ExposureFilter(), ExposureDimension.ADVISORY)
     assert row.key == "CVE-2026-0001"
     assert row.commits == 1
     assert row.names == ("CVE-2026-0001", "GHSA-2026-0001-0001")
-    # the published view's projection keeps every count and the key, drops only names
-    [view_row] = service.summary(ExposureFilter(), ExposureDimension.ADVISORY)
-    assert not isinstance(view_row, ExposureSummaryRow)
+    [view_row] = ExposureRow.of_rollups([row])
     assert view_row.model_dump() == row.model_dump(exclude={"names"})
 
     [bare] = service.summary(
@@ -2090,6 +2088,6 @@ def test_the_summary_names_the_advisory_by_its_cve_alias(engine: Engine, tmp_pat
     )
     docs = [item.document("4.17.20") for item in prepared]
     other.record_scope(other_head, prepared, docs)
-    rows = {r.key: r for r in other.summary_rows(ExposureFilter(), ExposureDimension.ADVISORY)}
+    rows = {r.key: r for r in other.summary(ExposureFilter(), ExposureDimension.ADVISORY)}
     assert "GHSA-2026-0002-0002" in rows  # no CVE alias: the canonical names the row
     assert rows["GHSA-2026-0002-0002"].names == ("GHSA-2026-0002-0002", "GO-2026-0002")
