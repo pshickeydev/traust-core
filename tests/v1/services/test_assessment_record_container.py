@@ -54,6 +54,14 @@ def test_a_container_audit_naming_its_image_by_digest_records(context: Context, 
     assert len(occurrences) == 3
 
 
+def test_a_container_audit_naming_an_image_at_an_ipv6_registry_records(
+    context: Context, ref: UUID
+) -> None:
+    image = f"[2001:db8::1]:5000/widget/widget-operator@sha256:{DIGEST}"
+    audit = container_audit(lambda body: body["metadata"].__setitem__("repository", image))
+    assert record(context, audit, ref, AssessmentKind.CONTAINER).id is not None
+
+
 def _duplicate_id(body: dict[str, Any]) -> None:
     body["findings"][1]["id"] = body["findings"][0]["id"]
 

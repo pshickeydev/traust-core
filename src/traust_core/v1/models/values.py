@@ -25,10 +25,12 @@ _PATH_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # The OCI distribution reference grammar (distribution/reference), pinned to a sha256 digest;
-# a first component is the registry only with a dot or a port, or as localhost.
+# a first component is the registry only with a dot or a port, as localhost or as a bracketed
+# IPv6 address.
 _IMAGE_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 _IMAGE_REGISTRY = (
-    rf"(?:{_IMAGE_LABEL}(?:\.{_IMAGE_LABEL})+(?::[0-9]+)?|{_IMAGE_LABEL}:[0-9]+|localhost)"
+    rf"(?:{_IMAGE_LABEL}(?:\.{_IMAGE_LABEL})+(?::[0-9]+)?|{_IMAGE_LABEL}:[0-9]+|localhost"
+    r"|\[[A-Fa-f0-9:]+\](?::[0-9]+)?)"
 )
 _IMAGE_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 _IMAGE_REF = re.compile(
