@@ -5,7 +5,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.v1.rest.assessments.test_records import URL, body, harness_report, runner
+from tests.v1.rest.assessments.test_records import URL, body, harness_label, harness_report, runner
 from tests.v1.rest.assessments.test_records import context as context
 from tests.v1.rest.assessments.test_records import engine as engine
 from tests.v1.rest.assessments.test_records import ref as ref
@@ -82,12 +82,12 @@ def binding(receipt: AssessmentRecordResult, label: str, finding_id: UUID) -> Va
     )
 
 
-@pytest.mark.parametrize("row", [0, 1])
+@pytest.mark.parametrize("row", ["AUDIT-1", "AUDIT-2"])
 def test_an_unstamped_audit_row_binds_only_the_finding_core_bound_it_to(
-    context: Context, client: TestClient, ref: UUID, row: int
+    context: Context, client: TestClient, ref: UUID, row: str
 ) -> None:
     receipt = unstamped_audit(context, client, ref)
-    label = sorted(receipt.intake.findings)[row]
+    label = harness_label(row, context.services().portfolio.inventory.get_ref(ref).sha)
     services = context.services()
     (artifact,) = (
         a
@@ -95,7 +95,7 @@ def test_an_unstamped_audit_row_binds_only_the_finding_core_bound_it_to(
         if a.id == receipt.artifact_id
     )
     doc = validation(artifact.digest, label)
-    other = next(fid for row, fid in receipt.intake.findings.items() if row != label)
+    other = next(fid for name, fid in receipt.intake.findings.items() if name != label)
     with pytest.raises(ValidationError, match="not the finding core bound"):
         services.validation.record(doc, PROVENANCE, binding(receipt, label, other))
     own = receipt.intake.findings[label]

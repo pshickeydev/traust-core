@@ -706,13 +706,18 @@ def test_authored_fingerprint_stamp_must_agree_with_native_intake(
         assert services.artifacts.payload(receipt.artifact_id) == request["payload"].encode()
 
 
+def harness_label(row: str, sha: str) -> str:
+    """The canonical ID harness_report gives DOC's row `row` (AUDIT-N) on commit `sha`."""
+    return f"EXAMPLE-{sha[:7]}-{int(row.rsplit('-', 1)[1]):03d}"
+
+
 def harness_report(sha: str) -> dict[str, Any]:
     """DOC as a harness-versioned audit of commit `sha`, with no fingerprints: Core's report
     checks require canonical finding IDs once `harness_version` is set, so its rows are
     renamed `EXAMPLE-<shortsha>-00N` everywhere they're named."""
     text = DOC.payload.decode() if isinstance(DOC.payload, bytes) else DOC.payload
-    for n in (1, 2):
-        text = text.replace(f'"AUDIT-{n}"', f'"EXAMPLE-{sha[:7]}-00{n}"')
+    for row in ("AUDIT-1", "AUDIT-2"):
+        text = text.replace(f'"{row}"', f'"{harness_label(row, sha)}"')
     document: dict[str, Any] = json.loads(text)
     document["metadata"]["commit"] = sha
     document["metadata"]["additional"] = {"harness_version": "0.1.0-abc1234"}
