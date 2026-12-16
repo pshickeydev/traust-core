@@ -69,13 +69,19 @@ def test_an_earlier_audits_repo_root_location_only_warns() -> None:
     assert _located(result.warnings) == [f"findings[0] (TEST-001): {_intake_refusal('.')}"]
 
 
-def test_a_dependency_findings_repo_root_location_only_warns() -> None:
+def test_a_new_writes_dependency_finding_no_location_anchors_fails() -> None:
+    # intake keys it by its advisory only when Core keeps that advisory; else by its path
     report = _report()
     report["findings"][0]["locations"] = [{"path": "."}]
     report["findings"][0]["dependency"] = {"advisory": "GHSA-0000-0000-0000", "module": "m"}
+    assert f"findings[0] (TEST-001): {_intake_refusal('.')}" in _cross(report).errors
+
+
+def test_a_resource_anchors_a_location_as_it_does_for_intake() -> None:
+    report = _report()
+    report["findings"][0]["locations"] = [{"path": ".", "resource": "aws_s3_bucket.logs"}]
     result = _cross(report)
-    assert result.errors == []
-    assert len(_located(result.warnings)) == 1
+    assert (result.errors, _located(result.warnings)) == ([], [])
 
 
 @pytest.mark.parametrize("label", LEGACY)

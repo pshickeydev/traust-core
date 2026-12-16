@@ -277,6 +277,7 @@ def test_new_authored_recording_requires_canonical_report_and_existing_intake_ch
         ("duplicate", "Duplicate finding ID: AUDIT-1"),
         ("summary", "findings_summary[high]: count is 1, but 2 finding(s) have severity 'high'"),
         ("roadmap", "remediation_roadmap references unknown finding ID: GHOST-1"),
+        ("repo-root-dependency", "findings[0] (AUDIT-1): refusing to fingerprint"),
     ],
 )
 def test_recording_refuses_a_report_failing_cores_report_checks_and_writes_nothing(
@@ -285,6 +286,10 @@ def test_recording_refuses_a_report_failing_cores_report_checks_and_writes_nothi
     document = json.loads(DOC.payload)
     if fault == "duplicate":
         document["findings"][1]["id"] = "AUDIT-1"
+    elif fault == "repo-root-dependency":  # an advisory Core doesn't keep: intake keys the path
+        document["metadata"]["date"] = "2026-12-15"
+        document["findings"][0]["locations"] = [{"path": "."}]
+        document["findings"][0]["dependency"] = {"advisory": "GHSA-0000-0000-0000", "module": "m"}
     elif fault == "summary":
         [high] = [row for row in document["findings_summary"] if row["severity"] == "high"]
         high["count"] = 1

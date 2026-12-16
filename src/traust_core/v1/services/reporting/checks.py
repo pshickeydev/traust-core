@@ -25,7 +25,7 @@ from traust_core.v1.errors import UnresolvedTargetError, ValidationError
 from traust_core.v1.models.base import Dto
 from traust_core.v1.models.component_target import normalize_module_path, parse_component_purl
 from traust_core.v1.models.cvss import cvss_computed_score, severity_of
-from traust_core.v1.models.integrity import FingerprintLocation
+from traust_core.v1.models.integrity import FingerprintInput
 from traust_core.v1.models.ledger import DocumentVerification
 from traust_core.v1.models.vocabulary import ImpactClassification, Severity
 from traust_core.v1.providers.report_files import ReportFiles
@@ -375,11 +375,9 @@ def check_canonical_write(report: Report, result: ReportValidation) -> None:
     findings = report.get("findings", [])
     for i, f in enumerate(findings):
         try:
-            require_anchor([FingerprintLocation(path=loc.get("path")) for loc in f["locations"]])
+            require_anchor(FingerprintInput.from_report(f, None).locations)
         except ValidationError as refused:
-            # a dependency finding may be keyed by its advisory, which intake reads instead
-            flag = result.error if new and not f.get("dependency") else result.warn
-            flag(f"findings[{i}] ({f.get('id')}): {refused}")
+            (result.error if new else result.warn)(f"findings[{i}] ({f.get('id')}): {refused}")
     if not new:
         return
     efforts = [
