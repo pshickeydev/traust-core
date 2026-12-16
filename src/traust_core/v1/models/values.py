@@ -214,16 +214,20 @@ class HttpsRepoUrl:
 
 
 def names_other_repository(stated: object, url: str) -> bool:
-    """Whether a stated repository is an https repository whose identity is not `url`'s; an https
-    value that does not parse names another, any other value (absent, a path, prose) names none."""
+    """Whether a stated https repository is not the https repository `url` (path case folds, as
+    on the forges); one that does not parse names another, any other statement names none."""
     raw = stated.strip() if isinstance(stated, str) else ""
     if not raw.lower().startswith("https://"):
         return False
     try:
-        host = (urlsplit(raw).hostname or "",)
-        return HttpsRepoUrl.parse(raw, host) != HttpsRepoUrl.parse(url, host)
+        recorded = HttpsRepoUrl.parse(url, (urlsplit(url).hostname or "",))
+    except (ValidationError, ValueError):
+        return False  # no https repository to bind a statement to
+    try:
+        named = HttpsRepoUrl.parse(raw, (recorded.host,))
     except (ValidationError, ValueError):
         return True
+    return named.path.lower() != recorded.path.lower()
 
 
 @dataclass(frozen=True, slots=True)

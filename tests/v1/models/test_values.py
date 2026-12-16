@@ -289,11 +289,11 @@ RECORDED = "https://github.com/acme/widget"
         (f"{RECORDED}.git", False),
         (f"{RECORDED}/", False),
         ("https://GitHub.com/acme/widget", False),
+        ("https://github.com/Acme/Widget", False),
         ("  https://github.com/acme/widget  ", False),
         ("file:///tmp/fixtures/widget", False),
         ("https://github.com/acme/gadget", True),
         ("https://gitlab.com/acme/widget", True),
-        ("https://github.com/Acme/Widget", True),
         ("https://token@github.com/acme/widget", True),
         ("https://github.com", True),
         ("https://[github.com/acme/widget", True),
@@ -309,5 +309,5 @@ def test_a_stated_repository_names_another_only_by_a_different_https_identity(
     assert names_other_repository(stated, RECORDED) is other
 
 
-def test_a_stated_https_repository_names_another_when_the_recorded_url_does_not_parse() -> None:
-    assert names_other_repository(RECORDED, "file:///tmp/widget")
+def test_nothing_is_compared_against_a_recorded_url_that_is_not_an_https_repository() -> None:
+    assert not names_other_repository(RECORDED, "file:///tmp/widget")
