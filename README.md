@@ -1079,7 +1079,9 @@ written, and warnings never refuse. Every secure-code recording runs them (`reco
 kind `secure_code` too), and so does every `rpm` recording through `record` (an RPM audit's
 `metadata.repository` is its dist-git URL, the repository-URL rule), so Core is the one
 validator. The checks read the profile, so a checked kind's report must state the one its
-skill writes (`REPORT_PROFILES`: `rpm` for an RPM assessment; `code` or none for secure-code). It then shares assessment/artifact
+skill writes (`REPORT_PROFILES`: `rpm` for an RPM assessment; `code` or none for secure-code). An RPM
+audit records no PEACH review: from harness 0.15.0 the checks require `peach_isolation_review`
+of code and container audits only (contracts: a packaging repository is no tenant boundary). It then shares assessment/artifact
 recording and existing
 `FindingCandidate.of_report` → `FindingIntake.accept`. The owner fixes kind to
 `secure_code` and assessor to `skill:secure-code-audit`; no report-authored validity

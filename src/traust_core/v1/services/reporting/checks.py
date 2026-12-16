@@ -27,7 +27,7 @@ from traust_core.v1.models.component_target import normalize_module_path, parse_
 from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.models.integrity import FingerprintInput
 from traust_core.v1.models.ledger import DocumentVerification
-from traust_core.v1.models.vocabulary import ImpactClassification, Severity
+from traust_core.v1.models.vocabulary import AuditProfile, ImpactClassification, Severity
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
 from traust_core.v1.services.findings.identity import require_anchor
@@ -557,7 +557,11 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
             "(SHORTSHA component of canonical finding IDs)"
         )
 
-    if _gate(meta, legacy=CONSISTENCY_MIN_VERSION) and "peach_isolation_review" not in report:
+    if (
+        _gate(meta, legacy=CONSISTENCY_MIN_VERSION)
+        and _isolation_reviewed(meta)
+        and "peach_isolation_review" not in report
+    ):
         result.error(
             "peach_isolation_review is required for harness >= 0.15.0 — "
             "record {applicable: false, rationale: <why>} for "
@@ -566,6 +570,12 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
 
     _cross_validate_dispositions(report, result)
     _cross_validate_review_surfaces(report, result)
+
+
+def _isolation_reviewed(meta: dict[str, Any]) -> bool:
+    """Whether the audit's profile records a PEACH review: a packaging repository (rpm) is no
+    tenant boundary (contracts: peach_isolation_review)."""
+    return meta.get("audit_profile") != AuditProfile.RPM
 
 
 def check_metadata_repository(report: Report, result: ReportValidation) -> None:
@@ -1585,10 +1595,11 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
             "counts feed the campaign dashboards"
         )
     if "peach_isolation_review" not in report:
-        result.warn(
-            "Strict: missing 'peach_isolation_review' (record applicable:false "
-            "with rationale if the component is single-tenant)"
-        )
+        if _isolation_reviewed(meta):
+            result.warn(
+                "Strict: missing 'peach_isolation_review' (record applicable:false "
+                "with rationale if the component is single-tenant)"
+            )
     else:
         pr = report["peach_isolation_review"]
         rationale = str(pr.get("rationale") or "")

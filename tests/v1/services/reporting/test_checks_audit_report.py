@@ -724,3 +724,21 @@ def test_an_rpm_audits_repository_is_its_dist_git_url(repository: str, error: st
     meta = {"audit_profile": "rpm", "repository": repository}
     check_metadata_repository({"metadata": meta}, result)
     assert [error in e for e in result.errors] == ([True] if error else [])
+
+
+@pytest.mark.parametrize(
+    ("profile", "required"),
+    [("rpm", False), ("code", True), ("container", True), (None, True)],
+)
+def test_the_peach_review_is_required_from_0_15_except_on_an_rpm_audit(
+    context: CheckContext, profile: str | None, required: bool
+) -> None:
+    """A packaging repository is no tenant boundary (contracts: peach_isolation_review)."""
+    r = consistency_report()
+    del r["peach_isolation_review"]
+    if profile is not None:
+        r["metadata"]["audit_profile"] = profile
+    errors = [e for e in _cross(r).errors if "peach_isolation_review is required" in e]
+    assert bool(errors) is required
+    warned = [w for w in _strict_warnings(r, context) if "peach_isolation_review" in w]
+    assert bool(warned) is required

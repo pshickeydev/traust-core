@@ -62,6 +62,25 @@ def test_an_rpm_audit_naming_its_dist_git_repository_records(context: Context, r
     assert len(occurrences) == 3
 
 
+def _no_peach(body: dict[str, Any]) -> None:
+    del body["peach_isolation_review"]
+
+
+def test_an_rpm_audit_without_a_peach_review_records(context: Context, ref: UUID) -> None:
+    """The RPM profile omits the PEACH review: a packaging repository is no tenant boundary."""
+    saved = record(context, rpm_audit(_no_peach), ref, AssessmentKind.RPM)
+    assert saved.id is not None
+
+
+def test_a_code_audit_without_a_peach_review_is_still_refused(context: Context, ref: UUID) -> None:
+    body = json.loads(authored_report().payload)
+    del body["peach_isolation_review"]
+    doc = SecurityAuditArtifact.from_document(body)
+    with pytest.raises(ValidationError, match="peach_isolation_review is required"):
+        record(context, doc, ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    _nothing_recorded(context, ref, doc)
+
+
 def _duplicate_id(body: dict[str, Any]) -> None:
     body["findings"][1]["id"] = body["findings"][0]["id"]
 
