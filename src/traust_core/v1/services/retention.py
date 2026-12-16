@@ -8,8 +8,9 @@ never pruned — they are the audit record, not a cadence's snapshot.
 A window bounds the bytes some artifact row names. Bytes no row names are what a recording left
 when its transaction rolled back after staging; `OrphanedObjects` counts those older than a
 grace period (deleting them is a follow-up) and reports whether the store is bound to this
-database's engine identity (`repositories.sql.store_identity`). Rendered companions, which
-never get a row, are left alone.
+database's engine identity (`repositories.sql.store_identity`). A recorded security audit's
+Markdown has a row of its own beside the JSON, so it counts like any staged key; other
+rendered companions, which never get a row, are left alone.
 """
 
 from __future__ import annotations
