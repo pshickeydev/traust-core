@@ -33,6 +33,7 @@ from traust_core.v1.models.vocabulary import (
     ReviewItemStatus,
     ReviewReason,
     Severity,
+    Validity,
 )
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.findings.claims import retained_claim_artifact
@@ -57,10 +58,15 @@ class FalsePositiveCountersign(Model):
     auto_accept: Literal[False] | AutoAcceptBar | None = None
 
 
+class ValidationRefutationCountersign(Model):
+    auto_accept: bool | None = None
+
+
 class CountersignPolicy(Model):
     """One level's countersign conditions; an unset field inherits from the level below."""
 
     false_positive: FalsePositiveCountersign = FalsePositiveCountersign()
+    validation_refutation: ValidationRefutationCountersign = ValidationRefutationCountersign()
     audit_one_in: int | None = pydantic.Field(default=None, ge=1)
 
 
@@ -86,6 +92,7 @@ class CountersignTerms:
     require_clean_citations: bool = True
     allow_dissent: bool = False
     audit_one_in: int = 10
+    validation_auto_accept: bool = False
 
 
 SHIPPED_TERMS = CountersignTerms()
@@ -99,6 +106,7 @@ _CONDITIONS = {
     "require_clean_citations": "false_positive.auto_accept.require_clean_citations",
     "allow_dissent": "false_positive.auto_accept.allow_dissent",
     "audit_one_in": "audit_one_in",
+    "validation_auto_accept": "validation_refutation.auto_accept",
 }
 
 _STRICTEST: dict[str, Callable[[list[Any]], Any]] = {
@@ -109,13 +117,17 @@ _STRICTEST: dict[str, Callable[[list[Any]], Any]] = {
     "require_clean_citations": any,
     "allow_dissent": all,
     "audit_one_in": min,
+    "validation_auto_accept": all,
 }
 
 
 def _conditions(policy: CountersignPolicy) -> dict[str, Any]:
     """The `CountersignTerms` fields a policy sets explicitly."""
     bar = policy.false_positive.auto_accept
-    fields: dict[str, Any] = {"audit_one_in": policy.audit_one_in}
+    fields: dict[str, Any] = {
+        "audit_one_in": policy.audit_one_in,
+        "validation_auto_accept": policy.validation_refutation.auto_accept,
+    }
     if bar is False:
         fields["auto_accept"] = False
     elif bar is not None:
@@ -204,6 +216,11 @@ class ReviewPolicy:
             and (confidence or 0) >= terms.min_confidence
             and (claimed or "").strip().lower() in terms.claimed_severities
         )
+
+    def validation_auto_accepts(self, terms: CountersignTerms, validity: str | None) -> bool:
+        """A validation run's refutation stands without a person under the terms; only a false
+        positive can carry the tier (the decision DDL)."""
+        return terms.validation_auto_accept and validity == Validity.FALSE_POSITIVE
 
     def needs_signoff(
         self, decision: Decision, terms: CountersignTerms = SHIPPED_TERMS

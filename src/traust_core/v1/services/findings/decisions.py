@@ -43,7 +43,6 @@ from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.cvss import CvssSource
 from traust_core.v1.models.findings import (
     RATIONALE_MIN_LENGTH,
-    REFUTED_VALIDITY,
     AssessedJudgment,
     Decision,
     DecisionApprover,
@@ -1343,6 +1342,11 @@ class FindingDecisions:
             sources, findings = self._validation_bindings(uow, doc, bindings)
             for finding_id in sorted(findings, key=str):
                 findings[finding_id] = uow.findings.get_for_update(finding_id)
+            # resolved before anything is written: a failed product read records nothing
+            terms = {
+                repository_id: self._countersign_terms(repository_id)
+                for repository_id in {finding.repository_id for finding in findings.values()}
+            }
             repositories = {
                 self._inventory.get_ref(source.repository_ref_id).repository_id
                 for _, source in sources
@@ -1382,14 +1386,15 @@ class FindingDecisions:
                         if (r.source_report, r.source_id)
                         == (outcome.source_report, outcome.source_id)
                     )
+                    held = terms[finding.repository_id]
                     decision, created = self._record_validation_outcome(
-                        uow, finding, assessment, artifact, outcome, row
+                        uow, finding, assessment, artifact, outcome, row, held
                     )
                     new_outcomes += created
                     reasons = list(outcome.review_reasons)
                     if decision is not None:
-                        if decision.validity in REFUTED_VALIDITY:
-                            reasons.append(ReviewReason.ANALYST_REVIEW)
+                        if (signoff := self._review.needs_signoff(decision, held)) is not None:
+                            reasons.append(signoff)
                         if created:
                             appended.add(finding.repository_id)
                     reviews = tuple(
@@ -1650,6 +1655,7 @@ class FindingDecisions:
         artifact: Artifact,
         outcome: ValidationFindingOutcome,
         row: SchemaView,
+        terms: CountersignTerms,
     ) -> tuple[Decision | None, bool]:
         if (
             outcome.soundness_flag
@@ -1657,16 +1663,18 @@ class FindingDecisions:
             or any(reason != ReviewReason.SEVERITY_PROPOSAL for reason in outcome.review_reasons)
         ):
             return None, False
+        validity = (
+            Validity.CONFIRMED
+            if outcome.verdict == ValidationVerdict.CONFIRMED
+            else Validity.FALSE_POSITIVE
+        )
         draft = Decision(
             finding_id=finding.id,
             assessment_id=assessment.id,
             artifact_id=artifact.id,
             statement_key="pending",
-            validity=(
-                Validity.CONFIRMED
-                if outcome.verdict == ValidationVerdict.CONFIRMED
-                else Validity.FALSE_POSITIVE
-            ),
+            validity=validity,
+            auto_accept_tier=self._review.validation_auto_accepts(terms, validity),
             evidence_grade=outcome.evidence_grade,
             rationale=outcome.rationale,
             # a live run's challenged vector, each changed metric citing one of its own steps

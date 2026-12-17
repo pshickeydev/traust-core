@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -32,9 +32,10 @@ from traust_core.v1.models.artifacts import (
 )
 from traust_core.v1.models.assessment import Artifact, Assessment
 from traust_core.v1.models.common import ArtifactRef, PageRequest, Provenance, every_item
-from traust_core.v1.models.findings import Finding, FindingExternalRef, ReviewFilter
+from traust_core.v1.models.findings import Decision, Finding, FindingExternalRef, ReviewFilter
 from traust_core.v1.models.identity import IdentitySource, Principal
 from traust_core.v1.models.insight import ViewFilter, ViewName
+from traust_core.v1.models.inventory import Product
 from traust_core.v1.models.validation import (
     ClusterScope,
     TargetAttestation,
@@ -59,13 +60,19 @@ from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.rendering import MarkdownRenderer
 from traust_core.v1.repositories import InMemoryObjectStore, ObjectKey, ObjectRef
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
-from traust_core.v1.services.findings.decisions import FindingDecisions
+from traust_core.v1.services.findings.decisions import FindingDecisions, RepositoryProducts
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
-from traust_core.v1.services.findings.review import FindingReview, ReviewPolicy
+from traust_core.v1.services.findings.review import (
+    SHIPPED_TERMS,
+    CountersignConfig,
+    FindingReview,
+    ReviewPolicy,
+)
 from traust_core.v1.services.findings.views import FindingViewQuery
 from traust_core.v1.services.ledger import LedgerConfig, LedgerService
 from traust_core.v1.services.lint import Lint
+from traust_core.v1.services.portfolio import Inventory
 from traust_core.v1.services.validation import ValidationService
 
 NOW = datetime(2026, 10, 22, 12, tzinfo=UTC)
@@ -136,6 +143,10 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
 
 @pytest.fixture
 def harness(engine: Engine) -> ValidationHarness:
+    return build_harness(engine)
+
+
+def build_harness(engine: Engine) -> ValidationHarness:
     objects = InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
@@ -161,9 +172,20 @@ def harness(engine: Engine) -> ValidationHarness:
         stored = objects.put(ObjectKey.parse("sources/app-triage.json"), doc.payload)
         artifact = seed.artifact(source, kind="triage", digest=stored.sha256, uri=str(stored.key))
         uow.commit()
+    return wired(engine, objects, source, artifact, findings, ReviewPolicy())
+
+
+def wired(
+    engine: Engine,
+    objects: InMemoryObjectStore,
+    source: Assessment,
+    artifact: Artifact,
+    findings: tuple[Finding, ...],
+    review_policy: ReviewPolicy,
+    products: Callable[[SqlTraustUnitOfWork], RepositoryProducts] | None = None,
+) -> ValidationHarness:
     shared = SqlTraustUnitOfWork(engine)
     ledger = LedgerService(shared, LedgerConfig())
-    review_policy = ReviewPolicy()
     decisions = FindingDecisions(
         shared,
         ledger,
@@ -173,6 +195,7 @@ def harness(engine: Engine) -> ValidationHarness:
         objects=objects,
         review=review_policy,
         rating=RatingPolicy(RatingConfig()),
+        products=products(shared) if products else None,
     )
     review = FindingReview(
         shared, review_policy, decisions, FindingViewQuery(RatingPolicy(RatingConfig()))
@@ -1758,3 +1781,114 @@ def test_the_validation_fuzz_view_ranks_repositories_by_latest_confirmed_verdict
     md = MarkdownRenderer().render(insight.report(ViewName.VALIDATION_FUZZ, ViewFilter())).decode()
     assert "2 findings validated live, by latest verdict: 1 inconclusive, 1 refuted." in md
     assert f"| {url} | 2 | 0 | 1 | 1 | 0 | 0 |" in md
+
+
+VALIDATION_ON = {"validation_refutation": {"auto_accept": True}}
+
+
+def rewired(
+    harness: ValidationHarness,
+    salt: str | None = None,
+    reader: Callable[[SqlTraustUnitOfWork], RepositoryProducts] = Inventory,
+    **levels: Any,
+) -> ValidationHarness:
+    """The harness's store and seeded findings, recorded under another countersign policy."""
+    policy = ReviewPolicy(salt, CountersignConfig.model_validate(levels))
+    h = harness
+    return wired(h.engine, h.objects, h.source, h.artifact, h.findings, policy, reader)
+
+
+def refuted(harness: ValidationHarness) -> tuple[Decision, list[tuple[str, str]]]:
+    doc = report(harness, "refuted", finding={"steps": [probe()]})
+    (outcome,) = harness.validation.record(doc, PROVENANCE, harness.bindings()).findings
+    items = [harness.review.get(i) for i in outcome.review_item_ids]
+    return (
+        harness.decisions.get(outcome.decision_id),
+        [(str(i.reason), str(i.status)) for i in items],
+    )
+
+
+def test_an_enabled_policy_auto_accepts_a_validation_refutation_into_the_audit_valve(
+    harness: ValidationHarness,
+) -> None:
+    decision, items = refuted(rewired(harness, default=VALIDATION_ON))
+    assert (decision.validity, decision.auto_accept_tier) == ("false_positive", True)
+    assert items == [("fp_audit_valve", "pending")]  # no salt: every auto-accept is audited
+
+
+def test_a_salted_valve_samples_auto_accepted_validation_refutations(
+    harness: ValidationHarness,
+) -> None:
+    decision, items = refuted(rewired(harness, "s3cret", default=VALIDATION_ON))
+    terms = replace(SHIPPED_TERMS, validation_auto_accept=True)
+    expected = ReviewPolicy("s3cret").needs_signoff(decision, terms)
+    assert decision.auto_accept_tier
+    assert items == ([(str(expected), "pending")] if expected else [])
+
+
+def test_an_unsampled_validation_refutation_stands_without_a_person(
+    harness: ValidationHarness,
+) -> None:
+    rarely = {**VALIDATION_ON, "audit_one_in": 10**9}  # a one-in-a-billion audit sample
+    decision, items = refuted(rewired(harness, "s3cret", default=rarely))
+    assert (decision.auto_accept_tier, items) == (True, [])
+    assert not harness.review.needs_review(saved_id(harness.findings[0]))
+
+
+@pytest.mark.parametrize(
+    ("levels", "own"),
+    [
+        ({}, None),
+        ({"default": {"validation_refutation": {"auto_accept": False}}}, None),
+        ({"default": VALIDATION_ON}, {"validation_refutation": {"auto_accept": False}}),
+        ({}, VALIDATION_ON),
+    ],
+    ids=["shipped", "default-off", "repository-tightens", "repository-cannot-loosen"],
+)
+def test_otherwise_a_validation_refutation_waits_for_an_analyst(
+    harness: ValidationHarness, levels: dict[str, Any], own: dict[str, Any] | None
+) -> None:
+    repositories = {str(harness.findings[0].repository_id): own} if own else {}
+    decision, items = refuted(rewired(harness, **levels, repositories=repositories))
+    assert (decision.validity, decision.auto_accept_tier) == ("false_positive", False)
+    assert items == [("analyst_review", "pending")]
+
+
+def test_a_confirmation_is_never_stamped_under_the_validation_policy(
+    harness: ValidationHarness,
+) -> None:
+    on = rewired(harness, default=VALIDATION_ON)
+    (outcome,) = on.validation.record(
+        report(on, "confirmed", finding={"evidence_grade": "E0"}), PROVENANCE, on.bindings()
+    ).findings
+    decision = on.decisions.get(outcome.decision_id)
+    assert (decision.validity, decision.auto_accept_tier) == ("confirmed", False)
+
+
+def test_a_policy_change_never_restamps_a_recorded_validation_refutation(
+    harness: ValidationHarness,
+) -> None:
+    on = rewired(harness, default=VALIDATION_ON)
+    doc = report(on, "refuted", finding={"steps": [probe()]})
+    first = on.validation.record(doc, PROVENANCE, on.bindings())
+    off = rewired(harness)
+    assert off.validation.record(doc, PROVENANCE, off.bindings()) == first
+    assert off.decisions.get(first.findings[0].decision_id).auto_accept_tier
+
+
+class FailingProducts:
+    def __init__(self, uow: SqlTraustUnitOfWork) -> None:
+        pass
+
+    def list_products_of(self, repository_id: UUID) -> list[Product]:
+        raise NotFoundError(f"repository {repository_id}: product read failed")
+
+
+def test_a_failed_product_read_records_no_validation(harness: ValidationHarness) -> None:
+    failing = rewired(harness, reader=FailingProducts, products={str(UNKNOWN_ID): VALIDATION_ON})
+    doc = report(failing, "refuted", finding={"steps": [probe()]})
+    before, stored = snapshot(harness.engine), list(harness.objects.list())
+    with pytest.raises(NotFoundError, match="product read failed"):
+        failing.validation.record(doc, PROVENANCE, failing.bindings())
+    assert snapshot(harness.engine) == before
+    assert list(harness.objects.list()) == stored

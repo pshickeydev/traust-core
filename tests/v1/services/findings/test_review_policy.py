@@ -85,6 +85,7 @@ def test_the_shipped_terms_are_todays_rules() -> None:
             require_clean_citations=True,
             allow_dissent=False,
             audit_one_in=10,
+            validation_auto_accept=False,
         )
     )
 
@@ -372,3 +373,59 @@ def test_audit_one_in_sets_the_sample_rate() -> None:
 def test_without_a_salt_every_auto_accept_is_audited_whatever_the_rate() -> None:
     terms = replace(SHIPPED_TERMS, audit_one_in=1000)
     assert all(ReviewPolicy().needs_signoff(auto_fp(k), terms) for k in KEYS[:50])
+
+
+VALIDATION = {"validation_refutation": {"auto_accept": True}}
+VALIDATION_OFF = {"validation_refutation": {"auto_accept": False}}
+
+
+@pytest.mark.parametrize(
+    ("countersign", "products", "on", "looser"),
+    [
+        ({"default": VALIDATION}, (), True, []),
+        ({"products": {str(PRODUCT_A): VALIDATION}}, (PRODUCT_A,), True, []),
+        ({"products": {str(PRODUCT_A): VALIDATION}}, (PRODUCT_A, PRODUCT_B), False, []),
+        (
+            {"products": {str(PRODUCT_A): VALIDATION, str(PRODUCT_B): VALIDATION_OFF}},
+            (PRODUCT_A, PRODUCT_B),
+            False,
+            [],
+        ),
+        ({"default": VALIDATION, "repositories": {str(REPOSITORY): VALIDATION_OFF}}, (), False, []),
+        (
+            {"repositories": {str(REPOSITORY): VALIDATION}},
+            (),
+            False,
+            ["validation_refutation.auto_accept"],
+        ),
+    ],
+    ids=[
+        "default-on",
+        "product-on",
+        "unset-product-holds-off",
+        "off-beats-on",
+        "repository-tightens",
+        "repository-cannot-loosen",
+    ],
+)
+def test_validation_auto_accept_is_strictest_off_under_the_floor(
+    countersign: dict[str, object], products: tuple[UUID, ...], on: bool, looser: list[str]
+) -> None:
+    assert resolved(countersign, products).validation_auto_accept is on
+    assert loosened(countersign, products) == looser
+
+
+@pytest.mark.parametrize(
+    ("enabled", "validity", "stamped"),
+    [
+        (True, "false_positive", True),
+        (True, "not_affected", False),
+        (True, "confirmed", False),
+        (False, "false_positive", False),
+    ],
+)
+def test_only_a_validation_false_positive_takes_the_tier(
+    enabled: bool, validity: str, stamped: bool
+) -> None:
+    terms = replace(SHIPPED_TERMS, validation_auto_accept=enabled)
+    assert ReviewPolicy().validation_auto_accepts(terms, validity) is stamped

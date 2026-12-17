@@ -1667,6 +1667,11 @@ repository in no product). The repository's own value only tightens the floor: a
 takes effect, and preflight reports it, as it does a policy UUID that names no registered product
 or repository. Triage recording resolves the terms before it writes, stamps `auto_accept_tier`
 and queues the audit item under them, so a policy change applies to new decisions only.
+`validation_refutation.auto_accept` (shipped false; strictest is false) does the same for a
+validation run's refutation: validation recording resolves the terms before it writes and, when
+it is on, stamps `auto_accept_tier` on the false positive and leaves it to the audit sample
+instead of an analyst review. Only a `false_positive` takes the tier (the decision DDL), and
+validation records no other refutation.
 
 Human `decide` and `restate` verify and lock the existing ledger layer before a new judgement.
 Corruption returns the integrity conflict without changing decisions, reviews, events or proof
