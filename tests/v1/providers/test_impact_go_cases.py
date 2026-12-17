@@ -36,6 +36,7 @@ from traust_core.v1.providers.impact import (
     GovulncheckAnalyzer,
     _unscanned_note,
     shown_note,
+    source_files,
 )
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
 
@@ -1044,34 +1045,54 @@ def _commit(repo: Path, message: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("at_fix", "decided"), [(True, ImpactClassification.VERSION_NOT_IN_RANGE), (False, None)]
+    ("at", "linked", "in_range", "note"),
+    [
+        ("fix", "fixed", False, "is in this history"),
+        ("before", "fixed", True, "no fix commit of the advisory"),
+        ("reintroduced", "fixed", True, "reintroduced it at"),
+        ("fix", "reference", None, None),
+    ],
+    ids=["fixed", "not-yet-fixed", "reintroduced", "non-fix-link"],
 )
 def test_the_repository_that_is_the_advisorys_package_is_judged_by_its_history(
-    tmp_path: Path, at_fix: bool, decided: ImpactClassification | None
+    tmp_path: Path, at: str, linked: str, in_range: bool | None, note: str | None
 ) -> None:
     """etcd scanned for an etcd advisory: the module points at its own code, so govulncheck
-    can't speak; the advisory's fix commit in this commit's history decides instead."""
+    can't speak; the advisory's git history decides, as OSV reads a GIT range: a fix in this
+    history clears it unless a later introduction reopens it, and a link that isn't a fix
+    clears nothing."""
     write(  # a multi-module repository: the advisory's module is declared below the root
         tmp_path,
         {"go.mod": "module example.test/root\n\ngo 1.21\n", "grpc/go.mod": f"module {GRPC}\n"},
     )
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    before = _commit(tmp_path, "vulnerable")
-    fix = _commit(tmp_path, "the fix")
+    commits = {name: _commit(tmp_path, name) for name in ("before", "fix", "reintroduced")}
+    url = "https://github.com/grpc/grpc-go/commit/{}".format
+    stated = (
+        {
+            "fixed_commits": (url(commits["fix"]),),
+            "introduced_commits": (url(commits["reintroduced"]),),
+        }
+        if linked == "fixed"
+        else {"references": (url(commits["fix"]),)}
+    )
     looked_for = query()
     looked_for = looked_for.model_copy(
-        update={
-            "advisory": looked_for.advisory.model_copy(
-                update={"fixed_commits": (f"https://github.com/grpc/grpc-go/commit/{fix}",)}
-            )
-        }
+        update={"advisory": looked_for.advisory.model_copy(update=stated)}
     )
     runner = GitRunner(recorded("replaced"), module=GRPC)
-    request = AnalysisRequest(looked_for, tmp_path, fix if at_fix else before)
-    found = analyzer(runner).run(request, ()).evidence
-    assert found.l1_version_in_range is (not at_fix)
-    assert ("is in this history" if at_fix else "no fix commit of the advisory") in (
-        found.notes or ""
-    )
-    if decided is not None:
-        assert found.classification() is decided
+    found = analyzer(runner).run(AnalysisRequest(looked_for, tmp_path, commits[at]), ()).evidence
+    assert found.l1_version_in_range is in_range
+    if note is not None:
+        assert note in (found.notes or "")
+
+
+def test_source_files_never_follow_a_link_out_of_the_checkout(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.go").write_text("package main\n")
+    checkout = tmp_path / "checkout"
+    write(checkout, {"main.go": "package main\n"})
+    (checkout / "linked.go").symlink_to(outside / "secret.go")
+    (checkout / "linked-dir").symlink_to(outside, target_is_directory=True)
+    assert [p.name for p in source_files(checkout, (".go",))] == ["main.go"]

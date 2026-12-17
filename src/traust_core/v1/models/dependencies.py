@@ -427,6 +427,7 @@ class AdvisoryRecord(Model):
     references: tuple[str, ...] = ()
     fix_references: tuple[str, ...] = ()
     fixed_commits: tuple[str, ...] = ()  # commit URLs of GIT ranges' `fixed` events
+    introduced_commits: tuple[str, ...] = ()  # and of their `introduced` events (never "0")
     source: str
     package_sources: tuple[str, ...] = ()  # source records contributing affected packages
 

@@ -448,7 +448,8 @@ def parse_osv(raw: bytes, source: str) -> AdvisoryRecord:
             unmodeled_ecosystems=tuple(sorted(unmodeled)),
             references=tuple(r["url"] for r in references),
             fix_references=tuple(r["url"] for r in references if r.get("type") == "FIX"),
-            fixed_commits=tuple(_fixed_commits(doc)),
+            fixed_commits=tuple(_range_commits(doc, "fixed")),
+            introduced_commits=tuple(_range_commits(doc, "introduced")),
             source=source,
         )
     except (ValueError, TypeError, AttributeError, KeyError) as e:
@@ -472,14 +473,15 @@ def _malicious(doc: Mapping[str, Any]) -> bool:
     )
 
 
-def _fixed_commits(doc: Mapping[str, Any]) -> Iterator[str]:
+def _range_commits(doc: Mapping[str, Any], event: str) -> Iterator[str]:
+    """The commit URLs of the GIT ranges' `event` events; `introduced: "0"` names no commit."""
     for aff in doc.get("affected") or ():
         for rng in aff.get("ranges") or ():
             if rng.get("type") == "GIT" and rng.get("repo"):
                 base = str(rng["repo"]).rstrip("/").removesuffix(".git")
                 for ev in rng.get("events") or ():
-                    if ev.get("fixed"):
-                        yield f"{base}/commit/{ev['fixed']}"
+                    if ev.get(event) and ev[event] != "0":
+                        yield f"{base}/commit/{ev[event]}"
 
 
 def _spans(rng: Mapping[str, Any]) -> Iterator[AffectedSpan]:

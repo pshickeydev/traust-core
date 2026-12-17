@@ -356,8 +356,8 @@ _ABSENCE_UNPROVEN = "absence unproven: no manifest coverage rule for "
 # The skill's ceiling contract: manifest evidence caps at likely_affected; only a reachability
 # tier (govulncheck, joern) recorded at this head says affected.
 _CAVEAT_SURFACES = (
-    "based on manifest and image SBOMs; vendored code, shaded JARs and static binaries "
-    "are not checked"
+    "based on manifest and recorded image SBOMs; vendored code, shaded JARs, static binaries "
+    "and unrecorded images are not checked"
 )
 _RECORDED_STATE = {
     ImpactClassification.AFFECTED: ImpactState.AFFECTED,
@@ -1391,7 +1391,7 @@ class ExposureService:
         assert assessment.id is not None and artifact.id is not None
         if created:
             # the kind's facts, in the assessment's transaction: every impact assessment has its row
-            uow.assessment_impacts.add(_impact_facts(uow, assessment.id, canonical.id, member))
+            self._log.add_impact(_impact_facts(uow, assessment.id, canonical.id, member))
         finding_id = None
         if (match := FILING_RULE[member.classification]) is not None:
             candidate = _exposure_candidate(
@@ -1790,10 +1790,14 @@ class ExposureService:
                 "package_sources": tuple(
                     dict.fromkeys(alias.source for alias in named if alias != record)
                 ),
-                # one vulnerability's git ranges: a record and its aliases' fix commits
-                "fixed_commits": tuple(
-                    dict.fromkeys(url for alias in records for url in alias.fixed_commits)
-                ),
+                # one vulnerability's git history: a record and its aliases' fix references and
+                # git range commits
+                **{
+                    field: tuple(
+                        dict.fromkeys(url for alias in records for url in getattr(alias, field))
+                    )
+                    for field in ("fix_references", "fixed_commits", "introduced_commits")
+                },
             }
         )
 
@@ -2195,8 +2199,7 @@ class ExposureService:
         ref_ids = {r.id for r in tracked if r.id is not None}
         membership = portfolio.product_membership_by_ref(ref_ids)
         repository_ids = {r.repository_id for r in tracked}
-        with self._uow as uow:
-            repositories = [r for r in uow.repositories.list_by_ids(repository_ids) if r.id]
+        repositories = [r for r in self._inventory.list_repositories(repository_ids) if r.id]
         urls = {r.id: r.url for r in repositories}
         upstream_of = {r.id: r.upstream_id for r in repositories if r.upstream_id}
         rows = [
@@ -2450,11 +2453,8 @@ class ExposureService:
     def _split_upstreams(self, unassigned: UnassignedImpact) -> UnassignedImpact:
         """An unassigned repository some inventory repository forks is an upstream: it needs
         no product (its fork ships), so it leaves the assignment gap for the upstream lane."""
-        with self._uow as uow:
-            upstreams = {
-                row.upstream_id
-                for row in uow.repositories.list_by_upstreams(set(unassigned.repository_ids))
-            } - {None}
+        forks = self._inventory.list_forks_of(set(unassigned.repository_ids))
+        upstreams = {row.upstream_id for row in forks} - {None}
         return UnassignedImpact(
             repository_ids=tuple(r for r in unassigned.repository_ids if r not in upstreams),
             upstream_ids=tuple(r for r in unassigned.repository_ids if r in upstreams),
@@ -3853,8 +3853,7 @@ class ExposureService:
             return rows
         wanted = set(filter.repository_ids)
         distinct = {r.analysis.repository_ref_id for r in rows}
-        with self._uow as uow:
-            owners = {r.id: r.repository_id for r in uow.repository_refs.list_by_ids(distinct)}
+        owners = {r.id: r.repository_id for r in self._inventory.list_refs_by_ids(distinct)}
         return [r for r in rows if owners.get(r.analysis.repository_ref_id) in wanted]
 
     def _exposure_keys(self, row: _Recorded, group_by: ExposureDimension) -> list[str | None]:
@@ -3905,17 +3904,11 @@ class ExposureService:
         `assessment_impact` row names; `advisory_ids` (canonical) and `refs` narrow the read,
         None reads every one. Only the documents kept are fetched and parsed."""
         if refs is None and advisory_ids is not None:
-            with self._uow as uow:
-                facts = [
-                    f for a in advisory_ids for f in uow.assessment_impacts.list_for_advisory(a)
-                ]
+            facts = self._log.impacts_for(advisory_ids)
             assessments = self._log.list_by_ids([f.assessment_id for f in facts])
         else:
             assessments = self._log.list_of(AssessmentKind.IMPACT, refs)
-            with self._uow as uow:
-                facts = uow.assessment_impacts.list_for_assessments(
-                    [a.id for a in assessments if a.id is not None]
-                )
+            facts = self._log.impacts_of([a.id for a in assessments if a.id is not None])
         examined = {
             f.assessment_id: f.advisory_id
             for f in facts

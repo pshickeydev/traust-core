@@ -54,11 +54,14 @@ _C_SOURCES = (".c", ".h", ".cc", ".cpp", ".hpp")
 
 
 def source_files(root: Path, suffixes: tuple[str, ...]) -> Iterator[Path]:
-    """Files under `root` with these suffixes, outside vendored and dependency trees."""
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root).parts
-        if path.suffix in suffixes and path.is_file() and not _SKIPPED_DIRS & set(rel[:-1]):
-            yield path
+    """Files under `root` with these suffixes, outside vendored and dependency trees; a
+    symlink is never followed, so nothing outside the checkout is read."""
+    for top, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIPPED_DIRS)
+        for name in sorted(names):
+            path = Path(top) / name
+            if path.suffix in suffixes and not path.is_symlink() and path.is_file():
+                yield path
 
 
 def any_file_matches(root: Path, suffixes: tuple[str, ...], pattern: re.Pattern[str]) -> bool:
@@ -449,6 +452,11 @@ def _replaces_module(text: str, module: str) -> bool:
     return False
 
 
+def _shas(urls: tuple[str, ...]) -> list[str]:
+    """The commit shas these URLs name, once each, sorted."""
+    return sorted({c.sha for c in fix_commits(urls)[0]})
+
+
 def _defines_module(workspace: Path, module: str) -> bool:
     """Whether the checkout itself defines `module`: a go.mod anywhere in it (a multi-module
     repository declares each module in its own directory) declares it. Symlinks, vendored
@@ -659,25 +667,38 @@ class GovulncheckAnalyzer:
     def _fix_history(
         self, workspace: Path, advisory: AdvisoryRecord, commit: str | None
     ) -> StepResult | None:
-        """The repository's own history against the advisory's fix commits (its OSV git ranges
-        and commit references): any of them in this commit's history puts it outside the
-        advisory's range, none of them inside. None when nothing can say: no fix commit named,
-        no commit, a shallow checkout, git not allowed here."""
-        urls = (*advisory.fixed_commits, *advisory.references)
-        shas = sorted({c.sha for c in fix_commits(urls)[0]})
-        if not shas or commit is None:
+        """The repository's own history against the advisory's git history, as OSV reads a
+        GIT range: a fix in this commit's history puts it outside the range unless an
+        introduction after every such fix reopens it; no fix in it puts it inside. Fixes are
+        the git ranges' and the FIX-typed references, never other links. None when nothing can
+        say: no fix named, no commit, a shallow checkout, git not allowed here."""
+        fixes = _shas((*advisory.fixed_commits, *advisory.fix_references))
+        if not fixes or commit is None:
             return None
         git = GitCheckout(self._process)
         try:
-            held = {sha: git.contains(workspace, sha, commit) for sha in shas}
+            held = {sha: git.contains(workspace, sha, commit) for sha in fixes}
+            fixed = [sha for sha, found in held.items() if found]
+            if not fixed and None in held.values():
+                return None
+            reopened = None
+            for introduced in _shas(advisory.introduced_commits) if fixed else ():
+                at = git.contains(workspace, introduced, commit)
+                covered = [git.contains(workspace, introduced, sha) for sha in fixed]
+                if at is None or None in covered:
+                    return None
+                if at and not any(covered):
+                    reopened = introduced
+                    break
         except (ServiceError, ValidationError):
             return None
-        if fixed := [sha for sha, found in held.items() if found]:
+        if reopened is not None:
+            in_range = True
+            note = f"the advisory reintroduced it at {reopened[:12]}, after its fix in this history"
+        elif fixed:
             in_range, note = False, f"the advisory's fix commit {fixed[0][:12]} is in this history"
-        elif None in held.values():
-            return None
         else:
-            named = ", ".join(sha[:12] for sha in shas)
+            named = ", ".join(sha[:12] for sha in fixes)
             in_range, note = True, f"no fix commit of the advisory ({named}) is in this history"
         found = ImpactEvidence(l1_version_in_range=in_range, notes=note)
         return StepResult(evidence=found, level=found.observed_level(), decided=True, note=note)
