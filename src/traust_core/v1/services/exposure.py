@@ -1790,11 +1790,16 @@ class ExposureService:
                 "package_sources": tuple(
                     dict.fromkeys(alias.source for alias in named if alias != record)
                 ),
-                # one vulnerability's git history: a record and its aliases' fix references and
-                # git range commits
+                # one vulnerability's git history: a record and its live aliases' fix references
+                # and git range commits (a withdrawn record states nothing)
                 **{
                     field: tuple(
-                        dict.fromkeys(url for alias in records for url in getattr(alias, field))
+                        dict.fromkeys(
+                            url
+                            for alias in records
+                            if not alias.withdrawn
+                            for url in getattr(alias, field)
+                        )
                     )
                     for field in ("fix_references", "fixed_commits", "introduced_commits")
                 },
