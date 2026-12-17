@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -179,6 +179,21 @@ def date_moves(world: triage.TriageWorld, at: Callable[[SqlTraustUnitOfWork], da
         uow.commit()
 
 
+def date_admissions(
+    world: triage.TriageWorld, at: Callable[[SqlTraustUnitOfWork], datetime]
+) -> None:
+    """Every occurrence of the triage's audit re-dated to `at` (a clock set back)."""
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        lift_append_only_guards(uow.connection, "occurrence")
+        table = uow.occurrences.table
+        uow.connection.execute(
+            table.update()
+            .where(table.c.assessment_id == world.assessment_id)
+            .values(created_at=at(uow))
+        )
+        uow.commit()
+
+
 @pytest.mark.parametrize(
     "why",
     [
@@ -339,7 +354,7 @@ def test_a_move_far_ahead_of_the_clock_refuses_the_triage_storing_nothing(
     """A move dated further ahead than the bounded wait (the clock set back): refused at once, to
     retry, with nothing stored."""
     move(world, world.findings[0], _key("moved"))
-    date_moves(world, lambda _: datetime.now(UTC) + timedelta(days=1))
+    date_moves(world, lambda uow: clock(uow) + timedelta(days=1))
     before = rows(world.context)
     response = world.client.post(world.path, json=world.body, headers=runner(world.context))
     assert response.status_code == 409, response.text
@@ -354,13 +369,104 @@ def test_a_clock_set_back_past_a_move_after_the_wait_refuses_the_triage(
     dated in or after the triage's instant and read the other way, so recording is refused, to
     retry, storing nothing."""
     move(world, world.findings[0], _key("moved"))
-    date_moves(world, lambda _: datetime.now(UTC) + timedelta(days=1))
+    date_moves(world, lambda uow: clock(uow) + timedelta(days=1))
     monkeypatch.setattr(decisions_service, "wait_past_moves", lambda uow, finding_ids: True)
     before = rows(world.context)
     response = world.client.post(world.path, json=world.body, headers=runner(world.context))
     assert response.status_code == 409, response.text
     assert "clock is behind" in response.json()["detail"]
     assert rows(world.context) == before
+
+
+def test_a_triage_waits_for_the_clock_to_pass_an_admission_just_ahead_of_it(
+    world: triage.TriageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """9199df1f: the audit's occurrences dated just ahead of the database clock as the triage
+    starts recording (SQLite's millisecond): recording waits until the clock has passed them, so
+    each is strictly before the triage and every verdict binds, never a tie read as after."""
+    linted = FindingDecisions._triage_lint_clean
+
+    def then_ahead(self: FindingDecisions, *args: Any) -> Any:
+        clean = linted(self, *args)
+        date_admissions(world, lambda uow: clock(uow) + timedelta(milliseconds=200))
+        return clean
+
+    monkeypatch.setattr(FindingDecisions, "_triage_lint_clean", then_ahead)
+    result = record(world)
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        admitted = uow.occurrences.list_for_assessment(world.assessment_id)
+    recorded_at = triage_of(world, result).created_at
+    assert recorded_at is not None
+    assert all(o.created_at is not None and o.created_at < recorded_at for o in admitted)
+    assert bound(world, result) == expected(world)
+
+
+def test_an_admission_far_ahead_of_the_clock_refuses_the_triage_storing_nothing(
+    world: triage.TriageWorld,
+) -> None:
+    """The twin: an occurrence dated further ahead than the bounded wait is refused at once."""
+    date_admissions(world, lambda uow: clock(uow) + timedelta(days=1))
+    before = rows(world.context)
+    response = world.client.post(world.path, json=world.body, headers=runner(world.context))
+    assert response.status_code == 409, response.text
+    assert "newest admission" in response.json()["detail"]
+    assert rows(world.context) == before
+
+
+def test_a_row_admitted_while_a_triage_records_is_read_by_it_never_after_it(
+    world: triage.TriageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cc996d41: a settlement admitting a held row of the audit onto another finding, still
+    committing as the triage starts (PostgreSQL). That finding once held the identity f001 names
+    (which f001's finding left), so the identity is ambiguous: the triage waits for the
+    admission, reads it and refuses the verdict, never records one its reading would refuse."""
+    if world.context.database.dialect.name != "postgresql":
+        pytest.skip("SQLite's write intent keeps every other writer out of the recording")
+    first = world.findings[0]
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        _move(uow, first, _key("first moved"), audit=world.assessment_id, why="rebaseline")
+        repository = uow.repositories.get(first.repository_id)
+        other = Seed(uow).finding(repository, fingerprint=first.fingerprint)
+        uow.commit()
+    admitting, committed = threading.Event(), threading.Event()
+    stack = ExitStack()
+
+    def waiting() -> int:
+        with world.context.database.connect() as connection:
+            count = connection.exec_driver_sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                "AND datname = current_database()"
+            )
+            return int(count.scalar_one())
+
+    def settle() -> None:
+        settler = stack.enter_context(SqlTraustUnitOfWork(world.context.database))
+        settler.assessments.lock_for_admission(world.assessment_id)  # as `accept` does
+        Seed(settler).occurrence(other, settler.assessments.get(world.assessment_id))
+        _move(settler, other, _key("settled"), audit=world.assessment_id, why="rebaseline")
+        admitting.set()
+        deadline = time.monotonic() + 5
+        while waiting() == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        settler.commit()
+        stack.close()
+        committed.set()
+
+    linted = FindingDecisions._triage_lint_clean
+
+    def while_admitting(self: FindingDecisions, *args: Any) -> Any:
+        threading.Thread(target=settle).start()
+        assert admitting.wait(10)
+        return linted(self, *args)
+
+    monkeypatch.setattr(FindingDecisions, "_triage_lint_clean", while_admitting)
+    before = rows(world.context)
+    response = world.client.post(world.path, json=world.body, headers=runner(world.context))
+    assert committed.wait(10)
+    assert response.status_code == 422, response.text
+    assert "didn't report: f001" in response.json()["detail"]
+    after = rows(world.context)
+    assert after["assessment"] == before["assessment"] and after["artifact"] == before["artifact"]
 
 
 def test_a_move_committed_while_a_triage_records_never_unbinds_it(

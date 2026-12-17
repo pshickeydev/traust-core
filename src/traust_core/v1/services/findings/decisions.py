@@ -101,7 +101,7 @@ from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog, record_artifact, stored_bytes
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
-from traust_core.v1.services.findings.exposures import wait_past_moves
+from traust_core.v1.services.findings.exposures import wait_past, wait_past_moves
 from traust_core.v1.services.findings.intake import UnboundRowError, identities_at
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
@@ -811,22 +811,19 @@ class FindingDecisions:
         the one a move recorded before then gave it (contracts 0013). Recording refuses an
         identity two of them have held; reading gives it to the finding holding it then, as
         triages recorded before this rule were bound."""
-        finding_ids = sorted(
-            {
-                o.finding_id
-                for o in uow.occurrences.list_for_assessment(assessment_id)
-                if o.created_at is not None and o.created_at < as_of
-            },
-            key=str,
-        )
+        occurrences = uow.occurrences.list_for_assessment(assessment_id)
+        before = [o for o in occurrences if o.created_at is not None and o.created_at < as_of]
+        finding_ids = sorted({o.finding_id for o in before}, key=str)
         if recording:  # a move changes its finding's row before recording it, so it waits here
             uow.findings.lock_for_update(finding_ids)
         reported = {f.id: f for f in uow.findings.list_by_ids(finding_ids)}
         moves = uow.decisions.list_moves(finding_ids)
-        if recording and any(m.created_at is None or m.created_at >= as_of for m in moves):
+        if recording and any(
+            r.created_at is None or r.created_at >= as_of for r in (*occurrences, *moves)
+        ):
             raise ConflictError(
-                f"triage of assessment {assessment_id}: the database clock is behind the newest "
-                "recorded move of its findings; retry once it has passed it"
+                f"triage of assessment {assessment_id}: the database clock is behind its newest "
+                "admission or recorded move; retry once it has passed it"
             )
         held = identities_at(uow, dict.fromkeys(finding_ids, as_of), moves, own_audit=None)
         owners: dict[tuple[str | None, str | None], set[UUID]] = {
@@ -895,11 +892,15 @@ class FindingDecisions:
                 if triage.run_order_id != run_order_id:
                     raise ConflictError("triage replay has a different run order binding")
             else:
-                # every move of a reported finding is dated before the triage, never in its
-                # instant (which reads as after it); waited out before the triage's locks
-                wait_past_moves(
-                    uow,
-                    {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)},
+                # nothing is admitted into the baseline until this triage commits, and every
+                # occurrence and move it reads is dated before the triage, never in its instant
+                # (which reads as after it); waited out before the triage's finding locks
+                uow.assessments.hold_admissions(assessment_id)
+                reported = uow.occurrences.list_for_assessment(assessment_id)
+                wait_past_moves(uow, {o.finding_id for o in reported})
+                wait_past(
+                    lambda: uow.occurrences.newest_lead(assessment_id),
+                    f"assessment {assessment_id}'s newest admission",
                 )
                 triage = self._triage_assessment(triaged, doc, provenance, run_order_id)
                 artifact, new_triage = None, True

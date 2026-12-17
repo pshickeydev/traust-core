@@ -162,6 +162,9 @@ class FindingIntake:
         the assessment's occurrence of it carries the reported severity, rule and locations.
         """
         with self._uow as uow:
+            # a triage reading what this assessment reported waits for this admission, or this
+            # admission for it (`hold_admissions`)
+            uow.assessments.lock_for_admission(assessment_id)
             _, repo = self._inventory.resolve(self._log.get(assessment_id).repository_ref_id)
             candidates = tuple(_with_package(self._validate(c)) for c in candidates)
             catalog: dict[str, UUID] = {}
