@@ -1301,6 +1301,62 @@ def test_a_log_line_never_carries_a_secret_even_cut_short() -> None:
     assert len(_log_safe("y" * 1000)) == 300
 
 
+def test_the_headline_never_reads_safe_while_a_finding_stands_or_an_ecosystem_is_unread() -> None:
+    """Qodo #588: no call path is evidence, not proof (CVSS D8a) - a not_observed branch files
+    an unverified finding, so the headline can't read not affected; and an ecosystem core
+    doesn't model was never evaluated, so the rest proven safe is only partial."""
+    from traust_core.v1.services.exposure import _Answer, _verdict
+
+    safe = _Answer(uuid4(), ImpactState.VERSION_NOT_IN_RANGE)
+    unobserved = _Answer(uuid4(), ImpactState.NOT_OBSERVED)
+    assert _verdict([safe]) is ImpactVerdict.NOT_AFFECTED
+    assert _verdict([safe, unobserved]) is ImpactVerdict.AFFECTED
+    assert _verdict([safe], ("swift",)) is ImpactVerdict.PARTIAL
+
+
+def test_a_standard_library_advisory_keeps_go_unproven() -> None:
+    """Qodo #588: go.mod's rule reads module requirements, which say nothing about the toolchain:
+    a Go repository whose SBOM omits stdlib is never proven unaffected by a stdlib advisory."""
+    from traust_core.v1.services.exposure import _unprotected
+
+    def advisory(name: str) -> AdvisoryRecord:
+        return AdvisoryRecord(
+            identifier=AdvisoryIdentifier("GO-2099-0001"),
+            source="osv",
+            affected=(
+                AffectedPackage(
+                    ecosystem=Ecosystem.GO,
+                    name=name,
+                    spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.22.5")),),
+                ),
+            ),
+        )
+
+    assert Ecosystem.GO in _unprotected(advisory("stdlib"), [Ecosystem.GO])
+    assert Ecosystem.GO not in _unprotected(advisory("golang.org/x/net"), [Ecosystem.GO])
+
+
+def test_a_repository_holding_a_branch_head_and_a_bare_shipped_commit_answers(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """Qodo #588: a release can ship a commit no branch names; sorting it beside a named head
+    must not cut off the whole answer."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        head = default_ref(uow, seed, repository=repo)
+        bare = seed.repository_ref(repo, name=None, kind=None, sha="c" * 40)
+        seed.component(seed.release(seed.product(slug="ocp")), bare)
+        uow.commit()
+        assert bare.id is not None
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+    ingest(engine, tool, objects, bare.id, AFFECTED, tmp_path / "b", locked=True)
+    answer = exposure(engine, tool, objects).impact(CVE)
+    [group] = answer.repositories
+    assert {b.repository_ref_id for b in group.branches} == {head, bare.id}
+
+
 def test_an_uppercase_module_path_reads_on_its_declared_pin(engine: Engine, tmp_path: Path) -> None:
     """The module proxy case-encodes module paths, so uppercase is legal
     (github.com/BurntSushi/toml): a grammar that drops it from both sides of the join would

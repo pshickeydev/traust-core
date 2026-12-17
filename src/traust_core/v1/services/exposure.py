@@ -212,6 +212,7 @@ from traust_core.v1.providers.feeds import (
     rh_cve_records,
     validate_payload,
 )
+from traust_core.v1.providers.impact import STDLIB as GO_STDLIB
 from traust_core.v1.providers.package_source import (
     cargo_requires,
     go_direct_requires,
@@ -369,6 +370,10 @@ _JUDGED = frozenset(
     }
 )
 # The safe answers: each holds only once every other advisory ecosystem's absence is covered.
+# The branch states that file a finding (FILING_RULE): the headline can't read not affected.
+_OPEN_FINDING = frozenset(
+    {ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED, ImpactState.NOT_OBSERVED}
+)
 _SAFE = frozenset(
     {ImpactState.VERSION_NOT_IN_RANGE, ImpactState.NOT_OBSERVED, ImpactState.NOT_IMPORTED}
 )
@@ -2168,7 +2173,7 @@ class ExposureService:
             counted[answer.state] += 1
             if answer.row is not None:
                 rows.append(answer.row)
-        unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
+        unprotected = _unprotected(record, ecosystems)
         # membership and urls cover every tracked ref, not only the detail rows: a gap
         # branch ships where its repository ships, and a gap-only repository still has a URL
         ref_ids = {r.id for r in tracked if r.id is not None}
@@ -2223,10 +2228,10 @@ class ExposureService:
             branches=tuple(rows),
             counts=dict(counted),
             gaps=dict(gap_counts),
-            verdict=_verdict(answers),
+            verdict=_verdict(answers, record.unmodeled_ecosystems),
             caveats=tuple(caveats),
             analyzers=analyzers,
-            complete=not gaps,
+            complete=not gaps and not record.unmodeled_ecosystems,
             fixable=len(self.manifest_scan_due(tracked)),
             as_of=min(
                 (r.default_named_at or r.created_at for r in tracked),
@@ -2279,7 +2284,7 @@ class ExposureService:
             branches = []
             for answer in sorted(
                 repo_answers,
-                key=lambda a: (tracked[a.ref_id].name, tracked[a.ref_id].sha),
+                key=lambda a: (tracked[a.ref_id].name or "", tracked[a.ref_id].sha),
             ):
                 if answer.row is not None:
                     update: dict[str, object] = {}
@@ -2725,7 +2730,7 @@ class ExposureService:
         # Another of the advisory's ecosystems without a coverage rule, and not held here: its
         # absence is unproven, so the commit's answer isn't safe and nothing here eliminates.
         held_ecosystems = {d.ecosystem for d in (answer.row.dependencies if answer.row else ())}
-        unproven = _unproven(set(ecosystems) - PROTECTED_ECOSYSTEMS, held_ecosystems | {eco})
+        unproven = _unproven(_unprotected(record, ecosystems), held_ecosystems | {eco})
         if pin is None:
             if held:
                 versions = ", ".join(sorted(str(h.version) for h in held))
@@ -2960,7 +2965,7 @@ class ExposureService:
             member = _verdict_member(row)
             if member not in by_member or row.at > by_member[member].at:
                 by_member[member] = row
-        unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
+        unprotected = _unprotected(record, ecosystems)
         gap_repos = {r.repository_id for r in refs if r.manifest_sbom_id is None}
         scanned = set(portfolio.scanned_lines(gap_repos))
         heads = portfolio.line_heads(gap_repos)
@@ -4395,15 +4400,27 @@ def _deepens(
     return (state is ImpactState.LIKELY_AFFECTED and manifest_only) or gap is ImpactGap.ANALYSIS
 
 
-def _verdict(answers: Sequence[_Answer]) -> ImpactVerdict:
-    """The headline: affected outranks every gap (a shipped vulnerable version is actionable
-    now); not affected needs every branch judged; nothing tracked is under investigation."""
-    if any(a.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED) for a in answers):
+def _unprotected(record: AdvisoryRecord, ecosystems: Iterable[Ecosystem]) -> set[Ecosystem]:
+    """The advisory's ecosystems whose absence no manifest rule proves. Go's rule reads go.mod's
+    module requirements, which say nothing about the toolchain: an advisory naming the standard
+    library (`stdlib`, linked into every Go build) keeps Go unproven."""
+    unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
+    if any(p.ecosystem is Ecosystem.GO and p.name == GO_STDLIB for p in record.affected):
+        unprotected.add(Ecosystem.GO)
+    return unprotected
+
+
+def _verdict(answers: Sequence[_Answer], unmodeled: Collection[str] = ()) -> ImpactVerdict:
+    """The headline: an open finding outranks every gap (a shipped vulnerable version is
+    actionable now, verified or not: not_observed files unverified too, CVSS D8a); not affected
+    needs every branch proven safe; nothing tracked is under investigation."""
+    if any(a.state in _OPEN_FINDING for a in answers):
         return ImpactVerdict.AFFECTED
     gaps = {a.gap for a in answers} - {None}
     if not answers or gaps & {ImpactGap.SCAN, ImpactGap.ANALYSIS}:
         return ImpactVerdict.UNDER_INVESTIGATION
-    return ImpactVerdict.PARTIAL if gaps else ImpactVerdict.NOT_AFFECTED
+    # an ecosystem core doesn't model was never evaluated: the rest proven safe is partial
+    return ImpactVerdict.PARTIAL if gaps or unmodeled else ImpactVerdict.NOT_AFFECTED
 
 
 @dataclass(frozen=True)
