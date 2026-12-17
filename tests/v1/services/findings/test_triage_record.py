@@ -14,14 +14,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
-from traust_core.v1.errors import ConfigError, DocumentError, ValidationError
+from traust_core.v1.errors import ConfigError, DocumentError, NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import TriageArtifact
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.findings import Finding
@@ -814,16 +814,19 @@ def test_each_repository_stamps_the_tier_under_its_own_policy(engine: Engine) ->
 
 
 def test_a_permissive_policy_auto_accepts_what_the_shipped_bar_refuses(engine: Engine) -> None:
-    s = scan(engine, 2)
-    permissive, shipped = s.findings
+    s = scan(engine, 3)
+    permissive, tightened, loosening = s.findings
+    loose = {"auto_accept": {"allow_dissent": True, "require_clean_citations": False}}
     policies = countersign(
+        default={"false_positive": loose},
         repositories={
-            str(permissive.repository_id): {
+            str(tightened.repository_id): {
                 "false_positive": {
-                    "auto_accept": {"allow_dissent": True, "require_clean_citations": False}
+                    "auto_accept": {"allow_dissent": False, "require_clean_citations": True}
                 }
-            }
-        }
+            },
+            str(loosening.repository_id): {"false_positive": loose},
+        },
     )
     dissent_and_broken_citation = {
         **CLEAN_FP,
@@ -837,7 +840,21 @@ def test_a_permissive_policy_auto_accepts_what_the_shipped_bar_refuses(engine: E
             s.assessment_id, doc, PROVENANCE, CHECKOUT
         )
     }
-    assert made == {permissive.id: True, shipped.id: False}
+    assert made == {permissive.id: True, tightened.id: False, loosening.id: True}
+
+
+def test_a_repository_policy_never_loosens_the_bar_at_write_time(engine: Engine) -> None:
+    s = scan(engine, 1)
+    [finding] = s.findings
+    policies = countersign(
+        default=NO_AUTO_ACCEPT,
+        repositories={str(finding.repository_id): {"false_positive": {"auto_accept": {}}}},
+    )
+    [made] = decisions(engine, countersign=policies).record(
+        s.assessment_id, triage((finding, CLEAN_FP)), PROVENANCE, CHECKOUT
+    )
+    assert (made.validity, made.auto_accept_tier) == ("false_positive", False)
+    assert pending(engine, finding) == [("analyst_review", True)]
 
 
 def test_no_policy_ever_auto_accepts_a_machine_not_affected(engine: Engine) -> None:
@@ -860,11 +877,44 @@ def test_no_policy_ever_auto_accepts_a_machine_not_affected(engine: Engine) -> N
 class CountingProducts:
     def __init__(self, uow: SqlTraustUnitOfWork) -> None:
         self.inventory = Inventory(uow)
-        self.asked: list[Any] = []
+        self.asked: list[UUID] = []
 
-    def list_products_of(self, repository_id: Any) -> list[Product]:
+    def list_products_of(self, repository_id: UUID) -> list[Product]:
         self.asked.append(repository_id)
         return self.inventory.list_products_of(repository_id)
+
+
+class FailingProducts:
+    def __init__(self, uow: SqlTraustUnitOfWork) -> None:
+        pass
+
+    def list_products_of(self, repository_id: UUID) -> list[Product]:
+        raise NotFoundError(f"repository {repository_id}: product read failed")
+
+
+def test_a_failed_product_read_leaves_no_triage_behind(engine: Engine) -> None:
+    s = scan(engine, 2)
+    doc = triage((s.findings[0], {**CLEAN_FP, "kind": "weakness"}), (s.findings[1], CLEAN_FP))
+    objects = InMemoryObjectStore()
+    service = decisions(
+        engine,
+        objects,
+        products=FailingProducts,
+        countersign=countersign(products={str(uuid4()): NO_AUTO_ACCEPT}),
+    )
+
+    with pytest.raises(NotFoundError, match="product read failed"):
+        service.record(s.assessment_id, doc, PROVENANCE, CHECKOUT)
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        source_assessment = uow.assessments.get(s.assessment_id)
+        assert uow.assessments.list_for_refs([source_assessment.repository_ref_id], "triage") == []
+        assert uow.artifacts.list_for_assessment(s.assessment_id) == []
+        for finding in s.findings:
+            assert uow.findings.get(finding.id) == finding
+            assert uow.decisions.list_for_finding(finding.id) == []
+            assert uow.review_items.list_for_finding(finding.id) == []
+    assert list(objects.list()) == []
 
 
 def test_a_product_policy_applies_to_the_repositories_its_releases_ship(engine: Engine) -> None:

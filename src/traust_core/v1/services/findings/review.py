@@ -47,7 +47,7 @@ log = logging.getLogger(__name__)
 
 class AutoAcceptBar(Model):
     min_votes: int | None = pydantic.Field(default=None, ge=1)
-    min_confidence: float | None = pydantic.Field(default=None, ge=0, le=10)
+    min_confidence: float | None = pydantic.Field(default=None, ge=0, le=10, allow_inf_nan=False)
     claimed_severities: frozenset[Severity] | None = pydantic.Field(default=None, min_length=1)
     require_clean_citations: bool | None = None
     allow_dissent: bool | None = None
@@ -82,13 +82,24 @@ class CountersignTerms:
     auto_accept: bool = True
     min_votes: int = 2
     min_confidence: float = 8
-    claimed_severities: frozenset[str] = frozenset({Severity.LOW, Severity.INFORMATIONAL})
+    claimed_severities: frozenset[Severity] = frozenset({Severity.LOW, Severity.INFORMATIONAL})
     require_clean_citations: bool = True
     allow_dissent: bool = False
     audit_one_in: int = 10
 
 
 SHIPPED_TERMS = CountersignTerms()
+
+# where each condition is set in traust.yaml's review.countersign policies
+_CONDITIONS = {
+    "auto_accept": "false_positive.auto_accept",
+    "min_votes": "false_positive.auto_accept.min_votes",
+    "min_confidence": "false_positive.auto_accept.min_confidence",
+    "claimed_severities": "false_positive.auto_accept.claimed_severities",
+    "require_clean_citations": "false_positive.auto_accept.require_clean_citations",
+    "allow_dissent": "false_positive.auto_accept.allow_dissent",
+    "audit_one_in": "audit_one_in",
+}
 
 _STRICTEST: dict[str, Callable[[list[Any]], Any]] = {
     "auto_accept": all,
@@ -112,6 +123,17 @@ def _conditions(policy: CountersignPolicy) -> dict[str, Any]:
     return {name: value for name, value in fields.items() if value is not None}
 
 
+def _strictest(terms: Collection[CountersignTerms]) -> CountersignTerms:
+    """Per condition, the strictest value among `terms`; bar fields merge even under a false
+    auto_accept, which beats any bar."""
+    return CountersignTerms(
+        **{
+            name: strictest([getattr(t, name) for t in terms])
+            for name, strictest in _STRICTEST.items()
+        }
+    )
+
+
 class ReviewPolicy:
     """Who must look before a machine verdict stands."""
 
@@ -127,19 +149,38 @@ class ReviewPolicy:
         return bool(self._countersign.products)
 
     def terms(self, repository_id: UUID, product_ids: Collection[UUID]) -> CountersignTerms:
-        """Per condition: the repository's own policy, else the strictest among its products',
-        else `default`, else the shipped rules."""
+        """The repository's floor (`_floor`), tightened by its own policy; a looser own value
+        never takes effect."""
+        floor = self._floor(product_ids)
+        return _strictest([floor, self._own(repository_id, floor)])
+
+    def _floor(self, product_ids: Collection[UUID]) -> CountersignTerms:
+        """Per condition, the strictest of each product's value (its own, else `default`, else
+        shipped); `default`, else shipped, for a repository in no product."""
         countersign = self._countersign
-        resolved = _conditions(countersign.default)
+        default = replace(SHIPPED_TERMS, **_conditions(countersign.default))
         products = [
-            _conditions(countersign.products[p]) for p in product_ids if p in countersign.products
+            replace(default, **_conditions(countersign.products[p]))
+            if p in countersign.products
+            else default
+            for p in product_ids
         ]
-        for name, strictest in _STRICTEST.items():
-            if values := [p[name] for p in products if name in p]:
-                resolved[name] = strictest(values)
-        if (own := countersign.repositories.get(repository_id)) is not None:
-            resolved |= _conditions(own)
-        return replace(SHIPPED_TERMS, **resolved)
+        return _strictest(products) if products else default
+
+    def loosened(self, repository_id: UUID, product_ids: Collection[UUID]) -> list[str]:
+        """The conditions (config paths) a repository's own policy sets looser than its floor."""
+        floor = self._floor(product_ids)
+        own = self._own(repository_id, floor)
+        tightened = _strictest([floor, own])
+        return [
+            path
+            for name, path in _CONDITIONS.items()
+            if getattr(own, name) != getattr(tightened, name)
+        ]
+
+    def _own(self, repository_id: UUID, floor: CountersignTerms) -> CountersignTerms:
+        own = self._countersign.repositories.get(repository_id)
+        return floor if own is None else replace(floor, **_conditions(own))
 
     def auto_accepts(
         self,

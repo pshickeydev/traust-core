@@ -23,6 +23,7 @@ from traust_core.v1.context.config import (
     SHIPPED_SAFE_EXEC_PROFILES,
 )
 from traust_core.v1.errors import ConfigError
+from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
 from traust_core.v1.repositories.objects import InMemoryObjectStore, ObjectKey
 from traust_core.v1.repositories.objects.s3 import S3ObjectStore
@@ -625,11 +626,14 @@ def test_a_traust_yaml_sets_countersign_policies_per_level(tmp_path: Path) -> No
         SHIPPED_TERMS,
         auto_accept=False,
         min_votes=3,
-        claimed_severities=frozenset({"informational"}),
+        claimed_severities=frozenset({Severity.INFORMATIONAL}),
         audit_one_in=5,
     )
     assert policy.terms(uuid4(), [UUID(PRODUCT)]) == replace(
-        SHIPPED_TERMS, min_votes=3, claimed_severities=frozenset({"informational"}), audit_one_in=5
+        SHIPPED_TERMS,
+        min_votes=3,
+        claimed_severities=frozenset({Severity.INFORMATIONAL}),
+        audit_one_in=5,
     )
 
 
@@ -654,6 +658,8 @@ def test_without_a_countersign_section_every_repository_gets_the_shipped_terms(
         "{default: {false_positive: {auto_accept: {claimed_severities: []}}}}",
         "{default: {false_positive: {auto_accept: {claimed_severities: [minor]}}}}",
         "{default: {not_affected: {auto_accept: {}}}}",
+        "{default: {false_positive: {auto_accept: {min_confidence: .nan}}}}",
+        "{default: {false_positive: {auto_accept: {min_confidence: .inf}}}}",
     ],
     ids=[
         "product-not-a-uuid",
@@ -664,6 +670,8 @@ def test_without_a_countersign_section_every_repository_gets_the_shipped_terms(
         "no-severities",
         "unknown-severity",
         "not-affected-has-no-tier",
+        "confidence-nan",
+        "confidence-inf",
     ],
 )
 def test_an_invalid_countersign_policy_is_refused(tmp_path: Path, countersign: str) -> None:
@@ -672,3 +680,15 @@ def test_an_invalid_countersign_policy_is_refused(tmp_path: Path, countersign: s
         Config.from_home(home)
     with pytest.raises(pydantic.ValidationError):
         CountersignConfig.model_validate(yaml.safe_load(countersign))
+
+
+def test_a_nan_min_confidence_in_traust_yaml_is_refused(tmp_path: Path) -> None:
+    """NaN compares neither below nor above the schema's 0..10 bounds; the model refuses it."""
+    home = _home(
+        tmp_path,
+        "review:\n  countersign:\n    products:\n"
+        f"      {PRODUCT}:\n        false_positive:\n          auto_accept:\n"
+        "            min_confidence: .nan\n",
+    )
+    with pytest.raises(ConfigError, match="finite number"):
+        Config.from_home(home)

@@ -10,6 +10,7 @@ from uuid import UUID
 import pytest
 
 from traust_core.v1.models.findings import Decision
+from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.services.findings.review import (
     SHIPPED_TERMS,
     CountersignConfig,
@@ -80,7 +81,7 @@ def test_the_shipped_terms_are_todays_rules() -> None:
             auto_accept=True,
             min_votes=2,
             min_confidence=8,
-            claimed_severities=frozenset({"low", "informational"}),
+            claimed_severities=frozenset({Severity.LOW, Severity.INFORMATIONAL}),
             require_clean_citations=True,
             allow_dissent=False,
             audit_one_in=10,
@@ -120,7 +121,7 @@ def test_the_shipped_terms_are_todays_rules() -> None:
         (
             {"repositories": {str(REPOSITORY): bar(claimed_severities=["informational"])}},
             (),
-            {"claimed_severities": frozenset({"informational"})},
+            {"claimed_severities": frozenset({Severity.INFORMATIONAL})},
         ),
         (
             {"repositories": {str(UUID(int=0xD)): {"audit_one_in": 1}}},
@@ -176,7 +177,7 @@ def test_the_strictest_value_among_a_repositorys_products_wins() -> None:
         auto_accept=True,
         min_votes=3,
         min_confidence=9,
-        claimed_severities=frozenset({"informational", "medium"}),
+        claimed_severities=frozenset({Severity.INFORMATIONAL, Severity.MEDIUM}),
         require_clean_citations=True,
         allow_dissent=False,
         audit_one_in=4,
@@ -191,7 +192,21 @@ def test_a_product_that_disables_auto_accept_beats_any_other_products_bar() -> N
         }
     }
     terms = resolved(countersign, (PRODUCT_A, PRODUCT_B))
-    assert (terms.auto_accept, terms.min_votes) == (False, 1)
+    # product A's own min_votes is the shipped 2: each product's value counts, set or not
+    assert (terms.auto_accept, terms.min_votes) == (False, 2)
+
+
+def test_an_unset_product_holds_the_floor_at_a_stricter_default() -> None:
+    countersign = {
+        "default": {"audit_one_in": 2, **bar(min_votes=4)},
+        "products": {str(PRODUCT_A): {"audit_one_in": 20, **bar(min_votes=1)}},
+    }
+    assert resolved(countersign, (PRODUCT_A, PRODUCT_B)) == replace(
+        SHIPPED_TERMS, audit_one_in=2, min_votes=4
+    )
+    assert resolved(countersign, (PRODUCT_A,)) == replace(
+        SHIPPED_TERMS, audit_one_in=20, min_votes=1
+    )
 
 
 def test_products_set_only_the_conditions_they_name() -> None:
@@ -204,14 +219,68 @@ def test_products_set_only_the_conditions_they_name() -> None:
     )
 
 
-def test_the_repositorys_own_policy_overrides_its_products() -> None:
+def loosened(countersign: dict[str, object], products: Collection[UUID] = ()) -> list[str]:
+    config = CountersignConfig.model_validate(countersign)
+    return ReviewPolicy(countersign=config).loosened(REPOSITORY, products)
+
+
+def test_a_repository_never_loosens_its_products_floor() -> None:
     countersign = {
         "products": {str(PRODUCT_A): {"false_positive": {"auto_accept": False}, "audit_one_in": 2}},
-        "repositories": {str(REPOSITORY): bar(min_votes=3)},
+        "repositories": {
+            str(REPOSITORY): {"audit_one_in": 10, **bar(min_votes=1, allow_dissent=True)}
+        },
     }
     assert resolved(countersign, (PRODUCT_A,)) == replace(
-        SHIPPED_TERMS, min_votes=3, audit_one_in=2
+        SHIPPED_TERMS, auto_accept=False, audit_one_in=2
     )
+    assert loosened(countersign, (PRODUCT_A,)) == [
+        "false_positive.auto_accept",
+        "false_positive.auto_accept.min_votes",
+        "false_positive.auto_accept.allow_dissent",
+        "audit_one_in",
+    ]
+
+
+def test_a_repository_tightens_its_products_floor() -> None:
+    countersign = {
+        "products": {str(PRODUCT_A): {"audit_one_in": 5, **bar(min_votes=3)}},
+        "repositories": {
+            str(REPOSITORY): {
+                "audit_one_in": 1,
+                **bar(min_confidence=9.5, claimed_severities=["informational"]),
+            }
+        },
+    }
+    assert resolved(countersign, (PRODUCT_A,)) == replace(
+        SHIPPED_TERMS,
+        min_votes=3,
+        min_confidence=9.5,
+        claimed_severities=frozenset({Severity.INFORMATIONAL}),
+        audit_one_in=1,
+    )
+    assert loosened(countersign, (PRODUCT_A,)) == []
+
+
+@pytest.mark.parametrize(
+    ("own", "expected", "looser"),
+    [
+        ({"audit_one_in": 2}, {"audit_one_in": 2}, []),
+        ({"audit_one_in": 10}, {"audit_one_in": 5}, ["audit_one_in"]),
+        (
+            bar(claimed_severities=["low", "medium"]),
+            {"audit_one_in": 5, "claimed_severities": frozenset({Severity.LOW})},
+            ["false_positive.auto_accept.claimed_severities"],
+        ),
+    ],
+    ids=["tightens", "loosens-rate", "loosens-severities"],
+)
+def test_a_repository_in_no_product_has_the_default_as_its_floor(
+    own: dict[str, object], expected: dict[str, object], looser: list[str]
+) -> None:
+    countersign = {"default": {"audit_one_in": 5}, "repositories": {str(REPOSITORY): own}}
+    assert resolved(countersign) == replace(SHIPPED_TERMS, **expected)
+    assert loosened(countersign) == looser
 
 
 def test_only_product_policies_need_the_products_of_a_repository() -> None:
@@ -267,7 +336,7 @@ def test_only_product_policies_need_the_products_of_a_repository() -> None:
         (replace(SHIPPED_TERMS, min_confidence=9.5), VOTES, 9, "low", True, False),
         (replace(SHIPPED_TERMS, min_confidence=0), VOTES, None, "low", True, True),
         (
-            replace(SHIPPED_TERMS, claimed_severities=frozenset({"medium"})),
+            replace(SHIPPED_TERMS, claimed_severities=frozenset({Severity.MEDIUM})),
             VOTES,
             9,
             "medium",

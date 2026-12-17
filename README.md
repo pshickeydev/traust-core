@@ -1659,11 +1659,14 @@ refutation and closes only after a distinct later E0 human concurs. A repeated s
 second independent judgement, and omitted evidence grade stays null.
 
 `review.countersign` in `traust.yaml` sets the auto-accept bar and the audit sample rate as a
-`default` and per product and repository UUID. `ReviewPolicy.terms` resolves each condition: the
-repository's own value, else the strictest among the products shipping it, else `default`, else
-the shipped rules (two concurring votes, no dissent, clean citations, confidence 8, a low or
-informational claim, one in ten audited). Triage recording stamps `auto_accept_tier` and queues the
-audit item under those terms, so a policy change applies to new decisions only.
+`default` and per product and repository UUID. `ReviewPolicy.terms` resolves each condition. A
+product's value is its own, else `default`, else the shipped rules (two concurring votes, no
+dissent, clean citations, confidence 8, a low or informational claim, one in ten audited); the
+strictest among the products shipping a repository is its floor (`default`, else shipped, for a
+repository in no product). The repository's own value only tightens the floor: a looser one never
+takes effect, and preflight reports it, as it does a policy UUID that names no registered product
+or repository. Triage recording resolves the terms before it writes, stamps `auto_accept_tier`
+and queues the audit item under them, so a policy change applies to new decisions only.
 
 Human `decide` and `restate` verify and lock the existing ledger layer before a new judgement.
 Corruption returns the integrity conflict without changing decisions, reviews, events or proof

@@ -853,6 +853,11 @@ class FindingDecisions:
         assessment_id = triaged.id
         with self._uow as uow:
             verdicts = self._triage_findings(assessment_id, doc)
+            # resolved before anything commits: a failed product read leaves no partial triage
+            terms = {
+                repository_id: self._countersign_terms(repository_id)
+                for repository_id in {finding.repository_id for _, finding in verdicts}
+            }
             triage, artifact, new_triage = self._triage_assessment(
                 uow, triaged, doc, provenance, run_order_id
             )
@@ -863,10 +868,6 @@ class FindingDecisions:
                             finding.model_copy(update={"kind": FindingKind(verdict.kind)})
                         )
             uow.commit()
-        terms = {
-            repository_id: self._countersign_terms(repository_id)
-            for repository_id in {finding.repository_id for _, finding in verdicts}
-        }
         recorded, repositories = [], set()
         for verdict, finding in verdicts:
             with self._uow.write() as uow:
