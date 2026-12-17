@@ -827,7 +827,7 @@ class FindingDecisions:
                 "admission or recorded move; retry once it has passed it"
             )
         held = identities_at(
-            self._log, findings, dict.fromkeys(finding_ids, as_of), moves, own_audit=None
+            self._log, findings, dict.fromkeys(finding_ids, as_of), moves, own_assessment_id=None
         )
         owners: dict[tuple[str | None, str | None], set[UUID]] = {
             identity: set(ids) for identity, ids in held.items()

@@ -435,7 +435,9 @@ class FindingIntake:
             identities, _ = self._claimed_identities(uow, repository_id)
             moves = uow.decisions.list_moves(list(admitted_at))
             findings = uow.findings.list_by_ids(list(admitted_at))
-            held = identities_at(self._log, findings, admitted_at, moves, own_audit=assessment.id)
+            held = identities_at(
+                self._log, findings, admitted_at, moves, own_assessment_id=assessment.id
+            )
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
             named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
@@ -1169,11 +1171,11 @@ def identities_at(
     admitted_at: Mapping[UUID, datetime],
     moves: Sequence[Decision],
     *,
-    own_audit: UUID | None,
+    own_assessment_id: UUID | None,
 ) -> dict[tuple[str, str], set[UUID]]:
     """The identity each finding held when it was admitted (`admitted_at`), from its recorded
     `moves`: contracts 0013 (traust-contracts#221) applies a move to its own audit's report
-    (`own_audit`) and to one admitted strictly after its settlement; any other reads its
+    (`own_assessment_id`) and to one admitted strictly after its settlement; any other reads its
     `from`."""
     by_finding: dict[UUID, list[Decision]] = {}
     for move in moves:
@@ -1191,7 +1193,7 @@ def identities_at(
 
     def applies(move: Decision) -> bool:
         assert move.created_at is not None
-        own = own_audit is not None and move.move_assessment_id == own_audit
+        own = own_assessment_id is not None and move.move_assessment_id == own_assessment_id
         return own or admitted_at[move.finding_id] > move.created_at
 
     held: dict[tuple[str, str], set[UUID]] = {}
