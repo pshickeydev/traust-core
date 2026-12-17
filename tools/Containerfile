@@ -22,6 +22,19 @@
 #
 #   podman build -f tools/Containerfile -t localhost/traust-tools:core-test .
 
+# --- Builder 0: govulncheck on its own stage, on the newest Go stream. govulncheck type-checks
+# the scanned packages with the go/types it was compiled with, so it refuses any module whose
+# go.mod asks for a newer Go ("package requires newer Go version go1.27 (application built with
+# go1.26)", seen live on etcd-io/etcd main). Build it with the newest Go a target may declare;
+# skopeo stays on go-builder's 1.26 stream (1.27's net/http2 breaks its grpc, below).
+FROM registry.access.redhat.com/hi/go:1.27.5-builder@sha256:0790e95fdaa64998d8c7ae515ff61b92a5b1218b93ef78af9260d06813e73a2c AS govulncheck-builder
+USER 0
+COPY --chown=1001:1001 tools/install.list /tmp/install.list
+RUN set -eu; . /tmp/install.list; mkdir -p /out; \
+    CGO_ENABLED=0 GOBIN=/out go install "golang.org/x/vuln/cmd/govulncheck@v${GOVULNCHECK_VERSION}" \
+    && /out/govulncheck -version 2>&1 | grep -q "govulncheck@v${GOVULNCHECK_VERSION}" \
+    || { echo "FATAL: govulncheck reports a version other than ${GOVULNCHECK_VERSION}" >&2; exit 1; }
+
 # --- Builder 1: Go-sourced tools needing a newer Go than the pinned runtime Go.
 # Red Hat's hi/go (Enterprise Contract: only RH-registry bases), digest-pinned so this
 # stage doesn't float independently of the rest of the image.
@@ -37,13 +50,6 @@ FROM registry.access.redhat.com/hi/go:1.26.10-builder@sha256:8534a929a08031ad051
 USER 0
 COPY --chown=1001:1001 tools/install.list /tmp/install.list
 RUN mkdir -p /out
-
-# govulncheck: hi/go ships a Go new enough to satisfy govulncheck's own build requirement,
-# without relying on GOTOOLCHAIN=auto reaching the network during a hermetic build.
-RUN set -eu; . /tmp/install.list; \
-    CGO_ENABLED=0 GOBIN=/out go install "golang.org/x/vuln/cmd/govulncheck@v${GOVULNCHECK_VERSION}" \
-    && /out/govulncheck -version 2>&1 | grep -q "govulncheck@v${GOVULNCHECK_VERSION}" \
-    || { echo "FATAL: govulncheck reports a version other than ${GOVULNCHECK_VERSION}" >&2; exit 1; }
 
 # skopeo: no upstream standalone binary release; built from source at the pinned tag so the
 # image carries the exact declared version. Build tags avoid needing
@@ -218,8 +224,8 @@ COPY --from=tools-builder /out/bin/yara      /usr/local/bin/yara
 COPY --from=tools-builder /out/bin/yarac     /usr/local/bin/yarac
 COPY --from=tools-builder /opt/pip-audit-venv /opt/pip-audit-venv
 
-# govulncheck, skopeo — copied from the go-builder stage (built at exact pins there).
-COPY --from=go-builder /out/govulncheck /usr/local/bin/govulncheck
+# govulncheck, skopeo — copied from their builder stages (built at exact pins there).
+COPY --from=govulncheck-builder /out/govulncheck /usr/local/bin/govulncheck
 COPY --from=go-builder /out/skopeo /usr/local/bin/skopeo
 
 # --- Smoke test: every installed binary reports its pin, no missing shared library, as the
