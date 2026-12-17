@@ -342,7 +342,7 @@ def _unscanned_sources(root: Path, toolchain: _Toolchain) -> tuple[str, ...]:
 
 
 def _unscanned_note(guards: tuple[str, ...], skipped: tuple[str, ...]) -> str:
-    """What a record carries for the first-party code the scan never analyzed: one short
+    """The note a record carries for the first-party code the scan never analyzed: one short
     sentence a reader sees, then every guard and directory for the audit (`shown_note`
     drops that clause)."""
     reasons, unanalyzed = [], []
@@ -359,8 +359,7 @@ def _unscanned_note(guards: tuple[str, ...], skipped: tuple[str, ...]) -> str:
         reasons.append(f"packages in {', '.join(skipped)}, which a ./... scan never reaches")
         unanalyzed.append(f"the first-party packages in {', '.join(skipped)}")
     return (
-        f"not every file was analyzed: {' and '.join(reasons)}; reachability unobserved; "
-        f"{_UNANALYZED}{' and '.join(unanalyzed)}"
+        f"not analyzed for calls: {' and '.join(reasons)}; {_UNANALYZED}{' and '.join(unanalyzed)}"
     )
 
 
@@ -790,19 +789,17 @@ class GovulncheckAnalyzer:
         build_config: str,
     ) -> StepResult:
         """Turn one reachability observation into a result, degraded exactly where the
-        observation is not attributable: sources the pattern never covered, a replaced
-        module, a silence the database never asserted."""
+        observation is not attributable: a replaced module, a silence the database never
+        asserted. An absent call path never demotes anything (traust docs/reachability.md):
+        code the build left out is a note on it, never a verdict."""
         degraded: str | None = None
-        manual_trace = False
+        unanalyzed: str | None = None
         if reach != ImpactGovulncheck.SYMBOL_REACHABLE:
             guards = _unscanned_sources(workspace, toolchain)
             skipped = _unpacked_directories(workspace)
             if guards or skipped:
-                # files and directories the scan's pattern and build configuration never
-                # analyzed: their silence is unobserved, never proof the symbol is uncalled
-                degraded = _unscanned_note(guards, skipped)
-                manual_trace = True
-            elif _replaced_in(workspace, query.package.name, toolchain.gowork):
+                unanalyzed = _unscanned_note(guards, skipped)
+            if _replaced_in(workspace, query.package.name, toolchain.gowork):
                 # the scan read other code than the advisory's module: its silence has no
                 # author, so it cannot clear the module
                 degraded = (
@@ -814,9 +811,9 @@ class GovulncheckAnalyzer:
                 # a negative the scanner never actually asserted is worse than none
                 degraded = note
         if degraded is not None:
-            note = "; ".join((degraded, build_config))
+            note = "; ".join(text for text in (degraded, unanalyzed, build_config) if text)
             return StepResult(
-                evidence=ImpactEvidence(needs_manual_trace=manual_trace or None, notes=note),
+                evidence=ImpactEvidence(notes=note),
                 level=None,
                 decided=False,
                 note=note,
@@ -828,6 +825,7 @@ class GovulncheckAnalyzer:
             text
             for text in (
                 "unsafe/reflect/cgo usage detected; manual trace advised" if hidden else None,
+                unanalyzed,
                 build_config,
             )
             if text
@@ -835,7 +833,7 @@ class GovulncheckAnalyzer:
         evidence = ImpactEvidence(
             govulncheck=reach,
             govulncheck_trace=trace or None,
-            needs_manual_trace=hidden or None,
+            needs_manual_trace=(hidden or unanalyzed is not None) or None,
             notes=notes or None,
         )
         return StepResult(

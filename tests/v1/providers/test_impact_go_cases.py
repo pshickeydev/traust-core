@@ -397,7 +397,7 @@ def test_files_under_vendor_never_read_as_unscanned(tmp_path: Path) -> None:
     assert not_degraded(found)
 
 
-def test_files_excluded_by_build_tags_read_unobserved_never_clean(tmp_path: Path) -> None:
+def test_files_excluded_by_build_tags_are_a_note_never_a_verdict(tmp_path: Path) -> None:
     write(
         tmp_path,
         {
@@ -411,16 +411,17 @@ def test_files_excluded_by_build_tags_read_unobserved_never_clean(tmp_path: Path
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     assert found.needs_manual_trace is True
     notes = found.notes or ""
-    # the degraded reason and the build-config note say the same thing about tags
-    assert "unobserved" in notes and "guarded by acmetag" in notes
+    # the note names what the build left out; the build-config note names the build
+    assert "not analyzed for calls" in notes and "guarded by acmetag" in notes
     assert "build tags none set by the scan" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
-def test_a_legacy_plus_build_constraint_line_still_reads_unobserved(
+def test_a_legacy_plus_build_constraint_line_still_is_noted(
     tmp_path: Path,
 ) -> None:
     write(
@@ -436,12 +437,13 @@ def test_a_legacy_plus_build_constraint_line_still_reads_unobserved(
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     assert "guarded by legacytag" in (found.notes or "")
-    assert with_a_pinned_dependence(found) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
-def test_an_os_arch_suffixed_file_the_target_never_builds_reads_unobserved(
+def test_an_os_arch_suffixed_file_the_target_never_builds_is_noted(
     tmp_path: Path,
 ) -> None:
     write(
@@ -452,9 +454,10 @@ def test_an_os_arch_suffixed_file_the_target_never_builds_reads_unobserved(
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     assert "guarded by windows" in (found.notes or "")
-    assert with_a_pinned_dependence(found) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
 def test_an_os_arch_suffixed_file_matching_the_target_stays_scanned(
@@ -501,7 +504,7 @@ def test_a_credentialed_database_url_records_only_its_identity(tmp_path: Path) -
     assert "db https://vuln.mirror.test/db (snapshot" in notes
 
 
-def test_a_build_constraint_excluding_the_target_reads_unobserved(
+def test_a_build_constraint_excluding_the_target_is_noted(
     tmp_path: Path,
 ) -> None:
     # the calling file is never compiled for linux/arm64: its absence cannot prove the
@@ -519,13 +522,14 @@ def test_a_build_constraint_excluding_the_target_reads_unobserved(
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     notes = found.notes or ""
-    assert "unobserved" in notes and "guarded by !linux" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    assert "not analyzed for calls" in notes and "guarded by !linux" in notes
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
-def test_a_unix_constraint_on_a_non_unix_target_reads_unobserved(tmp_path: Path) -> None:
+def test_a_unix_constraint_on_a_non_unix_target_is_noted(tmp_path: Path) -> None:
     write(
         tmp_path,
         {
@@ -540,12 +544,13 @@ def test_a_unix_constraint_on_a_non_unix_target_reads_unobserved(tmp_path: Path)
     found = analysis(
         query(), recorded("imported-only"), tmp_path, go_env=target("windows", "amd64")
     )
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     assert "guarded by unix" in (found.notes or "")
-    assert with_a_pinned_dependence(found) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
-def test_a_js_or_wasm_constraint_on_linux_reads_unobserved(tmp_path: Path) -> None:
+def test_a_js_or_wasm_constraint_on_linux_is_noted(tmp_path: Path) -> None:
     write(
         tmp_path,
         {
@@ -563,13 +568,14 @@ def test_a_js_or_wasm_constraint_on_linux_reads_unobserved(tmp_path: Path) -> No
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     notes = found.notes or ""
     assert "guarded by js && wasm" in notes and "js || wasm" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
-def test_a_cgo_constraint_on_a_cgo_disabled_scan_reads_unobserved(tmp_path: Path) -> None:
+def test_a_cgo_constraint_on_a_cgo_disabled_scan_is_noted(tmp_path: Path) -> None:
     write(
         tmp_path,
         {
@@ -584,9 +590,10 @@ def test_a_cgo_constraint_on_a_cgo_disabled_scan_reads_unobserved(tmp_path: Path
     found = analysis(
         query(), recorded("imported-only"), tmp_path, go_env=target("linux", "arm64", cgo="0")
     )
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     assert "guarded by cgo" in (found.notes or "")
-    assert with_a_pinned_dependence(found) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
 def test_a_cgo_constraint_on_a_scan_with_cgo_stays_scanned(tmp_path: Path) -> None:
@@ -606,7 +613,7 @@ def test_a_cgo_constraint_on_a_scan_with_cgo_stays_scanned(tmp_path: Path) -> No
     assert not_degraded(found)
 
 
-def test_a_legacy_negated_target_constraint_reads_unobserved(tmp_path: Path) -> None:
+def test_a_legacy_negated_target_constraint_is_noted(tmp_path: Path) -> None:
     write(
         tmp_path,
         {
@@ -619,9 +626,10 @@ def test_a_legacy_negated_target_constraint_reads_unobserved(tmp_path: Path) -> 
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     assert "guarded by !linux" in (found.notes or "")
-    assert with_a_pinned_dependence(found) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
 def test_a_replace_in_the_go_work_the_env_names_outside_the_checkout_reads_unobserved(
@@ -653,7 +661,7 @@ def test_a_replace_in_the_go_work_the_env_names_outside_the_checkout_reads_unobs
     assert with_a_pinned_dependence(found) not in CLEAN
 
 
-def test_a_buildable_package_in_a_dot_or_underscore_named_directory_reads_unobserved(
+def test_a_buildable_package_in_a_dot_or_underscore_named_directory_is_noted(
     tmp_path: Path,
 ) -> None:
     # the reviewer's input shape: ./... never reaches these directories, but a build can
@@ -675,10 +683,11 @@ def test_a_buildable_package_in_a_dot_or_underscore_named_directory_reads_unobse
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     notes = found.notes or ""
-    assert "unobserved" in notes and "_gen/" in notes and ".scratch/" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    assert "not analyzed for calls" in notes and "_gen/" in notes and ".scratch/" in notes
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
 def test_files_named_with_a_leading_dot_or_underscore_are_never_compiled_so_never_degrade(
@@ -727,13 +736,14 @@ def test_an_indented_or_bom_prefixed_go_build_line_still_binds(tmp_path: Path) -
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     notes = found.notes or ""
-    assert "unobserved" in notes and "acmetag" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    assert "not analyzed for calls" in notes and "acmetag" in notes
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
-def test_a_wasip2_or_big_endian_arch_named_file_the_target_never_builds_reads_unobserved(
+def test_a_wasip2_or_big_endian_arch_named_file_the_target_never_builds_is_noted(
     tmp_path: Path,
 ) -> None:
     write(
@@ -753,13 +763,14 @@ def test_a_wasip2_or_big_endian_arch_named_file_the_target_never_builds_reads_un
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     notes = found.notes or ""
-    assert "unobserved" in notes and "wasip2" in notes and "armbe" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    assert "not analyzed for calls" in notes and "wasip2" in notes and "armbe" in notes
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
-def test_a_unix_constraint_on_wasip1_reads_unobserved(tmp_path: Path) -> None:
+def test_a_unix_constraint_on_wasip1_is_noted(tmp_path: Path) -> None:
     # go/build's UnixOS does not answer "unix" for wasip1: the file is never compiled here
     write(
         tmp_path,
@@ -773,10 +784,11 @@ def test_a_unix_constraint_on_wasip1_reads_unobserved(tmp_path: Path) -> None:
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path, go_env=target("wasip1", "wasm"))
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     notes = found.notes or ""
-    assert "unobserved" in notes and "guarded by unix" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    assert "not analyzed for calls" in notes and "guarded by unix" in notes
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
 def test_a_legacy_plus_build_line_ors_its_space_separated_options(tmp_path: Path) -> None:
@@ -797,9 +809,10 @@ def test_a_legacy_plus_build_line_ors_its_space_separated_options(tmp_path: Path
     on_windows = analysis(
         query(), recorded("imported-only"), tmp_path, go_env=target("windows", "amd64")
     )
-    assert on_windows.govulncheck is None
+    assert on_windows.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     assert "guarded by linux darwin" in (on_windows.notes or "")
-    assert with_a_pinned_dependence(on_windows) not in CLEAN
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(on_windows) is ImpactClassification.NOT_OBSERVED
 
 
 def test_a_legacy_plus_build_line_ands_its_comma_joined_tags(tmp_path: Path) -> None:
@@ -815,10 +828,11 @@ def test_a_legacy_plus_build_line_ands_its_comma_joined_tags(tmp_path: Path) -> 
         },
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
-    assert found.govulncheck is None
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
     notes = found.notes or ""
-    assert "unobserved" in notes and "guarded by linux,windows" in notes
-    assert with_a_pinned_dependence(found) not in CLEAN
+    assert "not analyzed for calls" in notes and "guarded by linux,windows" in notes
+    # no call seen in the analyzed build: not_observed, which files unverified
+    assert with_a_pinned_dependence(found) is ImpactClassification.NOT_OBSERVED
 
 
 def test_a_negated_legacy_constraint_on_a_satisfying_target_stays_scanned(
@@ -994,7 +1008,7 @@ def test_a_reader_sees_one_short_reason_and_the_record_keeps_every_guard() -> No
     guards = ("!windows && !plan9", "e2e", "linux,windows", "plan9", "windows")
     notes = "; ".join((_unscanned_note(guards, ()), "scanned with govulncheck v1.6.0, Go go1.24.0"))
     assert shown_note(notes) == (
-        "not every file was analyzed: files that build only for other platforms or build "
-        "options (e2e, plan9, windows and 2 more); reachability unobserved"
+        "not analyzed for calls: files that build only for other platforms or build "
+        "options (e2e, plan9, windows and 2 more)"
     )
     assert f"guarded by {', '.join(guards)}" in notes
