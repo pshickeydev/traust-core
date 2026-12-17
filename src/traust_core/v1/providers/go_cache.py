@@ -10,7 +10,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import IO
@@ -18,20 +18,37 @@ from typing import IO
 log = logging.getLogger(__name__)
 
 _DEFAULT_MAX_BYTES = 8 << 30
+# The cap is a share of the worker's scratch limit, which a pod states through the downward API
+# (limits.ephemeral-storage): checkouts share that scratch, so the caches take half of it.
+SCRATCH_LIMIT_ENV = "TRAUST_SCRATCH_LIMIT_BYTES"
+_SCRATCH_SHARE = 0.5
 _EVICT_EVERY_SECONDS = 600.0
 # never evict what a build running now is using (also papers over noatime mounts)
 _MIN_AGE_SECONDS = 30 * 60
+
+
+def scratch_cap(environ: Mapping[str, str] = os.environ) -> int:
+    """The caches' share of the scratch limit the pod states; the fixed default without one."""
+    raw = environ.get(SCRATCH_LIMIT_ENV, "")
+    try:
+        limit = int(raw) if raw else 0
+    except ValueError:
+        log.warning(
+            "%s=%r is not a byte count: the go cache keeps its default cap", SCRATCH_LIMIT_ENV, raw
+        )
+        limit = 0
+    return int(limit * _SCRATCH_SHARE) if limit > 0 else _DEFAULT_MAX_BYTES
 
 
 class GoCache:
     """Go's build and module caches under one LRU size cap, trimmed before a run; a planted
     or unwritable root is refused loudly, never adopted."""
 
-    def __init__(self, root: Path | None = None, *, max_bytes: int = _DEFAULT_MAX_BYTES) -> None:
+    def __init__(self, root: Path | None = None, *, max_bytes: int | None = None) -> None:
         self._root = (
             Path(tempfile.gettempdir()) / f"traust-go-cache-{os.getuid()}" if root is None else root
         )
-        self._max_bytes = max_bytes
+        self._max_bytes = scratch_cap() if max_bytes is None else max_bytes
         self._lock = threading.Lock()
         self._next_evict = 0.0  # the first run of a process always trims
         self._usable = self._ensure_root()

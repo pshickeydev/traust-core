@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from traust_core.v1.providers.go_cache import GoCache
+from traust_core.v1.providers.go_cache import SCRATCH_LIMIT_ENV, GoCache, scratch_cap
 from traust_core.v1.providers.process import ProcessRunner
 
 _OLD = 1_500_000_000
@@ -159,3 +159,12 @@ def test_a_planted_cache_root_is_refused_loudly(tmp_path: Path, caplog) -> None:
 def test_the_cache_root_is_created_private(tmp_path: Path) -> None:
     GoCache(root=tmp_path / "shared")
     assert (tmp_path / "shared").stat().st_mode & 0o777 == 0o700
+
+
+def test_the_cap_is_half_the_scratch_the_pod_states_else_the_default() -> None:
+    """M1: a 10Gi scratch held an 8GiB cache plus checkouts and the pod was evicted; the cap
+    now leaves the checkouts their half of whatever limit the pod states."""
+    ten_gi = str(10 << 30)
+    assert scratch_cap({SCRATCH_LIMIT_ENV: ten_gi}) == 5 << 30
+    assert scratch_cap({}) == scratch_cap({SCRATCH_LIMIT_ENV: "not-bytes"}) == 8 << 30
+    assert scratch_cap({SCRATCH_LIMIT_ENV: "0"}) == 8 << 30  # a stated zero is no limit
