@@ -306,28 +306,20 @@ def test_summary_narrows_to_the_repositories_the_caller_named(engine: Engine) ->
         ExposureFilter(repository_ids=tuple(uuid4() for _ in range(MAX_ORDER_QUERY_IDS + 1)))
 
 
-def test_an_impact_naming_an_advisory_the_registry_lacks_is_skipped_with_a_warning(
-    engine: Engine, caplog: pytest.LogCaptureFixture
+def test_an_impact_stays_linked_to_its_advisory_when_the_registry_renames_it(
+    engine: Engine,
 ) -> None:
-    """The drifted-registry state: the registry keeps its rows but not under the
-    identifiers the analyses name (renamed, or seeded from another source) — the read
-    skips the orphaned analyses with a warning instead of failing. Before the seed's
-    graceful path this was an IntegrityError on the whole section."""
+    """An analysis names its advisory by id (`assessment_impact`), never by the identifier
+    its document carries: a registry renamed before 0012 guarded it still serves it."""
     exposure, recorded, _ = fleet(engine)
-    with SqlTraustUnitOfWork(engine) as uow:  # renamed before 0012 guarded the registry
+    with SqlTraustUnitOfWork(engine) as uow:
         lift_append_only_guards(uow.connection, "advisory")
         table = uow.advisories.table
-        for alias in uow.advisories.list_aliases(recorded[0].advisory_id):
-            renamed = table.update().where(table.c.id == alias.id)
-            uow.connection.execute(renamed.values(identifier=f"X-{alias.id}"))
         canonical = table.update().where(table.c.id == recorded[0].advisory_id)
         uow.connection.execute(canonical.values(identifier="GHSA-gone-0000-0000"))
         uow.commit()
-    with caplog.at_level(logging.WARNING, logger="traust_core.v1.services.exposure"):
-        page = exposure.impacts(ImpactFilter(), PageRequest())
-    assert page.items == ()
-    [warning] = [record_ for record_ in caplog.records if "never kept" in record_.message]
-    assert "GHSA-m425-mq94-257g" in warning.getMessage()
+    page = exposure.impacts(ImpactFilter(), PageRequest())
+    assert {i.advisory_id for i in page.items} == {recorded[0].advisory_id}
 
 
 def test_vex_status_needs_a_provider_core_lacks(engine: Engine) -> None:

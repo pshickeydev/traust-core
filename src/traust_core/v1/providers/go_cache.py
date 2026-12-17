@@ -6,16 +6,16 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
-import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import IO
 
 from traust_core.v1.providers.clock import Clock, SystemClock
+from traust_core.v1.providers.removal import force_rmdir, force_unlink, forced, real_entries
 
 log = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ class GoCache:
         # one unit per extracted module (whole) or other cache file: (newest atime, bytes)
         units: dict[Path, tuple[float, int]] = {}
         total = 0
-        for path in _real_entries(self._root):
+        for path in real_entries(self._root, symlinks=False):
             if path.name == ".lock" or not path.is_file():
                 continue
             try:
@@ -184,60 +184,27 @@ def _evict(unit: Path, *, root: Path) -> bool:
     if tomb != unit:
         if tomb.exists() and not _evict(tomb, root=root):
             return False  # an earlier interrupted eviction's tombstone goes first, or nothing does
-        try:
-            unit.rename(tomb)
-        except OSError:
-            with suppress(OSError):
-                unit.parent.chmod(unit.parent.stat().st_mode | stat.S_IWUSR)
-                unit.rename(tomb)
+        forced(unit, lambda: unit.rename(tomb))
         if unit.exists():
             return False  # still live: none of its bytes count as removed
-    entries = [tomb, *_real_entries(tomb)] if tomb.is_dir() else [tomb]
+    entries = [tomb, *real_entries(tomb, symlinks=False)] if tomb.is_dir() else [tomb]
     gone = all(_unlink(e, root=root) for e in entries if e.is_file())
     for directory in sorted((e for e in entries if e.is_dir()), key=lambda e: -len(e.parts)):
-        with suppress(OSError):
-            directory.chmod(directory.stat().st_mode | stat.S_IWUSR)
-            directory.rmdir()
+        force_rmdir(directory)
     return gone
 
 
-def _real_entries(root: Path) -> Iterator[Path]:
-    """Every real file and directory under `root`, symlinks skipped entirely, never
-    followed -- a planted directory link can point neither entries nor deletions outside
-    the cache."""
-    stack: list[Path] = [root]
-    while stack:
-        current = stack.pop()
-        with suppress(OSError):
-            for entry in current.iterdir():
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir():
-                    stack.append(entry)
-                yield entry
-
-
 def _unlink(path: Path, *, root: Path) -> bool:
-    """Unlink one entry, and only inside `root`: Go's module cache is read-only (0555 dirs),
-    so the parent is made writable for one retry. False when the entry stays."""
+    """Unlink one entry, and only inside `root`. False when the entry stays."""
     if not path.resolve().is_relative_to(root.resolve()):
         log.warning("go cache eviction refuses a path outside its root: %s", path)
         return False
-    try:
-        path.unlink(missing_ok=True)
-        return True
-    except OSError:
-        with suppress(OSError):
-            parent = path.parent
-            parent.chmod(parent.stat().st_mode | stat.S_IWUSR)
-            path.unlink(missing_ok=True)
-            return True
-        return False
+    return force_unlink(path)
 
 
 def _prune_empty(root: Path) -> None:
     """Drop directories the eviction emptied, deepest first."""
-    dirs = [p for p in _real_entries(root) if p.is_dir()]
+    dirs = [p for p in real_entries(root, symlinks=False) if p.is_dir()]
     for path in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
         with suppress(OSError):
             path.rmdir()

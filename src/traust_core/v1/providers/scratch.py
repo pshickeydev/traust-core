@@ -7,16 +7,15 @@ import fcntl
 import logging
 import os
 import re
-import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import IO
 
 from traust_core.v1.errors import ServiceError
+from traust_core.v1.providers.removal import force_rmdir, force_unlink, real_entries
 
 log = logging.getLogger(__name__)
 
@@ -131,55 +130,12 @@ def _clear(root: Path, *, spare: Path) -> list[str]:
     never followed. `spare` is the caller's to remove, last."""
     failed: list[str] = []
     files, dirs = [], []
-    for entry in _real_entries(root):
+    for entry in real_entries(root, symlinks=True):
         (dirs if entry.is_dir() and not entry.is_symlink() else files).append(entry)
     for entry in files:
-        if entry != spare and not _force_unlink(entry):
+        if entry != spare and not force_unlink(entry):
             failed.append(str(entry))
     for entry in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
-        if not _force_rmdir(entry):
+        if not force_rmdir(entry):
             failed.append(str(entry))
     return failed
-
-
-def _real_entries(root: Path) -> Iterator[Path]:
-    """Every real entry under `root`: directory symlinks are yielded once, never followed."""
-    stack: list[Path] = [root]
-    while stack:
-        current = stack.pop()
-        with suppress(OSError):
-            for entry in current.iterdir():
-                if entry.is_symlink():
-                    yield entry
-                elif entry.is_dir():
-                    stack.append(entry)
-                    yield entry
-                else:
-                    yield entry
-
-
-def _force_unlink(path: Path) -> bool:
-    try:
-        path.unlink(missing_ok=True)
-        return True
-    except OSError:
-        with suppress(OSError):
-            parent = path.parent
-            parent.chmod(parent.stat().st_mode | stat.S_IWUSR)
-            path.unlink(missing_ok=True)
-            return True
-        return False
-
-
-def _force_rmdir(path: Path) -> bool:
-    try:
-        path.rmdir()
-        return True
-    except OSError:
-        with suppress(OSError):
-            parent = path.parent
-            parent.chmod(parent.stat().st_mode | stat.S_IWUSR)
-            path.chmod(0o700)  # a read-only tree's dirs go once their children are gone
-            path.rmdir()
-            return True
-        return False

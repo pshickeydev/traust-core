@@ -1472,16 +1472,6 @@ class PortfolioService:
             for ref_id, rids in linked.items()
         }
 
-    def product_slugs_by_ref(
-        self, repository_ref_ids: Collection[UUID]
-    ) -> dict[UUID, tuple[str, ...]]:
-        """The slugs of the products shipping each commit, by ref id; a commit no release
-        ships ships nothing."""
-        return {
-            ref_id: tuple(sorted({m.slug for m in members}))
-            for ref_id, members in self.product_membership_by_ref(repository_ref_ids).items()
-        }
-
     def list_product_refs_of(
         self, product_ids: Collection[UUID]
     ) -> dict[UUID, list[RepositoryRef]]:

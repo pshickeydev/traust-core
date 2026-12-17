@@ -27,10 +27,9 @@ from tests.v1.services.test_exposure_impact_answer import (
     filled,
     ingest,
     recorded_inconclusive,
+    scanned_before_the_go_rule,
 )
 from traust_core.v1.errors import ConfigError
-from traust_core.v1.models.artifacts import ManifestCoverageArtifact
-from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.dependencies import ImpactGap, ImpactState
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.inventory import Repository
@@ -301,27 +300,7 @@ def test_a_scan_due_repository_this_answer_doesnt_need_is_never_scanned(engine: 
         head = default_ref(uow, Seed(uow))
     service = filled(engine, tool, objects)
     sbom = service.ingest_sbom(FIXED, head)
-    with SqlTraustUnitOfWork(engine) as uow:
-        ref = uow.repository_refs.get(head)
-        old = Seed(uow).assessment(
-            ref,
-            kind=AssessmentKind.MANIFEST_SBOM,
-            assessor="traust-manifest-coverage",
-            assessor_version="3",
-        )
-        document = ManifestCoverageArtifact.from_document(
-            {
-                "artifact": "manifest-coverage",
-                "tool": {"name": "syft", "version": "1.51.1"},
-                "assessment_id": str(old.id),
-                "sbom_id": str(sbom.id),
-                "unresolved": {},
-            }
-        )
-        service._attach_document(uow, old, document)
-        uow.repository_refs.update(ref.model_copy(update={"manifest_sbom_assessment_id": old.id}))
-        uow.commit()
-        ref = uow.repository_refs.get(head)
+    ref = scanned_before_the_go_rule(engine, service, head, sbom.id)
     # an older probe's scan is due fleet-wide, but it judges this advisory: no plan (V4)
     assert service.manifest_scan_due([ref]) == {head}
     assert service.impact(CVE).complete is True

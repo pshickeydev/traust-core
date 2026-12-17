@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
@@ -50,6 +51,7 @@ from traust_core.v1.models.dependencies import (
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
 from traust_core.v1.models.insight import ExposureRow
+from traust_core.v1.models.inventory import RepositoryRef
 from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderRequest
 from traust_core.v1.models.vocabulary import (
     ActorKind,
@@ -1269,11 +1271,42 @@ def test_a_pass_leaves_its_decisions_in_the_log(
     assert "evidence due over 1 head(s)" in by_operation["impact.due"]
 
 
-def test_a_scope_whose_documents_analyse_other_packages_is_refused(
-    engine: Engine, tmp_path: Path
+def _other_package(doc: dict[str, Any]) -> None:
+    doc["metadata"]["module"] = "golang.org/x/other"  # same declared scope, another package
+
+
+def _unscoped(doc: dict[str, Any]) -> None:
+    del doc["metadata"]["preparation_scope"]
+
+
+def _wider_scope(doc: dict[str, Any]) -> None:
+    members = doc["metadata"]["preparation_scope"]["members"]
+    members.append({**members[0], "version": "v0.0.1"})
+
+
+@pytest.mark.parametrize(
+    ("copies", "later", "edit", "refusal"),
+    [
+        (0, False, None, "1 prepared, 0 documents"),
+        (2, True, None, "members disagree on its time"),
+        (1, False, _unscoped, "record their preparation scope"),
+        (2, False, None, "each member once"),
+        (1, False, _wider_scope, "every declared member"),
+        (1, False, _other_package, "other packages than were prepared"),
+    ],
+    ids=["count", "time", "unscoped", "twice", "partial", "other-package"],
+)
+def test_a_scope_that_isnt_what_was_prepared_is_refused_whole(
+    engine: Engine,
+    tmp_path: Path,
+    copies: int,
+    later: bool,
+    edit: Callable[[dict[str, Any]], None] | None,
+    refusal: str,
 ) -> None:
-    """Qodo #588: a document declaring the prepared scope but analysing another package never
-    lands a verdict for a package nobody prepared."""
+    """A run lands whole or not at all: its documents are exactly the members prepared, once,
+    from one preparation (Qodo #588: a document declaring the prepared scope but analysing
+    another package never lands a verdict for a package nobody prepared)."""
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         head = default_ref(uow, Seed(uow))
@@ -1286,9 +1319,15 @@ def test_a_scope_whose_documents_analyse_other_packages_is_refused(
     assert answer.advisory_id is not None
     [item] = service.prepare(answer.advisory_id, head)
     doc = json.loads(item.document("1").payload)
-    doc["metadata"]["module"] = "golang.org/x/other"  # same declared scope, another package
-    with pytest.raises(ValidationError, match="other packages than were prepared"):
-        service.record_scope(head, [item], [ImpactAnalysisArtifact.from_document(doc)])
+    if edit is not None:
+        edit(doc)
+    items = [item, item.model_copy(update={"prepared_at": item.prepared_at + timedelta(1)})]
+    prepared = items if later else [item] * max(copies, 1)
+    docs = [ImpactAnalysisArtifact.from_document(doc)] * copies
+    with pytest.raises(ValidationError, match=refusal):
+        service.record_scope(head, prepared, docs)
+    with SqlTraustUnitOfWork(engine) as check:
+        assert check.assessments.list_for_refs([head], AssessmentKind.IMPACT.value) == []
 
 
 def test_a_log_line_never_carries_a_secret_even_cut_short() -> None:
@@ -1616,14 +1655,10 @@ def test_a_clean_reachability_verdict_records_completed_and_judges_the_row(
     assert (row.state, row.gap, row.reason) == (ImpactState.NOT_OBSERVED, None, None)
 
 
-def test_a_scan_from_before_the_go_rule_is_due_and_its_gap_is_a_scan(
-    engine: Engine, tmp_path: Path
-) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        head = default_ref(uow, Seed(uow))
-    service = exposure(engine, tool, objects, GRPC)
-    sbom = service.ingest_sbom(OTHER_NPM, head)
+def scanned_before_the_go_rule(
+    engine: Engine, service: ExposureService, head: UUID, sbom_id: UUID
+) -> RepositoryRef:
+    """The head's manifest scan as probe 3 recorded it, before the Go coverage rule: due again."""
     with SqlTraustUnitOfWork(engine) as uow:
         ref = uow.repository_refs.get(head)
         old = Seed(uow).assessment(
@@ -1637,14 +1672,25 @@ def test_a_scan_from_before_the_go_rule_is_due_and_its_gap_is_a_scan(
                 "artifact": "manifest-coverage",
                 "tool": {"name": "syft", "version": "1.51.1"},
                 "assessment_id": str(old.id),
-                "sbom_id": str(sbom.id),
+                "sbom_id": str(sbom_id),
                 "unresolved": {},
             }
         )
         service._attach_document(uow, old, document)
         uow.repository_refs.update(ref.model_copy(update={"manifest_sbom_assessment_id": old.id}))
         uow.commit()
-        ref = uow.repository_refs.get(head)
+        return uow.repository_refs.get(head)
+
+
+def test_a_scan_from_before_the_go_rule_is_due_and_its_gap_is_a_scan(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    service = exposure(engine, tool, objects, GRPC)
+    sbom = service.ingest_sbom(OTHER_NPM, head)
+    ref = scanned_before_the_go_rule(engine, service, head, sbom.id)
     answer = service.impact(GRPC.identifier)
     [group] = answer.repositories
     [row] = group.branches
@@ -2044,10 +2090,12 @@ def test_a_run_is_degraded_when_any_member_is_whatever_the_row_order() -> None:
         row(newest, "completed", 2),  # sorts after the degraded member
         row(newest, "completed", 3),
     ]
-    assert _degraded_runs((r, advisory) for r in rows) == {(ref, advisory)}
+    assert _degraded_runs((ref, advisory, r.occurred_at, r.status) for r in rows) == {
+        (ref, advisory)
+    }
     # an older degraded run doesn't settle a newer completed one
     older = [row(earlier, "degraded", 1), row(newest, "completed", 2)]
-    assert _degraded_runs((r, advisory) for r in older) == set()
+    assert _degraded_runs((ref, advisory, r.occurred_at, r.status) for r in older) == set()
 
 
 def test_evidence_dues_read_count_is_constant_per_pass(engine: Engine, tmp_path: Path) -> None:

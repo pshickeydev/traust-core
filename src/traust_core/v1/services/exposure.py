@@ -1266,33 +1266,9 @@ class ExposureService:
     ) -> list[ImpactAnalysis]:
         """A preparation scope's documents in one transaction, every member stamped with the
         scope's preparation time: a run lands whole or not at all."""
-        if len(prepared) != len(docs):
-            raise ValidationError(
-                f"a scope records its members: {len(prepared)} prepared, {len(docs)} documents"
-            )
-        if not prepared:
+        if not prepared and not docs:
             return []
-        members = [_impact_member(doc) for doc in docs]
-        prepared_at = prepared[0].prepared_at
-        if any(item.prepared_at != prepared_at for item in prepared):
-            raise ValidationError("a scope records one preparation: members disagree on its time")
-        raw_scope = getattr(members[0].doc.metadata, "preparation_scope", None)
-        if raw_scope is None:
-            raise ValidationError("impact analyses record their preparation scope")
-        scope = ImpactPreparationScope.model_validate(raw_scope, from_attributes=True)
-        declared = [item.scope_member for item in prepared]
-        if len(set(declared)) != len(declared):
-            raise ValidationError("a scope records each member once")
-        if set(declared) != set(scope.members):
-            raise ValidationError("a scope records whole: every declared member, once")
-        # the documents must analyse the prepared members, not merely declare the same scope
-        documented = {_scope_member_of(m) for m in members}
-        if documented != set(declared):
-            raise ValidationError("a scope's documents analyse other packages than were prepared")
-        identifiers = {m.doc.metadata.cve for m in members}
-        if len(identifiers) != 1:
-            raise ValidationError(f"a scope records one advisory, not {sorted(identifiers)}")
-        [identifier] = identifiers
+        members, prepared_at, identifier = _scope_of(prepared, docs)
         record, ref, repository, guard = self._impact_target(
             identifier, repository_ref_id, run_order_id, worker, lease_generation
         )
@@ -2954,17 +2930,12 @@ class ExposureService:
         # Each verdict speaks for the one package and version it analysed at this exact ref;
         # keyed so, it is applied only to that held pin (never to another package's, nor to a
         # version a rescan has since replaced).
-        recorded: defaultdict[UUID, dict[_Member, _Recorded]] = defaultdict(dict)
         # one commit's answer reads only that commit's recorded analyses, not the fleet's
         only = refs[0].id if len(refs) == 1 else None
         # an advisory Core doesn't keep has no recorded analysis (a None filter reads every one)
         wanted = ImpactFilter(advisory_id=record.advisory_id, repository_ref_id=only)
         analysed = [] if record.advisory_id is None else self._recorded(wanted)
-        for row in _latest(_scoped(analysed), None):
-            by_member = recorded[row.analysis.repository_ref_id]
-            member = _verdict_member(row)
-            if member not in by_member or row.at > by_member[member].at:
-                by_member[member] = row
+        recorded = {ref_id: found for (ref_id, _), found in _standing(analysed).items()}
         unprotected = _unprotected(record, ecosystems)
         gap_repos = {r.repository_id for r in refs if r.manifest_sbom_id is None}
         scanned = set(portfolio.scanned_lines(gap_repos))
@@ -3234,118 +3205,28 @@ class ExposureService:
         if not sboms:
             return due  # a commit with no SBOM has nothing due (a scan comes first)
         with self._uow as uow:  # one batched read, so the pass pays once whatever it holds
-            held_of: defaultdict[UUID, list[Dependency]] = defaultdict(list)
-            for dep in uow.dependencies.list_for_sboms(sboms):
-                held_of[dep.sbom_id].append(dep)
-            held = [dep for deps in held_of.values() for dep in deps]
-            packages = {p.id: p for p in uow.packages.list_by_ids({d.package_id for d in held})}
-            linked = (
-                [
-                    a
-                    for a in uow.advisories.list_by_ids(
-                        {
-                            link.advisory_id
-                            for link in uow.advisory_packages.list_for_packages(set(packages))
-                        }
-                    )
-                    if a.id is not None
-                ]
-                if held
-                else []
+            held = _HeldAdvisories.read(uow, sboms)
+        stated = self._due_statements(held, source_record, relations_of)
+        if not stated:
+            return due
+        analyses = self._analyses(set(stated), list(refs))
+        # a degraded newest run settles the head until a new head or an Investigate
+        settled = (
+            set()
+            if force
+            else _degraded_runs(
+                (r.analysis.repository_ref_id, r.analysis.advisory_id, r.at[0], r.status)
+                for r in analyses
             )
-            links = (
-                uow.advisory_packages.list_for_advisories({a.id for a in linked}) if linked else []
+        )
+        if settled:
+            log.info(
+                "%d (head, advisory) pair(s) settle: their newest run degraded, until a new "
+                "head or an Investigate",
+                len(settled),
+                extra={"operation": "impact.due", "outcome": "settled", "count": len(settled)},
             )
-            packages |= {
-                p.id: p for p in uow.packages.list_by_ids({link.package_id for link in links})
-            }
-            by_name: dict[str, UUID] = {a.identifier: a.id for a in linked}
-            aliases: defaultdict[UUID, list[Advisory]] = defaultdict(list)
-            for row in uow.advisories.list_aliases_of({a.id for a in linked}) if linked else []:
-                aliases[row.alias_of_id].append(row)
-                by_name[row.identifier] = row.alias_of_id
-            identifiers = {a.id: a.identifier for a in linked}
-            named_ids: defaultdict[UUID, set[UUID]] = defaultdict(set)
-            for link in links:
-                named_ids[link.advisory_id].add(link.package_id)
-            statements: dict[UUID, dict[tuple[Ecosystem, str], AffectedPackage]] = {}
-            for advisory in sorted(linked, key=lambda a: a.identifier):
-                if advisory.alias_of_id is not None:
-                    continue  # an alias rides its canonical advisory's report
-                record = source_record(parse_advisory_identifier(advisory.identifier))
-                if record is None:
-                    raise NotFoundError(
-                        f"advisory {advisory.identifier}: its source doesn't know it"
-                    )
-                if record.withdrawn:
-                    continue
-                named = [
-                    r
-                    for r in self._gate_records(
-                        record, aliases[advisory.id], source_record, relations_of
-                    )
-                    if r.affected
-                ]
-                wanted = _statements(
-                    record.model_copy(update={"affected": _joined_packages(record, named)})
-                )
-                if wanted:
-                    statements[advisory.id] = wanted
-            # a degraded newest run settles the head until a new head or an Investigate
-            impacts = uow.assessments.list_for_refs(list(refs), AssessmentKind.IMPACT.value)
-            examined = {
-                f.assessment_id: f.advisory_id
-                for f in uow.assessment_impacts.list_for_assessments(
-                    [a.id for a in impacts if a.id]
-                )
-            }
-            settled = _degraded_runs(
-                (a, examined[a.id]) for a in impacts if examined.get(a.id) in named_ids
-            )
-            if settled and not force:
-                log.info(
-                    "%d (head, advisory) pair(s) settle: their newest run degraded, until a new "
-                    "head or an Investigate",
-                    len(settled),
-                    extra={"operation": "impact.due", "outcome": "settled", "count": len(settled)},
-                )
-            verdicts_at: defaultdict[UUID, dict[UUID, dict[_Member, _Recorded]]] = defaultdict(dict)
-            for assessment, artifact in self._log.documents(
-                self._log.list_of(AssessmentKind.IMPACT, list(refs)),
-                [ImpactAnalysisArtifact.schema],
-            ):
-                document = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
-                advisory_id = by_name.get(document.metadata.cve)
-                if advisory_id is None or advisory_id not in named_ids:
-                    continue  # an analysis of an advisory this commit holds nothing of
-                classification = ImpactClassification(document.repos[0].classification)
-                assert assessment.id is not None and artifact.id is not None
-                row = _Recorded(
-                    (assessment.occurred_at, assessment.id),
-                    AdvisoryIdentifier(document.metadata.cve),
-                    document,
-                    ImpactAnalysis(
-                        assessment_id=assessment.id,
-                        artifact_id=artifact.id,
-                        repository_ref_id=assessment.repository_ref_id,
-                        advisory_id=advisory_id,
-                        classification=classification,
-                    ),
-                    assessment.status,
-                )
-                by_member = verdicts_at[assessment.repository_ref_id].setdefault(advisory_id, {})
-                member = _verdict_member(row)
-                known = by_member.get(member)
-                if known is None or row.at > known.at:
-                    by_member[member] = row
-        stated = {
-            advisory_id: {
-                pid: wanted[(package.ecosystem, package.name)]
-                for pid, package in packages.items()
-                if (package.ecosystem, package.name) in wanted
-            }
-            for advisory_id, wanted in statements.items()
-        }
+        standing = _standing(analyses)
         carriers: defaultdict[UUID, list[Dependency]] = defaultdict(list)
         for dep, ref_id, _ in self._reach({pid for wanted in stated.values() for pid in wanted}):
             if ref_id is not None:
@@ -3353,34 +3234,81 @@ class ExposureService:
         for ref_id, ref in refs.items():
             if ref.manifest_sbom_id is None:
                 continue
-            pins = held_of.get(ref.manifest_sbom_id, [])
-            still_due: list[AdvisoryIdentifier] = []
-            for advisory_id, found in stated.items():
-                if not force and (ref_id, advisory_id) in settled:
-                    continue  # the tools left this head undecidable: a retry changes nothing
-                direct = [d for d in pins if d.package_id in found]
-                direct_pins = {(d.package_id, d.version) for d in direct}
-                for dep in (
-                    *direct,
-                    *(
-                        d
-                        for d in carriers.get(ref_id, [])
-                        if d.package_id in found and (d.package_id, d.version) not in direct_pins
-                    ),
-                ):
-                    package = packages[dep.package_id]
-                    state, _, evidence, gap = self._pin_outcome(
-                        Ecosystem(package.ecosystem),
-                        package.name,
-                        dep.version,
-                        found[dep.package_id].affects(Version(dep.version)),
-                        verdicts_at[ref_id].get(advisory_id, {}),
-                    )
-                    if _deepens(state, evidence, gap):
-                        still_due.append(identifiers[advisory_id])
-                        break
-            due[ref_id] = tuple(still_due)
+            pins = held.pins.get(ref.manifest_sbom_id, [])
+            due[ref_id] = tuple(
+                held.identifiers[advisory_id]
+                for advisory_id, found in stated.items()
+                # the tools left a settled head undecidable: a retry changes nothing
+                if (ref_id, advisory_id) not in settled
+                and self._analysis_deepens(
+                    held.packages,
+                    _held_pins(found, pins, carriers.get(ref_id, [])),
+                    found,
+                    standing.get((ref_id, advisory_id), {}),
+                )
+            )
         return due
+
+    def _due_statements(
+        self,
+        held: _HeldAdvisories,
+        source_record: Callable[[AdvisoryIdentifier], AdvisoryRecord | None],
+        relations_of: Callable[[AdvisoryRecord], tuple[AdvisoryRecord, ...]],
+    ) -> dict[UUID, dict[UUID, AffectedPackage]]:
+        """Per canonical advisory the held packages name, what its source states of each of
+        them, by package id; an alias rides its canonical advisory, a withdrawn one states
+        nothing."""
+        statements: dict[UUID, dict[tuple[Ecosystem, str], AffectedPackage]] = {}
+        for advisory in sorted(held.advisories, key=lambda a: a.identifier):
+            assert advisory.id is not None
+            if advisory.alias_of_id is not None:
+                continue
+            record = source_record(parse_advisory_identifier(advisory.identifier))
+            if record is None:
+                raise NotFoundError(f"advisory {advisory.identifier}: its source doesn't know it")
+            if record.withdrawn:
+                continue
+            named = [
+                r
+                for r in self._gate_records(
+                    record, held.aliases[advisory.id], source_record, relations_of
+                )
+                if r.affected
+            ]
+            wanted = _statements(
+                record.model_copy(update={"affected": _joined_packages(record, named)})
+            )
+            if wanted:
+                statements[advisory.id] = wanted
+        return {
+            advisory_id: {
+                pid: wanted[(package.ecosystem, package.name)]
+                for pid, package in held.packages.items()
+                if (package.ecosystem, package.name) in wanted
+            }
+            for advisory_id, wanted in statements.items()
+        }
+
+    def _analysis_deepens(
+        self,
+        packages: Mapping[UUID, Package],
+        pins: Iterable[Dependency],
+        found: Mapping[UUID, AffectedPackage],
+        recorded: dict[_Member, _Recorded],
+    ) -> bool:
+        """Whether an analysis at this head would deepen any held pin's answer."""
+        for dep in pins:
+            package = packages[dep.package_id]
+            state, _, evidence, gap = self._pin_outcome(
+                Ecosystem(package.ecosystem),
+                package.name,
+                dep.version,
+                found[dep.package_id].affects(Version(dep.version)),
+                recorded,
+            )
+            if _deepens(state, evidence, gap):
+                return True
+        return False
 
     def _gate_records(
         self,
@@ -3898,81 +3826,83 @@ class ExposureService:
         ]
 
     def _recorded(self, filter: ImpactFilter) -> list[_Recorded]:
-        """The impact analyses as parsed documents; one advisory reads only its own analyses
-        (`assessment_impact` names each one's canonical advisory), never the fleet's."""
+        """The impact analyses the filter names, each with the finding it filed; one advisory
+        reads only its own analyses, never the fleet's."""
         refs = None if filter.repository_ref_id is None else [filter.repository_ref_id]
-        if filter.advisory_id is None:
-            assessments = self._log.list_of(AssessmentKind.IMPACT, refs)
-        else:
+        advisories = None
+        if filter.advisory_id is not None:
             with self._uow as uow:
                 named = uow.advisories.get(filter.advisory_id)
-                facts = uow.assessment_impacts.list_for_advisory(named.alias_of_id or named.id)
-            assessments = [
-                a
-                for a in self._log.list_by_ids([f.assessment_id for f in facts])
-                if refs is None or a.repository_ref_id in refs
-            ]
-        held = [
-            (
-                assessment,
-                artifact,
-                ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact)),
-            )
-            for assessment, artifact in self._log.documents(
-                assessments, [ImpactAnalysisArtifact.schema]
-            )
+            advisories = {named.alias_of_id or filter.advisory_id}
+        return [
+            replace(row, analysis=row.analysis.model_copy(update={"finding_id": filed}))
+            if (filed := self._filed(row.analysis)) is not None
+            else row
+            for row in self._analyses(advisories, refs)
+            if filter.classification in (None, row.analysis.classification)
         ]
-        with self._uow as uow:
-            canonical = {}
-            unkept = set()
-            for cve in {doc.metadata.cve for _, _, doc in held}:
-                known = uow.advisories.find_by_identifier(cve)
-                if known is None:
-                    # The partial-seed state: analyses name CVEs the registry has not
-                    # kept yet. Skipping them (with the warning) keeps every other
-                    # analysis readable instead of failing the whole section.
-                    unkept.add(cve)
-                    continue
-                canonical[cve] = (
-                    uow.advisories.get(known.alias_of_id) if known.alias_of_id else known
+
+    def _filed(self, analysis: ImpactAnalysis) -> UUID | None:
+        if FILING_RULE[analysis.classification] is None:
+            return None
+        filed = self._require_findings().occurrences(assessment_id=analysis.assessment_id)
+        return filed[0].finding_id if filed else None
+
+    def _analyses(
+        self, advisory_ids: Collection[UUID] | None, refs: Sequence[UUID] | None = None
+    ) -> list[_Recorded]:
+        """The impact analyses as parsed documents, each under the canonical advisory its
+        `assessment_impact` row names; `advisory_ids` (canonical) and `refs` narrow the read,
+        None reads every one. Only the documents kept are fetched and parsed."""
+        if refs is None and advisory_ids is not None:
+            with self._uow as uow:
+                facts = [
+                    f for a in advisory_ids for f in uow.assessment_impacts.list_for_advisory(a)
+                ]
+            assessments = self._log.list_by_ids([f.assessment_id for f in facts])
+        else:
+            assessments = self._log.list_of(AssessmentKind.IMPACT, refs)
+            with self._uow as uow:
+                facts = uow.assessment_impacts.list_for_assessments(
+                    [a.id for a in assessments if a.id is not None]
                 )
+        examined = {
+            f.assessment_id: f.advisory_id
+            for f in facts
+            if advisory_ids is None or f.advisory_id in advisory_ids
+        }
+        with self._uow as uow:
+            names = {a.id: a.identifier for a in uow.advisories.list_by_ids(set(examined.values()))}
+        rows, unkept = [], set()
+        for assessment, artifact in self._log.documents(
+            [a for a in assessments if a.id in examined], [ImpactAnalysisArtifact.schema]
+        ):
+            assert assessment.id is not None and artifact.id is not None
+            doc = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
+            advisory_id = examined[assessment.id]
+            if advisory_id not in names:
+                unkept.add(doc.metadata.cve)  # only a store whose registry was emptied by hand
+                continue
+            rows.append(
+                _Recorded(
+                    (assessment.occurred_at, assessment.id),
+                    names[advisory_id],
+                    doc,
+                    ImpactAnalysis(
+                        assessment_id=assessment.id,
+                        artifact_id=artifact.id,
+                        repository_ref_id=assessment.repository_ref_id,
+                        advisory_id=advisory_id,
+                        classification=ImpactClassification(doc.repos[0].classification),
+                    ),
+                    assessment.status,
+                )
+            )
         if unkept:
             log.warning(
                 "impact analyses name %d advisories the registry never kept, skipped: %s",
                 len(unkept),
                 ", ".join(sorted(unkept)),
-            )
-        rows = []
-        for assessment, artifact, doc in held:
-            advisory = canonical.get(doc.metadata.cve)
-            if advisory is None:
-                continue
-            classification = ImpactClassification(doc.repos[0].classification)
-            if filter.classification not in (None, classification):
-                continue
-            assert assessment.id is not None and artifact.id is not None
-            assert assessment.repository_ref_id is not None and advisory.id is not None
-            filed = (
-                self._require_findings().occurrences(assessment_id=assessment.id)
-                if FILING_RULE[classification] is not None
-                else []
-            )
-            analysis = ImpactAnalysis(
-                assessment_id=assessment.id,
-                artifact_id=artifact.id,
-                repository_ref_id=assessment.repository_ref_id,
-                advisory_id=advisory.id,
-                classification=classification,
-                finding_id=filed[0].finding_id if filed else None,
-            )
-            rows.append(
-                _Recorded(
-                    (assessment.occurred_at, assessment.id),
-                    advisory.identifier,
-                    doc,
-                    analysis,
-                    assessment.status,
-                )
             )
         return rows
 
@@ -4327,20 +4257,79 @@ def _merge_record(
     return True
 
 
-def _degraded_runs(runs: Iterable[tuple[Assessment, UUID]]) -> set[tuple[UUID, UUID]]:
-    """The (ref, advisory) pairs whose newest run degraded, from each impact assessment and
-    the advisory it examined. A run is every row sharing its stamp (`record_scope`), so one
-    degraded member degrades it, whatever the rows' order."""
+def _degraded_runs(runs: Iterable[tuple[UUID, UUID, datetime, str]]) -> set[tuple[UUID, UUID]]:
+    """The (ref, advisory) pairs whose newest run degraded, from each analysis's ref, advisory,
+    stamp and status. A run is every row sharing its stamp (`record_scope`), so one degraded
+    member degrades it, whatever the rows' order."""
     newest: dict[tuple[UUID, UUID], tuple[datetime, bool]] = {}
-    for a, advisory_id in runs:
-        key = (a.repository_ref_id, advisory_id)
-        degraded = a.status == ASSESSMENT_DEGRADED
-        stamp, held = newest.get(key, (a.occurred_at, False))
-        if a.occurred_at > stamp:
-            newest[key] = (a.occurred_at, degraded)
-        elif a.occurred_at == stamp:
+    for ref_id, advisory_id, occurred_at, status in runs:
+        key, degraded = (ref_id, advisory_id), status == ASSESSMENT_DEGRADED
+        stamp, held = newest.get(key, (occurred_at, False))
+        if occurred_at > stamp:
+            newest[key] = (occurred_at, degraded)
+        elif occurred_at == stamp:
             newest[key] = (stamp, held or degraded)
     return {key for key, (_, degraded) in newest.items() if degraded}
+
+
+def _standing(rows: Sequence[_Recorded]) -> dict[tuple[UUID, UUID], dict[_Member, _Recorded]]:
+    """Per (ref, advisory), the verdict standing for each package and version: the newest
+    row of the run `_latest` keeps. The answer and the due gate read verdicts through this
+    one selection, so the gate never reopens what the answer shows as decided."""
+    standing: defaultdict[tuple[UUID, UUID], dict[_Member, _Recorded]] = defaultdict(dict)
+    for row in _latest(_scoped(rows), None):
+        by_member = standing[(row.analysis.repository_ref_id, row.analysis.advisory_id)]
+        member = _verdict_member(row)
+        if member not in by_member or row.at > by_member[member].at:
+            by_member[member] = row
+    return standing
+
+
+def _held_pins(
+    found: Mapping[UUID, AffectedPackage],
+    pins: Sequence[Dependency],
+    carried: Sequence[Dependency],
+) -> list[Dependency]:
+    """A head's pins of the stated packages: its own, then what it carries through a base
+    image or an internal library at a version it doesn't pin itself."""
+    direct = [d for d in pins if d.package_id in found]
+    seen = {(d.package_id, d.version) for d in direct}
+    return direct + [
+        d for d in carried if d.package_id in found and (d.package_id, d.version) not in seen
+    ]
+
+
+@dataclass(frozen=True)
+class _HeldAdvisories:
+    """What a batch of SBOMs holds, read once: each SBOM's pins, the packages they and the
+    advisories naming them name, and those advisories with their aliases."""
+
+    pins: Mapping[UUID, list[Dependency]]
+    packages: Mapping[UUID, Package]
+    advisories: Sequence[Advisory]
+    aliases: Mapping[UUID, list[Advisory]]
+    identifiers: Mapping[UUID, str]
+
+    @classmethod
+    def read(cls, uow: TraustUnitOfWork, sboms: Collection[UUID]) -> _HeldAdvisories:
+        pins: defaultdict[UUID, list[Dependency]] = defaultdict(list)
+        for dep in uow.dependencies.list_for_sboms(sboms):
+            pins[dep.sbom_id].append(dep)
+        held = {dep.package_id for deps in pins.values() for dep in deps}
+        packages = {p.id: p for p in uow.packages.list_by_ids(held)}
+        if not packages:
+            return cls(pins, packages, [], {}, {})
+        linked = {
+            link.advisory_id for link in uow.advisory_packages.list_for_packages(set(packages))
+        }
+        advisories = [a for a in uow.advisories.list_by_ids(linked) if a.id is not None]
+        ids = {a.id for a in advisories}
+        links = uow.advisory_packages.list_for_advisories(ids) if ids else []
+        packages |= {p.id: p for p in uow.packages.list_by_ids({link.package_id for link in links})}
+        aliases: defaultdict[UUID, list[Advisory]] = defaultdict(list)
+        for row in uow.advisories.list_aliases_of(ids) if ids else []:
+            aliases[row.alias_of_id].append(row)
+        return cls(pins, packages, advisories, aliases, {a.id: a.identifier for a in advisories})
 
 
 def _verdict_member(row: _Recorded) -> _Member:
@@ -4926,6 +4915,38 @@ def _impact_facts(
         classification=member.classification,
         evidence_level=member.evidence.evidence_level,
     )
+
+
+def _scope_of(
+    prepared: Sequence[ImpactInput], docs: Sequence[ImpactAnalysisArtifact]
+) -> tuple[list[_ImpactMember], datetime, str]:
+    """A scope's documents checked against what was prepared: one preparation, every declared
+    member once, the documents analysing exactly those members, one advisory. Its members,
+    preparation time and advisory identifier."""
+    if len(prepared) != len(docs):
+        raise ValidationError(
+            f"a scope records its members: {len(prepared)} prepared, {len(docs)} documents"
+        )
+    members = [_impact_member(doc) for doc in docs]
+    prepared_at = prepared[0].prepared_at
+    if any(item.prepared_at != prepared_at for item in prepared):
+        raise ValidationError("a scope records one preparation: members disagree on its time")
+    raw_scope = getattr(members[0].doc.metadata, "preparation_scope", None)
+    if raw_scope is None:
+        raise ValidationError("impact analyses record their preparation scope")
+    scope = ImpactPreparationScope.model_validate(raw_scope, from_attributes=True)
+    declared = [item.scope_member for item in prepared]
+    if len(set(declared)) != len(declared):
+        raise ValidationError("a scope records each member once")
+    if set(declared) != set(scope.members):
+        raise ValidationError("a scope records whole: every declared member, once")
+    # the documents must analyse the prepared members, not merely declare the same scope
+    if {_scope_member_of(m) for m in members} != set(declared):
+        raise ValidationError("a scope's documents analyse other packages than were prepared")
+    identifiers = {m.doc.metadata.cve for m in members}
+    if len(identifiers) != 1:
+        raise ValidationError(f"a scope records one advisory, not {sorted(identifiers)}")
+    return members, prepared_at, identifiers.pop()
 
 
 def _scope_member_of(member: _ImpactMember) -> ImpactScopeMember:
