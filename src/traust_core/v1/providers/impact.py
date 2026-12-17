@@ -304,8 +304,6 @@ def _build_guard(path: Path, toolchain: _Toolchain) -> str | None:
 # A record's audit clauses start so; `shown_note` keeps them off the page.
 _UNANALYZED = "unanalyzed: "
 _SCANNED_WITH = "scanned with "
-# the build configuration as records before the `scanned with` lead-in wrote it
-_LEGACY_CONFIG = re.compile(r"govulncheck (?:v\S+|unknown version), Go ")
 _GUARDS_NAMED = 3
 
 _PACKAGE_CLAUSE = re.compile(r"(?m)^\s*package\s+[A-Za-z_][A-Za-z0-9_]*")
@@ -372,7 +370,7 @@ def shown_note(notes: str) -> str:
     return "; ".join(
         clause
         for clause in notes.split("; ")
-        if not clause.startswith((_UNANALYZED, _SCANNED_WITH)) and not _LEGACY_CONFIG.match(clause)
+        if not clause.startswith((_UNANALYZED, _SCANNED_WITH))
     )
 
 

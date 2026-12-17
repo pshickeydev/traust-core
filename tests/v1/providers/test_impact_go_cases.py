@@ -990,8 +990,7 @@ def test_the_real_binarys_output_still_parses(tmp_path: Path) -> None:
 
 def test_a_reader_sees_one_short_reason_and_the_record_keeps_every_guard() -> None:
     """The page names the three simplest guards and counts the rest; the document keeps every
-    guard and the build configuration for the audit. A record written before the lead-ins
-    loses its configuration clause on the page too."""
+    guard and the build configuration for the audit."""
     guards = ("!windows && !plan9", "e2e", "linux,windows", "plan9", "windows")
     notes = "; ".join((_unscanned_note(guards, ()), "scanned with govulncheck v1.6.0, Go go1.24.0"))
     assert shown_note(notes) == (
@@ -999,5 +998,3 @@ def test_a_reader_sees_one_short_reason_and_the_record_keeps_every_guard() -> No
         "options (e2e, plan9, windows and 2 more); reachability unobserved"
     )
     assert f"guarded by {', '.join(guards)}" in notes
-    legacy = "the scan never analyzed X; reachability unobserved; govulncheck v1.6.0, Go go1.24.0"
-    assert shown_note(legacy) == "the scan never analyzed X; reachability unobserved"
