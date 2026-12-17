@@ -58,6 +58,10 @@ SEVERITY_EVIDENCE_SINCE = "2026-12-21"
 # What Core's record door refuses on a new write is an error for audits dated from this day;
 # earlier ones keep validating (a repo-root location only warns, per the contract's staging).
 CANONICAL_WRITE_SINCE = "2026-12-15"
+# A new audit states the runtime's harness version, which Core's version-gated checks read;
+# required from the score check's date.
+HARNESS_VERSION_SINCE = SEVERITY_EVIDENCE_SINCE
+_HARNESS_VERSION = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?")
 _EFFORT = "report#/$defs/effort"
 _ELIMINATING = frozenset(
     {ImpactClassification.VERSION_NOT_IN_RANGE, ImpactClassification.NOT_IMPORTED}
@@ -370,9 +374,19 @@ def _legacy_effort(where: str, field: str, value: object) -> str | None:
 
 def check_canonical_write(report: Report, result: ReportValidation) -> None:
     """What Core's record door refuses on a new write, so a session fixes it before recording:
-    a finding no location anchors (intake's identity rule) and a legacy effort label (the
-    canonical-write contract's `effort`)."""
-    new = _audited_since(report.get("metadata") or {}, CANONICAL_WRITE_SINCE)
+    a missing harness version, a finding no location anchors (intake's identity rule) and a
+    legacy effort label (the canonical-write contract's `effort`)."""
+    meta = report.get("metadata") or {}
+    additional = meta.get("additional")
+    stated = additional.get("harness_version") if isinstance(additional, dict) else None
+    well_formed = isinstance(stated, str) and _HARNESS_VERSION.fullmatch(stated)
+    if _audited_since(meta, HARNESS_VERSION_SINCE) and not well_formed:
+        result.error(
+            f"metadata.additional.harness_version {stated!r} is not a harness version "
+            "(<major>.<minor>.<patch>, optionally -<build>, e.g. 0.1.0-abc1234): a new audit "
+            "states the runtime's version, which `traust reporting rate-cvss` stamps"
+        )
+    new = _audited_since(meta, CANONICAL_WRITE_SINCE)
     findings = report.get("findings", [])
     for i, f in enumerate(findings):
         try:
