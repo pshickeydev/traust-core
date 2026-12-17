@@ -6,8 +6,9 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import quote
 
@@ -60,6 +61,10 @@ OSV_NAMES = {
 }
 BATCH_SIZE = 800
 _MALWARE = ("malware", "malicious")
+# Advisory records change over days; the hourly due pass and every answer read ask for the
+# same ids again, so each id is fetched once per window, per process.
+RECORD_TTL = timedelta(hours=6)
+_RECORDS_KEPT = 20_000
 
 
 class OsvAdvisoryLookup:
@@ -79,6 +84,8 @@ class OsvAdvisoryLookup:
         self._http = http
         self._clock = clock
         self._nuget_ids = nuget_ids
+        self._records: dict[str, tuple[datetime, Result[AdvisoryRecord | None]]] = {}
+        self._records_lock = Lock()
 
     @property
     def base_url(self) -> str:
@@ -88,6 +95,21 @@ class OsvAdvisoryLookup:
         return Readiness(ready=True)
 
     def record(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
+        """The source's record, fetched at most once per RECORD_TTL; a cached result keeps the
+        acquisition time it was fetched at."""
+        now, key = self._clock.now(), identifier.upper()
+        with self._records_lock:
+            kept = self._records.get(key)
+        if kept is not None and now - kept[0] < RECORD_TTL:
+            return kept[1]
+        result = self._fetch(identifier)
+        with self._records_lock:
+            if len(self._records) >= _RECORDS_KEPT:
+                self._records.clear()
+            self._records[key] = (now, result)
+        return result
+
+    def _fetch(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
         url = f"{self._base}/vulns/{quote(identifier, safe='')}"
         acquisition = Acquisition(provider=self.name, acquired_at=self._clock.now(), source=url)
         try:

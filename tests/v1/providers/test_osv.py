@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -16,7 +16,12 @@ from traust_core.v1.models.dependencies import (
 )
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.clock import FixedClock
-from traust_core.v1.providers.osv import ExportedAdvisoryLookup, OsvAdvisoryLookup, parse_osv
+from traust_core.v1.providers.osv import (
+    RECORD_TTL,
+    ExportedAdvisoryLookup,
+    OsvAdvisoryLookup,
+    parse_osv,
+)
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies"
 AT = datetime(2026, 10, 23, tzinfo=UTC)
@@ -531,3 +536,24 @@ def test_live_alias_records_cannot_silently_replace_a_source_record(conflicting:
     record = parse_osv(json.dumps(root).encode(), "https://osv.test/v1/vulns/GHSA-aaaa-bbbb-cccc")
     with pytest.raises(ValidationError, match=r"conflicting records|unrelated advisory"):
         source.related(record)
+
+
+def test_a_record_is_fetched_once_per_window_and_keeps_its_fetch_time() -> None:
+    """The hourly due pass asks for the same advisories every pass: one fetch per window."""
+
+    class Clock:
+        at = AT
+
+        def now(self) -> datetime:
+            return self.at
+
+    http, clock = FakeHttp(GRPC), Clock()
+    osv = OsvAdvisoryLookup("https://osv.test/v1/", http=http, clock=clock)  # type: ignore[arg-type]
+    first = osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g"))
+    clock.at = AT + RECORD_TTL - timedelta(seconds=1)
+    again = osv.record(AdvisoryIdentifier("ghsa-m425-mq94-257g"))  # ids compare case-insensitively
+    assert len(http.urls) == 1
+    assert again.acquisition.acquired_at == first.acquisition.acquired_at == AT
+    clock.at = AT + RECORD_TTL
+    osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g"))
+    assert len(http.urls) == 2
