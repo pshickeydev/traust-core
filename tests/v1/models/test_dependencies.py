@@ -4,6 +4,7 @@ version tests of tests/test_run_impact_analysis.py (traust-engine main)."""
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from itertools import pairwise
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import cvss_base_score
 from traust_core.v1.models.dependencies import (
+    AdvisoryFacts,
     AdvisoryIdentifier,
     AdvisoryRecord,
     AffectedDependency,
@@ -643,20 +645,23 @@ def test_the_gap_vocabulary_lives_beside_the_verdict_and_keeps_its_findings_path
     assert findings.DependencyGap is vocabulary.DependencyGap
 
 
-def _rollup(key: str, commits: int, affected: int, *aliases: str) -> ExposureRollup:
+def _rollup(
+    key: str, commits: int, affected: int, *aliases: str, cvss: str | None = None
+) -> ExposureRollup:
     return ExposureRollup(
         key=key,
         names=(key, *aliases),
         commits=commits,
         exposed=affected,
         affected=affected,
-        by_classification={},
+        by_classification={ImpactClassification.INCONCLUSIVE: commits - affected},
+        cvss_score=Decimal(cvss) if cvss else None,
     )
 
 
 _SUMMARY = (
-    _rollup("CVE-2026-0003", 9, 1, "GHSA-cccc-cccc-cccc"),
-    _rollup("CVE-2026-0001", 5, 5, "GO-2026-0001"),
+    _rollup("CVE-2026-0003", 9, 1, "GHSA-cccc-cccc-cccc", cvss="5.3"),
+    _rollup("CVE-2026-0001", 5, 5, "GO-2026-0001", cvss="9.8"),
     _rollup("GHSA-bbbb-bbbb-bbbb", 5, 0),
 )
 
@@ -678,6 +683,21 @@ _SUMMARY = (
             3,
         ),
         (ExposureWindow(limit=1, offset=1), ["CVE-2026-0001"], 3),
+        (
+            ExposureWindow(sort=ExposureSort.CVSS),
+            ["CVE-2026-0001", "CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (
+            ExposureWindow(sort=ExposureSort.CVSS, direction=SortDirection.ASC),
+            ["CVE-2026-0003", "CVE-2026-0001", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (
+            ExposureWindow(sort=ExposureSort.INCONCLUSIVE),
+            ["CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb", "CVE-2026-0001"],
+            3,
+        ),
         (ExposureWindow(offset=5), [], 3),
     ],
 )
@@ -687,3 +707,31 @@ def test_a_summary_window_searches_every_name_sorts_and_pages(
     page = window.page(_SUMMARY)
     assert [r.key for r in page.items] == keys
     assert page.total == total
+
+
+def test_advisory_facts_say_how_bad_it_is_and_where_it_is_fixed() -> None:
+    record = AdvisoryRecord(
+        identifier=AdvisoryIdentifier("GHSA-xxxx-xxxx-xxxx"),
+        source="s",
+        summary="request smuggling",
+        declared_severity="HIGH",
+        cvss_vectors=("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",),
+        affected=(
+            AffectedPackage(
+                ecosystem=GO,
+                name="golang.org/x/net",
+                spans=(span("0", "0.33.0"), span("0.34.0", "0.35.0"), span("0.36.0", "0.33.0")),
+            ),
+            AffectedPackage(ecosystem=GO, name="golang.org/x/crypto", spans=(span("0", None),)),
+        ),
+    )
+    facts = AdvisoryFacts.of(record, None, None)
+    assert facts.summary == "request smuggling"
+    # no stored authority score: the record's own vectors never stand in for one
+    assert facts.cvss is None
+    assert facts.declared_severity == record.severity
+    assert [(f.name, f.fixed) for f in facts.fixes] == [
+        ("golang.org/x/net", ("0.33.0", "0.35.0")),
+        ("golang.org/x/crypto", ()),
+    ]
+    assert facts.exploit is None

@@ -10,6 +10,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
@@ -20,7 +21,7 @@ from traust_core.v1.errors import NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
-from traust_core.v1.models.cvss import cvss_base_score
+from traust_core.v1.models.cvss import AuthorityCvss, CvssSource, cvss_base_score
 from traust_core.v1.models.findings import (
     AdvisoryMatch,
     FindingDependency,
@@ -45,6 +46,7 @@ from traust_core.v1.models.vocabulary import (
     ImpactTier,
     ManifestCoverageReason,
     ScannerSeverity,
+    Severity,
 )
 
 AdvisoryIdentifier = NewType("AdvisoryIdentifier", str)
@@ -533,6 +535,7 @@ CORE_EVIDENCE_FIELDS = frozenset(
         "sbom_scan",
         "sbom_shipped_version",
         "evidence_level",
+        "replaced_by",
     }
 )
 _LADDER = (_L.NONE, _L.MANIFEST, _L.BINARY, _L.SYMBOL_USAGE, _L.SYMBOL)
@@ -566,6 +569,7 @@ class ImpactEvidence(Model):
     binary_symbol_scan: ImpactBinarySymbolScan | None = None
     sbom_scan: ImpactSbomScan | None = None
     sbom_shipped_version: Version | None = None
+    replaced_by: str | None = None  # the go.mod replace target when it's another module: a fork
 
     def observed(self) -> dict[str, Any]:
         """The analysis fields this document states (None is unobserved), core's own excluded."""
@@ -810,16 +814,6 @@ EXPOSED = frozenset(
     }
 )
 
-# The summary's four buckets: the safe verdicts merge into not_observed.
-SUMMARY_BUCKET: Mapping[ImpactClassification, ImpactClassification] = {
-    ImpactClassification.AFFECTED: ImpactClassification.AFFECTED,
-    ImpactClassification.LIKELY_AFFECTED: ImpactClassification.LIKELY_AFFECTED,
-    ImpactClassification.INCONCLUSIVE: ImpactClassification.INCONCLUSIVE,
-    ImpactClassification.NOT_OBSERVED: ImpactClassification.NOT_OBSERVED,
-    ImpactClassification.VERSION_NOT_IN_RANGE: ImpactClassification.NOT_OBSERVED,
-    ImpactClassification.NOT_IMPORTED: ImpactClassification.NOT_OBSERVED,
-}
-
 
 class ExposureCounts(Model):
     commits: int
@@ -845,17 +839,38 @@ class ExposureCounts(Model):
 
 class ExposureRollup(ExposureCounts):
     """The commits analysed in one group; key is None for commits without that dimension.
-    An advisory row's key is its display name and `names` every name it goes by (D13)."""
+    An advisory row's key is its display name, `names` every name it goes by (D13), and its
+    CVSS the one a reader is shown (`effective`), None where no authority scored it."""
 
     key: str | None = None
     names: tuple[str, ...] = ()
+    cvss_score: Decimal | None = None
+    cvss_band: Severity | None = None
+    cvss_source: CvssSource | None = None
+    cvss_conflict: bool = False
+
+    @classmethod
+    def scored(cls, cvss: AuthorityCvss | None, **fields: Any) -> dict[str, Any]:
+        """The CVSS columns of an advisory row from its authority CVSS (the selected one)."""
+        selected = cvss.selected if cvss is not None else None
+        return {
+            "cvss_score": selected.score if selected is not None else None,
+            "cvss_band": selected.band if selected is not None else None,
+            "cvss_source": selected.source if selected is not None else None,
+            "cvss_conflict": cvss.conflict if cvss is not None else False,
+            **fields,
+        }
 
 
 class ExposureSort(StrEnum):
     KEY = "key"
+    CVSS = "cvss"
     COMMITS = "commits"
     EXPOSED = "exposed"
     AFFECTED = "affected"
+    LIKELY_AFFECTED = "likely_affected"
+    INCONCLUSIVE = "inconclusive"
+    NOT_OBSERVED = "not_observed"
 
 
 class ExposurePage(Model):
@@ -880,20 +895,28 @@ class ExposureWindow(Model):
             for r in rollups
             if not needle or any(needle in n.casefold() for n in (r.key or "", *r.names))
         ]
-        found.sort(key=self._value, reverse=self.direction is SortDirection.DESC)
+        unscored = [r for r in found if self.sort is ExposureSort.CVSS and r.cvss_score is None]
+        scored = [r for r in found if r not in unscored]
+        scored.sort(key=self._value, reverse=self.direction is SortDirection.DESC)
+        ordered = scored + unscored  # an unscored advisory is unknown, last either way
         return ExposurePage(
-            items=tuple(found[self.offset : self.offset + self.limit]), total=len(found)
+            items=tuple(ordered[self.offset : self.offset + self.limit]), total=len(found)
         )
 
-    def _value(self, rollup: ExposureRollup) -> tuple[int, str]:
+    def _value(self, rollup: ExposureRollup) -> tuple[Decimal, str]:
         if self.sort is ExposureSort.KEY:
-            return (0, (rollup.key or "").casefold())
+            return (Decimal(0), (rollup.key or "").casefold())
+        if self.sort is ExposureSort.CVSS:
+            return (rollup.cvss_score or Decimal(0), "")
         counts = {
             ExposureSort.COMMITS: rollup.commits,
             ExposureSort.EXPOSED: rollup.exposed,
             ExposureSort.AFFECTED: rollup.affected,
         }
-        return (counts[self.sort], "")
+        if self.sort in counts:
+            return (Decimal(counts[self.sort]), "")
+        bucket = ImpactClassification(self.sort.value)
+        return (Decimal(rollup.by_classification.get(bucket, 0)), "")
 
 
 class ExposureSeriesPoint(ExposureCounts):
@@ -1122,6 +1145,7 @@ class ReleaseImpactGroup(Model):
     answered_count: int
     affected_count: int  # affected or likely_affected branches
     repository_ids: tuple[UUID, ...] = ()
+    repository_ref_ids: tuple[UUID, ...] = ()  # the refs it ships, rows in `repositories`
     # a shipped commit recorded on a repository's default line: the release may pin what the
     # default branch held at import rather than its release branch — an assignment to check
     pins_default_branch: bool = False
@@ -1157,6 +1181,46 @@ class AnalyzerStatus(Model):
     ecosystems: tuple[Ecosystem, ...]
 
 
+class PackageFix(Model):
+    ecosystem: Ecosystem
+    name: str
+    fixed: tuple[str, ...] = ()  # every release a span names as its fix; empty: no fix yet
+
+
+class AdvisoryFacts(Model):
+    """How bad the advisory is: every authority's CVSS from the stored build and the one a
+    reader is shown, the source's own word, its links, and what the exploit feeds say."""
+
+    summary: str = ""
+    cvss: AuthorityCvss | None = None  # None until a build scores it
+    declared_severity: ScannerSeverity  # the source's word; `unrated` when it gives none
+    published_at: datetime | None = None
+    references: tuple[str, ...] = ()
+    fixes: tuple[PackageFix, ...] = ()
+    exploit: ExploitSignal | None = None  # None when neither exploit feed was ever fetched
+
+    @classmethod
+    def of(
+        cls, record: AdvisoryRecord, cvss: AuthorityCvss | None, exploit: ExploitSignal | None
+    ) -> AdvisoryFacts:
+        return cls(
+            summary=record.summary,
+            cvss=cvss,
+            declared_severity=record.severity,
+            published_at=record.published_at,
+            references=record.references,
+            fixes=tuple(
+                PackageFix(
+                    ecosystem=p.ecosystem,
+                    name=p.name,
+                    fixed=tuple(dict.fromkeys(str(s.fixed) for s in p.spans if s.fixed)),
+                )
+                for p in record.affected
+            ),
+            exploit=exploit,
+        )
+
+
 class ImpactAnswer(Model):
     """The whole-fleet answer for one advisory, carrying every rollup of the same branches
     (repositories, products, unassigned) so the client derives its views; `group_by` is
@@ -1177,6 +1241,7 @@ class ImpactAnswer(Model):
     fixable: int = 0
     # Investigation batches people started for this advisory: what automation still misses
     manual_investigations: int | None = None
+    advisory: AdvisoryFacts | None = None
     # the oldest time a tracked line's head was last confirmed (named at import or observation)
     as_of: datetime | None = None
     repositories: tuple[RepositoryImpactGroup, ...] = ()

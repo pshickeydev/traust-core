@@ -34,9 +34,8 @@ def test_impacts_summary_and_timeline_match_in_process(
     summary = client.get(
         "/v1/exposure/summary", params={"group_by": "advisory"}, headers=bearer(context)
     ).json()
-    assert summary == [
-        r.model_dump(mode="json") for r in svc.summary(ExposureFilter(), ExposureDimension.ADVISORY)
-    ]
+    rows = svc.summary(ExposureFilter(), ExposureDimension.ADVISORY)
+    assert summary == {"items": [r.model_dump(mode="json") for r in rows], "total": len(rows)}
     series = client.get("/v1/exposure/timeline", headers=bearer(context)).json()
     expected = svc.timeline(ExposureFilter(), TimeBucket.MONTH)
     assert series == [p.model_dump(mode="json") for p in expected]
@@ -85,19 +84,19 @@ def test_the_summary_route_narrows_to_the_callers_repositories(
     unscoped = client.get(
         "/v1/exposure/summary", params={"group_by": "repository"}, headers=bearer(context)
     )
-    assert len(unscoped.json()) == 2
+    assert unscoped.json()["total"] == 2
     asked = client.get(
         "/v1/exposure/summary",
         params={"group_by": "repository", "repository_ids": str(repos[0])},
         headers=bearer(context),
     )
-    assert asked.json() == [
+    assert asked.json()["items"] == [
         r.model_dump(mode="json")
         for r in exposure.summary(
             ExposureFilter(repository_ids=(repos[0],)), ExposureDimension.REPOSITORY
         )
     ]
-    assert len(asked.json()) == 1
+    assert asked.json()["total"] == 1
     # scoped with no repositories is the empty scope: zero counts where the same fixture
     # holds a two-group fleet (asserted above), never the fleet
     empty = client.get(
@@ -105,7 +104,7 @@ def test_the_summary_route_narrows_to_the_callers_repositories(
         params={"group_by": "repository", "scoped": "true"},
         headers=bearer(context),
     )
-    assert empty.json() == []
+    assert empty.json() == {"items": [], "total": 0}
     fleet_default = client.get(
         "/v1/exposure/summary",
         params={"group_by": "repository", "scoped": "false"},

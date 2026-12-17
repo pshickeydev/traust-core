@@ -11,6 +11,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -37,6 +38,7 @@ from traust_core.v1.models.assessment import (
     ASSESSMENT_DEGRADED,
     Artifact,
     Assessment,
+    AssessmentImpact,
     AssessmentKind,
 )
 from traust_core.v1.models.base import Model
@@ -45,6 +47,7 @@ from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBuck
 from traust_core.v1.models.cvss import (
     LEGACY_VENDOR_SOURCE,
     AdvisoryCvss,
+    AuthorityCvss,
     CvssPublisher,
     CvssScore,
     CvssSource,
@@ -56,9 +59,9 @@ from traust_core.v1.models.cvss import (
     score_of,
 )
 from traust_core.v1.models.dependencies import (
-    SUMMARY_BUCKET,
     Advisory,
     AdvisoryDependency,
+    AdvisoryFacts,
     AdvisoryIdentifier,
     AdvisoryMatch,
     AdvisoryNames,
@@ -158,6 +161,7 @@ from traust_core.v1.models.findings import (
     FindingCandidate,
     FindingContext,
     Label,
+    StatedPackage,
 )
 from traust_core.v1.models.fix_commits import changed_functions, fix_commits
 from traust_core.v1.models.identity import Principal
@@ -227,7 +231,7 @@ from traust_core.v1.services.artifact_publishing import (
     record_artifact,
     stored_bytes,
 )
-from traust_core.v1.services.findings.cvss import effective
+from traust_core.v1.services.findings.cvss import authority_cvss, effective
 from traust_core.v1.services.findings.exposures import exposure_key, stored_name
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
@@ -1174,9 +1178,12 @@ class ExposureService:
             key=evidence_rank,
         )
         joined = "; ".join(n for n in (evidence.notes, *outcome.notes) if n) or None
-        return merged.model_copy(update={"evidence_level": level, "notes": joined}), list(
-            outcome.tiers
-        )
+        update: dict[str, object] = {"evidence_level": level, "notes": joined}
+        if query.package.ecosystem is Ecosystem.GO:
+            # a replace onto another module builds that fork: its finding is keyed as one
+            targets = {module: target for module, _, target, _ in go_replaced_pins(checkout)}
+            update["replaced_by"] = targets.get(query.package.name)
+        return merged.model_copy(update=update), list(outcome.tiers)
 
     def record(
         self,
@@ -1207,12 +1214,18 @@ class ExposureService:
                 raise ValidationError(
                     f"impact analysis {scope_member}: not in its preparation scope"
                 )
+            if len(scope.members) > 1:
+                # one run, one stamp: a member of a larger scope lands only with the rest
+                raise ValidationError(
+                    f"impact analysis {scope_member}: its scope has {len(scope.members)} "
+                    "members; record_scope records them together"
+                )
         record, ref, repository, guard = self._impact_target(
             meta.cve, repository_ref_id, run_order_id, worker, lease_generation
         )
         with guard, self._uow as uow:
             analysis, created = self._record_impact_member(
-                uow, ref, repository, member, record, provenance.occurred_at
+                uow, ref, repository, member, record, provenance.occurred_at, run_order_id
             )
             uow.commit()
         if created:
@@ -1266,7 +1279,9 @@ class ExposureService:
         )
         with guard, self._uow as uow:
             analyses = [
-                self._record_impact_member(uow, ref, repository, m, record, prepared_at)[0]
+                self._record_impact_member(
+                    uow, ref, repository, m, record, prepared_at, run_order_id
+                )[0]
                 for m in members
             ]
             uow.commit()
@@ -1305,6 +1320,7 @@ class ExposureService:
         member: _ImpactMember,
         record: AdvisoryRecord,
         occurred_at: datetime,
+        run_order_id: UUID | None,
     ) -> tuple[ImpactAnalysis, bool]:
         """`occurred_at` is the run's stamp, never the moment the member happened to be saved."""
         if member.repo != repo_label(repository.url):
@@ -1320,17 +1336,17 @@ class ExposureService:
             str(member.doc.metadata.harness_version),
             occurred_at,
             _impact_status(member.ecosystem, member.evidence, member.classification),
-            advisory_id=record.advisory_id,
+            run_order_id=run_order_id,
         )
         assert assessment.id is not None and artifact.id is not None
+        if created:
+            # the kind's facts, in the assessment's transaction: every impact assessment has its row
+            uow.assessment_impacts.add(_impact_facts(uow, assessment.id, canonical.id, member))
         finding_id = None
-        if member.classification in _POSITIVE_TIERS:
-            match = (
-                AdvisoryMatch.CONFIRMED
-                if member.classification is ImpactClassification.AFFECTED
-                else AdvisoryMatch.PROBABLE
+        if (match := FILING_RULE[member.classification]) is not None:
+            candidate = _exposure_candidate(
+                repository.id, member.doc, member.ecosystem, record, canonical, match
             )
-            candidate = _exposure_candidate(repository.id, member.doc, record, canonical, match)
             finding_id = self._intake.accept(assessment.id, [candidate]).findings[candidate.label]
         return (
             ImpactAnalysis(
@@ -1355,7 +1371,7 @@ class ExposureService:
         occurred_at: datetime,
         status: str = ASSESSMENT_COMPLETED,
         *,
-        advisory_id: UUID | None = None,
+        run_order_id: UUID | None = None,
     ) -> tuple[Assessment, Artifact, bool]:
         """`doc` as the artifact of a `kind` assessment on the commit; the same bytes again are
         the assessment already recorded."""
@@ -1372,7 +1388,7 @@ class ExposureService:
                 assessor=assessor,
                 assessor_version=assessor_version,
                 occurred_at=occurred_at,
-                advisory_id=advisory_id,
+                run_order_id=run_order_id,
             )
         )
         return assessment, self._attach_document(uow, assessment, doc), True
@@ -2056,7 +2072,34 @@ class ExposureService:
             update={
                 "repositories": self._with_pending(answer.repositories),
                 "manual_investigations": manual,
+                "advisory": AdvisoryFacts.of(
+                    record,
+                    self._shown_cvss([record.advisory_id]).get(record.advisory_id),
+                    self._exploit_signal(record.display_id),
+                ),
             }
+        )
+
+    def _shown_cvss(self, advisory_ids: Collection[UUID | None]) -> dict[UUID, AuthorityCvss]:
+        """Each advisory's authority CVSS from the stored build, selected as a finding's is."""
+        wanted = {a for a in advisory_ids if a is not None}
+        scores = self.advisory_cvss(wanted).scores if wanted else {}
+        return {a: authority_cvss(effective(s)) for a, s in scores.items()}
+
+    def _exploit_signal(self, identifier: AdvisoryIdentifier) -> ExploitSignal | None:
+        """EPSS and KEV for one advisory from whichever feeds were fetched; None for neither."""
+        epss_raw, kev_raw = self.feed_payload(EPSS), self.feed_payload(KEV)
+        if epss_raw is None and kev_raw is None:
+            return None
+        none: tuple[None, None] = (None, None)
+        score, percentile = _epss(epss_raw).get(identifier, none) if epss_raw else none
+        added, ransomware = _kev(kev_raw).get(identifier, none) if kev_raw else none
+        return ExploitSignal(
+            identifier=identifier,
+            epss=score,
+            epss_percentile=percentile,
+            kev_added=added,
+            kev_ransomware=ransomware,
         )
 
     def _answer(
@@ -2327,6 +2370,7 @@ class ExposureService:
                 a.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED) for a in answers
             ),
             repository_ids=tuple(ids),
+            repository_ref_ids=tuple(sorted({a.ref_id for a in answers}, key=str)),
             pins_default_branch=any(tracked[a.ref_id].is_default for a in answers),
         )
 
@@ -2746,7 +2790,7 @@ class ExposureService:
                 found=found,
                 classification=classification,
                 evidence=evidence,
-                unverified=False,
+                unverified=FILING_RULE[classification] is not AdvisoryMatch.CONFIRMED,
             )
         if classification == ImpactClassification.INCONCLUSIVE:
             return finding(
@@ -2785,6 +2829,7 @@ class ExposureService:
         classification: ImpactClassification,
         rationale: str,
     ) -> MatchAdjudication:
+        assert FILING_RULE[classification] is None, classification  # only an eliminating verdict
         return MatchAdjudication(
             dependency=dependency.model_copy(
                 update={
@@ -3192,20 +3237,16 @@ class ExposureService:
                 if wanted:
                     statements[advisory.id] = wanted
             # a degraded newest run settles the head until a new head or an Investigate
-            last: defaultdict[UUID, dict[UUID, tuple[tuple[datetime, UUID], str]]] = defaultdict(
-                dict
+            impacts = uow.assessments.list_for_refs(list(refs), AssessmentKind.IMPACT.value)
+            examined = {
+                f.assessment_id: f.advisory_id
+                for f in uow.assessment_impacts.list_for_assessments(
+                    [a.id for a in impacts if a.id]
+                )
+            }
+            settled = _degraded_runs(
+                (a, examined[a.id]) for a in impacts if examined.get(a.id) in named_ids
             )
-            for assessment in uow.assessments.list_for_refs(
-                list(refs), AssessmentKind.IMPACT.value
-            ):
-                if assessment.advisory_id is None or assessment.advisory_id not in named_ids:
-                    continue
-                assert assessment.id is not None
-                at = (assessment.occurred_at, assessment.id)
-                newest_row = last[assessment.repository_ref_id]
-                held = newest_row.get(assessment.advisory_id)
-                if held is None or at > held[0]:
-                    newest_row[assessment.advisory_id] = (at, assessment.status)
             verdicts_at: defaultdict[UUID, dict[UUID, dict[_Member, _Recorded]]] = defaultdict(dict)
             for assessment, artifact in self._log.documents(
                 self._log.list_of(AssessmentKind.IMPACT, list(refs)),
@@ -3235,10 +3276,6 @@ class ExposureService:
                 known = by_member.get(member)
                 if known is None or row.at > known.at:
                     by_member[member] = row
-                if classification is ImpactClassification.INCONCLUSIVE:
-                    newest_row = last[assessment.repository_ref_id]
-                    if advisory_id not in newest_row or row.at >= newest_row[advisory_id][0]:
-                        newest_row[advisory_id] = (row.at, ASSESSMENT_DEGRADED)
         stated = {
             advisory_id: {
                 pid: wanted[(package.ecosystem, package.name)]
@@ -3255,17 +3292,10 @@ class ExposureService:
             if ref.manifest_sbom_id is None:
                 continue
             pins = held_of.get(ref.manifest_sbom_id, [])
-            newest = last[ref_id]
             still_due: list[AdvisoryIdentifier] = []
             for advisory_id, found in stated.items():
-                if (
-                    not force
-                    and (gone := newest.get(advisory_id)) is not None
-                    and gone[1] == ASSESSMENT_DEGRADED
-                ):
-                    # a degraded run, or one whose verdict judged nothing: the tools left
-                    # this head undecidable and a retry changes nothing
-                    continue
+                if not force and (ref_id, advisory_id) in settled:
+                    continue  # the tools left this head undecidable: a retry changes nothing
                 direct = [d for d in pins if d.package_id in found]
                 direct_pins = {(d.package_id, d.version) for d in direct}
                 for dep in (
@@ -3693,7 +3723,7 @@ class ExposureService:
 
     def summary(self, filter: ExposureFilter, group_by: ExposureDimension) -> list[ExposureRollup]:
         """The latest complete preparation of each commit for each advisory (as of `as_of`),
-        counted per group in the four summary buckets, largest first."""
+        counted per group by verdict, largest first."""
         if group_by == ExposureDimension.ADVISORY:
             return self._summary_by_advisory(filter)
         latest = self._standing(filter)
@@ -3701,13 +3731,9 @@ class ExposureService:
         groups: defaultdict[str | None, list[_Recorded]] = defaultdict(list)
         for row in _worst(latest) if bucketed else latest:
             for key in self._exposure_keys(row, group_by):
-                groups[SUMMARY_BUCKET[ImpactClassification(key)].value if bucketed else key].append(
-                    row
-                )
+                groups[key].append(row)
         return _largest_first(
-            ExposureRollup.of(
-                [SUMMARY_BUCKET[r.analysis.classification] for r in _worst(found)], key=key
-            )
+            ExposureRollup.of([r.analysis.classification for r in _worst(found)], key=key)
             for key, found in groups.items()
         )
 
@@ -3717,33 +3743,38 @@ class ExposureService:
         return window.page(self.summary(filter, group_by))
 
     def _summary_by_advisory(self, filter: ExposureFilter) -> list[ExposureRollup]:
-        """Rows alone answer it; an ecosystem filter still needs the documents."""
-        tallies: Mapping[UUID, Counter[ImpactClassification]]
-        if filter.ecosystem is None:
-            tallies = self._recorded_tallies(filter)
-        else:
-            counted: defaultdict[UUID, Counter[ImpactClassification]] = defaultdict(Counter)
-            for row in _worst(self._standing(filter)):
-                counted[row.analysis.advisory_id][SUMMARY_BUCKET[row.analysis.classification]] += 1
-            tallies = counted
+        """Rows alone answer it (`assessment_impact`), each tracked branch at its head."""
+        tallies = self._recorded_tallies(filter)
         names = self._names_of(tallies) if tallies else {}
+        cvss = self._shown_cvss(tallies)
         return _largest_first(
             ExposureRollup.tallied(
-                tally, key=names[advisory].display, names=names[advisory].display_first
+                tally,
+                **ExposureRollup.scored(
+                    cvss.get(advisory),
+                    key=names[advisory].display,
+                    names=names[advisory].display_first,
+                ),
             )
             for advisory, tally in tallies.items()
+            if advisory in names  # an analysis of an advisory the registry never kept
         )
 
     def _recorded_tallies(
         self, filter: ExposureFilter
     ) -> dict[UUID, Counter[ImpactClassification]]:
+        heads = [r.id for r in self._require_portfolio().tracked_refs() if r.id is not None]
         with self._uow as uow:
             advisory_id = None
             if filter.advisory_id is not None:
                 named = uow.advisories.get(filter.advisory_id)
                 advisory_id = named.alias_of_id or named.id
             return uow.impact_reads.advisory_tallies(
-                advisory_id=advisory_id, repository_ids=filter.repository_ids, as_of=filter.as_of
+                heads,
+                advisory_id=advisory_id,
+                repository_ids=filter.repository_ids,
+                ecosystem=filter.ecosystem,
+                as_of=filter.as_of,
             )
 
     def _standing(self, filter: ExposureFilter) -> list[_Recorded]:
@@ -3805,7 +3836,20 @@ class ExposureService:
         ]
 
     def _recorded(self, filter: ImpactFilter) -> list[_Recorded]:
+        """The impact analyses as parsed documents; one advisory reads only its own analyses
+        (`assessment_impact` names each one's canonical advisory), never the fleet's."""
         refs = None if filter.repository_ref_id is None else [filter.repository_ref_id]
+        if filter.advisory_id is None:
+            assessments = self._log.list_of(AssessmentKind.IMPACT, refs)
+        else:
+            with self._uow as uow:
+                named = uow.advisories.get(filter.advisory_id)
+                facts = uow.assessment_impacts.list_for_advisory(named.alias_of_id or named.id)
+            assessments = [
+                a
+                for a in self._log.list_by_ids([f.assessment_id for f in facts])
+                if refs is None or a.repository_ref_id in refs
+            ]
         held = [
             (
                 assessment,
@@ -3813,12 +3857,10 @@ class ExposureService:
                 ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact)),
             )
             for assessment, artifact in self._log.documents(
-                self._log.list_of(AssessmentKind.IMPACT, refs), [ImpactAnalysisArtifact.schema]
+                assessments, [ImpactAnalysisArtifact.schema]
             )
         ]
         with self._uow as uow:
-            named = None if filter.advisory_id is None else uow.advisories.get(filter.advisory_id)
-            wanted = None if named is None else named.alias_of_id or named.id
             canonical = {}
             unkept = set()
             for cve in {doc.metadata.cve for _, _, doc in held}:
@@ -3844,16 +3886,13 @@ class ExposureService:
             if advisory is None:
                 continue
             classification = ImpactClassification(doc.repos[0].classification)
-            if wanted not in (None, advisory.id) or filter.classification not in (
-                None,
-                classification,
-            ):
+            if filter.classification not in (None, classification):
                 continue
             assert assessment.id is not None and artifact.id is not None
             assert assessment.repository_ref_id is not None and advisory.id is not None
             filed = (
                 self._require_findings().occurrences(assessment_id=assessment.id)
-                if classification == ImpactClassification.AFFECTED
+                if FILING_RULE[classification] is not None
                 else []
             )
             analysis = ImpactAnalysis(
@@ -4169,6 +4208,10 @@ class ExposureService:
         return payload
 
 
+# one parse per feed snapshot: every answer read (and its polling) asks for one advisory
+_epss = lru_cache(maxsize=1)(epss_scores)
+_kev = lru_cache(maxsize=1)(kev_entries)
+
 _Items = list[tuple[str | None, list[AdvisoryIdentifier]]]
 
 
@@ -4220,6 +4263,22 @@ def _merge_record(
         return False
     seen[candidate.identifier] = candidate
     return True
+
+
+def _degraded_runs(runs: Iterable[tuple[Assessment, UUID]]) -> set[tuple[UUID, UUID]]:
+    """The (ref, advisory) pairs whose newest run degraded, from each impact assessment and
+    the advisory it examined. A run is every row sharing its stamp (`record_scope`), so one
+    degraded member degrades it, whatever the rows' order."""
+    newest: dict[tuple[UUID, UUID], tuple[datetime, bool]] = {}
+    for a, advisory_id in runs:
+        key = (a.repository_ref_id, advisory_id)
+        degraded = a.status == ASSESSMENT_DEGRADED
+        stamp, held = newest.get(key, (a.occurred_at, False))
+        if a.occurred_at > stamp:
+            newest[key] = (a.occurred_at, degraded)
+        elif a.occurred_at == stamp:
+            newest[key] = (stamp, held or degraded)
+    return {key for key, (_, degraded) in newest.items() if degraded}
 
 
 def _verdict_member(row: _Recorded) -> _Member:
@@ -4385,6 +4444,19 @@ def _worst(rows: Sequence[_Recorded]) -> list[_Recorded]:
 
 
 _POSITIVE_TIERS = (ImpactClassification.AFFECTED, ImpactClassification.LIKELY_AFFECTED)
+
+# The filing rule (CVSS D8/D8a), the one owner for every door: a recorded verdict files the
+# match as a finding with this advisory_match (confirmed = verified, probable = unverified),
+# or None - eliminated, a `not_affected` entry. `record` applies it as stated; `adjudicate`
+# applies it after its guards, which only ever keep a match filed.
+FILING_RULE: Mapping[ImpactClassification, AdvisoryMatch | None] = {
+    ImpactClassification.AFFECTED: AdvisoryMatch.CONFIRMED,
+    ImpactClassification.LIKELY_AFFECTED: AdvisoryMatch.PROBABLE,
+    ImpactClassification.NOT_OBSERVED: AdvisoryMatch.PROBABLE,
+    ImpactClassification.INCONCLUSIVE: AdvisoryMatch.PROBABLE,
+    ImpactClassification.VERSION_NOT_IN_RANGE: None,
+    ImpactClassification.NOT_IMPORTED: None,
+}
 
 
 @dataclass(frozen=True)
@@ -4754,6 +4826,44 @@ class _ImpactMember:
     classification: ImpactClassification
 
 
+def assessment_impact_of(
+    uow: TraustUnitOfWork, assessment_id: UUID, doc: ImpactAnalysisArtifact
+) -> AssessmentImpact | None:
+    """An impact assessment's facts from its document, for one recorded before
+    `assessment_impact` existed; None when the registry never kept the advisory it names."""
+    known = uow.advisories.find_by_identifier(doc.metadata.cve)
+    if known is None:
+        return None
+    advisory_id = known.alias_of_id or known.id
+    assert advisory_id is not None
+    return _impact_facts(uow, assessment_id, advisory_id, _impact_member(doc))
+
+
+def _impact_facts(
+    uow: TraustUnitOfWork, assessment_id: UUID, advisory_id: UUID, member: _ImpactMember
+) -> AssessmentImpact:
+    """What one impact document states, as its assessment's `assessment_impact` row."""
+    [entry] = member.doc.repos
+    return AssessmentImpact(
+        assessment_id=assessment_id,
+        advisory_id=advisory_id,
+        package_id=_package_id(uow, member.ecosystem, member.doc.metadata.module),
+        version=str(entry.version) if entry.version else None,
+        classification=member.classification,
+        evidence_level=member.evidence.evidence_level,
+    )
+
+
+def _package_id(uow: TraustUnitOfWork, ecosystem: Ecosystem, module: str) -> UUID:
+    """The package row an impact pin names, kept when the advisory's packages weren't."""
+    name = package_name(ecosystem, module)
+    package = uow.packages.find(ecosystem, name) or uow.packages.add(
+        Package(ecosystem=ecosystem, name=name)
+    )
+    assert package.id is not None
+    return package.id
+
+
 def _impact_member(doc: ImpactAnalysisArtifact) -> _ImpactMember:
     parsed = ImpactAnalysisArtifact.parse(doc.payload)
     if len(parsed.repos) != 1:
@@ -4774,27 +4884,34 @@ def _impact_member(doc: ImpactAnalysisArtifact) -> _ImpactMember:
 def _exposure_candidate(
     repository_id: UUID,
     doc: ImpactAnalysisArtifact,
+    ecosystem: Ecosystem,
     record: AdvisoryRecord,
     canonical: Advisory,
     match: AdvisoryMatch,
 ) -> FindingCandidate:
-    """The dependency finding a positive verdict gets: severity as the advisory declares it."""
+    """The dependency finding a filed verdict gets (`FILING_RULE`): severity as the advisory
+    declares it; a pin a replace points at another module is that fork's finding (PR-B / D38
+    identity)."""
     meta, [entry] = doc.metadata, doc.repos
     observed = ((k, getattr(entry.evidence, k)) for k in dir(entry.evidence))
     evidence = "\n".join(f"- {k}: {v}" for k, v in observed if v not in (None, ()))
+    fork = getattr(entry.evidence, "replaced_by", None)
     return FindingCandidate(
-        label=Label(f"{canonical.identifier}:{meta.ecosystem}:{meta.module}"),
+        label=Label(f"{canonical.identifier}:{ecosystem}:{meta.module}"),
         repository_id=repository_id,
         title=f"{canonical.identifier} in {meta.module}"
         + (f": {record.summary}" if record.summary else ""),
         description=(
             f"{meta.module} {entry.version or ''} is in {meta.vulnerable_range}, fixed in "
-            f"{meta.fixed_version or 'no release yet'}.\n\nEvidence:\n{evidence}"
+            f"{meta.fixed_version or 'no release yet'}."
+            + (f" go.mod replaces it with {fork}, a fork." if fork else "")
+            + f"\n\nEvidence:\n{evidence}"
         ),
         category=Category(SUPPLY_CHAIN),
         reported_severity=record.severity,
-        exposure=exposure_key(canonical, meta.ecosystem, meta.module),
+        exposure=exposure_key(canonical, ecosystem, meta.module, fork=bool(fork)),
         advisory_match=match,
+        package=StatedPackage(ecosystem=ecosystem, module=meta.module, fork=True) if fork else None,
     )
 
 

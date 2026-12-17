@@ -20,7 +20,7 @@ import pytest
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
-from traust_core.v1.models.assessment import Artifact, Assessment
+from traust_core.v1.models.assessment import Artifact, Assessment, AssessmentImpact
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.dependencies import (
     Advisory,
@@ -260,6 +260,17 @@ class Seed:
 
     def assessment(self, ref: RepositoryRef | None = None, **kw: Any) -> Assessment:
         return self._add("assessment", self.new_assessment(ref, **kw))
+
+    def new_assessment_impact(self, **kw: Any) -> AssessmentImpact:
+        values = {
+            "assessment_id": saved_id(self.assessment(kind="impact")),
+            "advisory_id": saved_id(self.advisory()),
+            "package_id": saved_id(self.package()),
+            "version": "1.0.0",
+            "classification": "likely_affected",
+            "evidence_level": "manifest",
+        }
+        return AssessmentImpact(**{**values, **kw})
 
     def new_artifact(self, assessment: Assessment | None = None, **kw: Any) -> Artifact:
         n = self._next()

@@ -41,6 +41,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -51,6 +52,7 @@ from traust_core.v1.models.findings import MOVE_FIELDS
 from traust_core.v1.repositories.sql import Dialect, on_driver_connection
 
 if TYPE_CHECKING:
+    from traust_core.v1.repositories.objects import ObjectStore
     from traust_core.v1.services.exposure import AdvisoryCvssReader
 
 log = logging.getLogger(__name__)
@@ -83,7 +85,12 @@ class DataMigration:
     edit after databases applied it is refused (fix forward with a new entry)."""
 
     name: str
-    fn: Callable[[Engine, AdvisoryCvssReader | None], None]
+    fn: (
+        Callable[[Engine, AdvisoryCvssReader | None], None]
+        | Callable[[Engine, ObjectStore | None], None]
+    )
+    # an entry that reads artifact bytes takes the object store instead of the cvss reader
+    reads_objects: bool = False
 
     @property
     def sha256(self) -> str:
@@ -181,12 +188,62 @@ def _artifact_role_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> 
     )
 
 
-def run_data_channel(engine: Engine, *, local: bool, cvss: AdvisoryCvssReader | None) -> None:
+def _assessment_impact_backfill(engine: Engine, objects: ObjectStore | None) -> None:
+    """Give every impact assessment recorded before `assessment_impact` (contracts 0014) its
+    row, from its impact-analysis document: the advisory, pin and verdict it states. One
+    whose advisory the registry never kept stays without one, as the reads already skip
+    it. Replay is safe: only an assessment without a row gets one."""
+    from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
+    from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+    from traust_core.v1.services.artifact_publishing import stored_bytes
+    from traust_core.v1.services.exposure import assessment_impact_of
+
+    uow = SqlTraustUnitOfWork(engine)
+    filled = skipped = 0
+    with uow.write() as u:
+        rows = u.connection.execute(
+            sa.text(
+                "SELECT s.id, a.id FROM assessment AS s"
+                " JOIN artifact AS a ON a.assessment_id = s.id AND a.kind = :kind"
+                " LEFT JOIN assessment_impact AS i ON i.assessment_id = s.id"
+                " WHERE s.kind = 'impact' AND i.id IS NULL"
+            ),
+            {"kind": ImpactAnalysisArtifact.schema},
+        ).all()
+        rows = [(UUID(str(assessment)), UUID(str(artifact))) for assessment, artifact in rows]
+        if rows and objects is None:
+            raise DataMigrationError("assessment_impact backfill reads artifacts: no object store")
+        artifacts = {a.id: a for a in u.artifacts.list_by_ids([artifact for _, artifact in rows])}
+        for assessment_id, artifact_id in rows:
+            assert objects is not None
+            doc = ImpactAnalysisArtifact.parse(stored_bytes(objects, artifacts[artifact_id]))
+            facts = assessment_impact_of(u, assessment_id, doc)
+            if facts is None:
+                skipped += 1
+                continue
+            u.assessment_impacts.add(facts)
+            filled += 1
+        u.commit()
+    log.info(
+        "data channel: assessment_impact filled=%d skipped=%d (advisory never kept)",
+        filled,
+        skipped,
+        extra={"operation": "data.apply", "outcome": "stamped", "count": filled},
+    )
+
+
+def run_data_channel(
+    engine: Engine,
+    *,
+    local: bool,
+    cvss: AdvisoryCvssReader | None,
+    objects: ObjectStore | None = None,
+) -> None:
     """The data channel follows the DDL channel's rule: a local store applies it,
     a configured database's data migrations are its deployment's - pending ones
     are refused, not applied behind its operator's back."""
     if local:
-        run(engine, cvss=cvss)
+        run(engine, cvss=cvss, objects=objects)
         return
     waiting = pending(engine)
     if waiting:
@@ -213,6 +270,9 @@ ENTRIES: tuple[DataMigration, ...] = (
     DataMigration("0003_finding_current_validity_backfill", _finding_current_backfill),
     DataMigration("0004_finding_current_cvss_backfill", _finding_current_backfill),
     DataMigration("0005_artifact_role_backfill", _artifact_role_backfill),
+    DataMigration(
+        "0006_assessment_impact_backfill", _assessment_impact_backfill, reads_objects=True
+    ),
 )
 
 
@@ -244,16 +304,22 @@ def pending(engine: Engine) -> list[DataMigration]:
     return waiting
 
 
-def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigration]:
+def run(
+    engine: Engine, *, cvss: AdvisoryCvssReader | None, objects: ObjectStore | None = None
+) -> list[DataMigration]:
     """Apply pending entries; each commits its work, then its stamp. `cvss` reads the
-    advisories' authority scores, so a restamped severity is the views' own."""
+    advisories' authority scores, so a restamped severity is the views' own; `objects`
+    reads the artifacts an entry rebuilds facts from."""
     applied: list[DataMigration] = []
     with _one_runner(engine):
         with engine.begin() as conn:
             conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
         for entry in pending(engine):
             try:
-                entry.fn(engine, cvss)
+                if entry.reads_objects:
+                    entry.fn(engine, objects)  # type: ignore[arg-type]
+                else:
+                    entry.fn(engine, cvss)  # type: ignore[arg-type]
                 with engine.begin() as conn:
                     conn.exec_driver_sql(_insert(engine), (entry.name, entry.sha256))
                     recorded = conn.exec_driver_sql(_stamp_of(engine), (entry.name,)).scalar_one()
@@ -556,7 +622,7 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
             ),
         ),
     ),
-    ("0014_assessment_advisory", _column("assessment", "advisory_id")),
+    ("0014_assessment_impact", _column("assessment_impact", "classification")),
 )
 
 

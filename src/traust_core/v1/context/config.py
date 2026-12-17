@@ -339,15 +339,6 @@ class CampaignConfig(_Model):
     display_name: str | None = None
 
 
-class ImpactConfig(_Model):
-    """Ignored: every registered analyzer runs, readiness deciding (Context._impact_analyzers).
-    Kept only so a config the traust-contracts schema still admits keeps loading; contracts
-    drops the section next."""
-
-    analyzers: tuple[str, ...] = ()
-    plugins: tuple[dict[str, object], ...] = ()
-
-
 class OverridesConfig(_Model):
     """What an adopter may point at its own file for. Tool pins, safe-exec profiles and the
     feeds registry are the project's opinions: they ship with traust-core (`SHIPPED`)."""
@@ -487,7 +478,6 @@ class Config(_Model):
     execution: ExecutionConfig = ExecutionConfig()
     campaign: CampaignConfig = CampaignConfig()
     overrides: OverridesConfig = OverridesConfig()
-    impact: ImpactConfig = ImpactConfig()
     # The top-level keys the traust.yaml file set (the file's own keys, never defaults); the
     # zero-config defaults and hand-built configs set none. Private: the contracts schema owns
     # the public field set. Preflight checks requirements against it.
@@ -559,8 +549,6 @@ class Config(_Model):
         # by the schema, never echoing what the file holds
         text, data = load_yaml_config(path, "traust", empty={})
         provided = frozenset(data)
-        if "impact" in provided:
-            log.warning("%s: the impact section is ignored (every registered analyzer runs)", path)
         try:
             locations = Locations.model_validate(
                 {k: v for k, v in data.pop("locations", {}).items() if k in Locations.model_fields}

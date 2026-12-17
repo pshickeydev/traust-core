@@ -10,11 +10,10 @@ import pydantic
 from traust_core.v1.models.assessment import Threat
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.cvss import (
+    AuthorityCvss,
     CvssScore,
     CvssSource,
-    CvssStatement,
     EffectiveCvss,
-    SelectedCvss,
     severity_of,
 )
 from traust_core.v1.models.findings import (
@@ -36,7 +35,7 @@ from traust_core.v1.models.vocabulary import (
     Severity,
 )
 from traust_core.v1.services.findings import challenge as challenged
-from traust_core.v1.services.findings.cvss import conflicting
+from traust_core.v1.services.findings.cvss import authority_cvss
 
 _DEFAULT_RESOLVE_DAYS: Mapping[Severity, int | None] = {
     Severity.CRITICAL: 30,
@@ -165,17 +164,18 @@ def finding_cvss(
     and (`challenge`) its admitted challenged vector."""
     if occurrence is None:
         return None
-    authority = [s for s in picked.scores if s.source is not CvssSource.SCANNER] if picked else []
-    chosen = picked.chosen if picked is not None else None
+    said = authority_cvss(picked) if picked is not None else AuthorityCvss()
     return FindingCvss(
-        counted=RatingPolicy.counted_score(occurrence, chosen, challenge),
+        counted=RatingPolicy.counted_score(
+            occurrence, picked.chosen if picked is not None else None, challenge
+        ),
         score=occurrence.cvss_score,
         vector=occurrence.cvss_vector,
         severity=severity_of(occurrence.cvss_vector),
         basis=label.basis,
-        authority_scores=tuple(CvssStatement.of(s) for s in authority),
-        selected=None if chosen is None else SelectedCvss(**CvssStatement.of(chosen).model_dump()),
-        conflict=conflicting(authority),
+        authority_scores=said.authority_scores,
+        selected=said.selected,
+        conflict=said.conflict,
         challenge=None
         if challenge is None
         else CvssChallenge(

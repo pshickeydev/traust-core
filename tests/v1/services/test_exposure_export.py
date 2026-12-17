@@ -35,6 +35,7 @@ from traust_core.v1.models.vocabulary import (
     ImpactManifestScan,
     SourceType,
 )
+from traust_core.v1.services.exposure import FILING_RULE
 
 __all__ = ["engine"]
 
@@ -107,7 +108,7 @@ def test_export_retains_every_classification_and_the_complete_native_documents(
         assert row.evidence.classification(row.ecosystem) == row.classification
         assert row.repository_url == row.repo.replace("repo:", "https://", 1)
         assert row.sha == subjects[row.artifact_id]
-        assert (row.finding_id is not None) == (row.classification == ImpactClassification.AFFECTED)
+        assert (row.finding_id is not None) == (FILING_RULE[row.classification] is not None)
     assert ImpactExport.model_validate_json(exported.model_dump_json()) == exported
     with pytest.raises(NotFoundError):
         exposure.export_impacts(AdvisoryIdentifier("CVE-2023-44487"))
@@ -173,15 +174,21 @@ def test_export_keeps_distinct_modules_and_versions_and_latest_evidence_for_each
     assert known is not None and known.advisory_id is not None
     prepared = exposure.prepare(known.advisory_id, ref.id)
     assert len(prepared) == 3
-    originals = {}
-    for item in prepared:
-        doc = item.document("1.0.0")
-        recorded = exposure.record(ref.id, doc, source())
-        originals[(doc.metadata.module, doc.repos[0].version)] = recorded.artifact_id
-    updated = prepared[0].model_copy(update={"evidence": ImpactEvidence(notes="Reviewed again")})
-    latest_doc = updated.document("1.0.0")
-    latest = exposure.record(ref.id, latest_doc, source(1))
-    originals[(latest_doc.metadata.module, latest_doc.repos[0].version)] = latest.artifact_id
+    exposure.record_scope(ref.id, prepared, [item.document("1.0.0") for item in prepared])
+    rerun = [
+        item.model_copy(update={"prepared_at": item.prepared_at + timedelta(seconds=1)})
+        for item in (
+            prepared[0].model_copy(update={"evidence": ImpactEvidence(notes="Reviewed again")}),
+            *prepared[1:],
+        )
+    ]
+    docs = [item.document("1.0.0") for item in rerun]
+    recorded = exposure.record_scope(ref.id, rerun, docs)
+    originals = {
+        (doc.metadata.module, doc.repos[0].version): saved.artifact_id
+        for doc, saved in zip(docs, recorded, strict=True)
+    }
+    latest = recorded[0]
 
     exported = exposure.export_impacts(GHSA)
     assert (exported.commits, exported.analyses) == (1, 3)

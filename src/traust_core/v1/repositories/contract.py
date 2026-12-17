@@ -10,7 +10,7 @@ one transaction. Services that collaborate share the same instance.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
@@ -20,8 +20,8 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
 from traust_core.v1.errors import ValidationError
-from traust_core.v1.models.assessment import ASSESSMENT_DEGRADED, Assessment, AssessmentKind
-from traust_core.v1.models.findings import AdvisoryMatch, CensusDecision, FindingExternalRef
+from traust_core.v1.models.assessment import Assessment
+from traust_core.v1.models.findings import CensusDecision, FindingExternalRef
 from traust_core.v1.models.operations import (
     OrderQueryPosition,
     OrderQueryRequest,
@@ -41,8 +41,10 @@ from traust_core.v1.repositories.tables import (
 from traust_core.v1.repositories.traust import assessments, dependencies, findings, inventory
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
 from traust_core.v1.repositories.traust.assessments.assessment import ASSESSMENT
+from traust_core.v1.repositories.traust.assessments.impact import ASSESSMENT_IMPACT
 from traust_core.v1.repositories.traust.assessments.occurrence import OCCURRENCE
 from traust_core.v1.repositories.traust.dependencies import DependenciesUnitOfWork
+from traust_core.v1.repositories.traust.dependencies.package import PACKAGE
 from traust_core.v1.repositories.traust.findings import FindingsUnitOfWork
 from traust_core.v1.repositories.traust.findings.decision import DECISION
 from traust_core.v1.repositories.traust.findings.finding import FINDING
@@ -93,6 +95,7 @@ class SqlTraustUnitOfWork(SqlTablesUnitOfWork):
         self.advisories = dependencies.SqlAdvisoryRepository(conn, tables)
         self.advisory_packages = dependencies.SqlAdvisoryPackageRepository(conn, tables)
         self.assessments = assessments.SqlAssessmentRepository(conn, tables)
+        self.assessment_impacts = assessments.SqlAssessmentImpactRepository(conn, tables)
         self.assessment_reads = AssessmentReads(conn, tables)
         self.impact_reads = ImpactReads(conn, tables)
         self.census_reads = CensusReads(conn, tables)
@@ -310,89 +313,107 @@ class CensusReads(SqlRepository):
 
 
 # A member's verdict as a rank, worst highest; a commit counts at its worst member.
-_BUCKET_OF_RANK = {
-    4: ImpactClassification.AFFECTED,
-    3: ImpactClassification.LIKELY_AFFECTED,
-    2: ImpactClassification.INCONCLUSIVE,
-    1: ImpactClassification.NOT_OBSERVED,
+_VERDICT_RANK = {
+    ImpactClassification.AFFECTED: 6,
+    ImpactClassification.LIKELY_AFFECTED: 5,
+    ImpactClassification.INCONCLUSIVE: 4,
+    ImpactClassification.NOT_OBSERVED: 3,
+    ImpactClassification.VERSION_NOT_IN_RANGE: 2,
+    ImpactClassification.NOT_IMPORTED: 1,
 }
+_VERDICT_OF_RANK = {rank: verdict for verdict, rank in _VERDICT_RANK.items()}
 
 
 class ImpactReads(SqlRepository):
-    """The impact summary from rows alone: `record_scope` stamps a run's members with one time."""
+    """The impact summary from rows alone: `assessment_impact` states each analysis's verdict,
+    and `record_scope` stamps a run's members with one time."""
 
     def __init__(self, connection: Connection, tables: TableFactory) -> None:
         super().__init__(connection)
         self._assessments = tables.table(ASSESSMENT)
-        self._occurrences = tables.table(OCCURRENCE)
-        self._findings = tables.table(FINDING)
+        self._impacts = tables.table(ASSESSMENT_IMPACT)
+        self._packages = tables.table(PACKAGE)
         self._refs = tables.table(REPOSITORY_REF)
 
     def advisory_tallies(
         self,
+        heads: Collection[UUID],
         *,
         advisory_id: UUID | None = None,
         repository_ids: Sequence[UUID] | None = None,
+        ecosystem: str | None = None,
         as_of: datetime | None = None,
     ) -> dict[UUID, Counter[ImpactClassification]]:
-        """Each advisory's commits per summary bucket at the newest run per commit;
-        `repository_ids` `()` counts nothing, None the fleet."""
-        a, o, f, r = (
-            self._assessments.c,
-            self._occurrences.c,
-            self._findings.c,
-            self._refs.c,
-        )
-        where = [a.kind == AssessmentKind.IMPACT.value, a.advisory_id.is_not(None)]
+        """Each advisory's commits per verdict: of `heads` (each tracked branch's current
+        commit; an older commit's rows are history, never current), the newest run per commit
+        and advisory, counted at its worst member. `repository_ids` `()` counts nothing, None
+        the fleet."""
+        tallies: dict[UUID, Counter[ImpactClassification]] = {}
+        if repository_ids is not None and not repository_ids:
+            return tallies
+        for batch in batches(heads):
+            for advisory, verdict, commits in self._tallies(
+                batch, advisory_id, repository_ids, ecosystem, as_of
+            ):
+                tallies.setdefault(advisory, Counter())[verdict] += commits
+        return tallies
+
+    def _tallies(
+        self,
+        heads: Sequence[UUID],
+        advisory_id: UUID | None,
+        repository_ids: Sequence[UUID] | None,
+        ecosystem: str | None,
+        as_of: datetime | None,
+    ) -> Iterator[tuple[UUID, ImpactClassification, int]]:
+        a, i, p, r = self._assessments.c, self._impacts.c, self._packages.c, self._refs.c
+        analysed = self._impacts.join(self._assessments, a.id == i.assessment_id)
+        where = [a.repository_ref_id.in_(heads)]
         if advisory_id is not None:
-            where.append(a.advisory_id == advisory_id)
+            where.append(i.advisory_id == advisory_id)
         if as_of is not None:
             where.append(a.occurred_at <= as_of)
         if repository_ids is not None:
+            analysed = analysed.join(self._refs, r.id == a.repository_ref_id)
             where.append(r.repository_id.in_(tuple(repository_ids)))
+        # the newest run is chosen over every member, then narrowed: a run that no longer holds
+        # the ecosystem never lets an older one holding it stand in
+        members = [*where]
+        counted = analysed
+        if ecosystem is not None:
+            counted = analysed.join(self._packages, p.id == i.package_id)
+            members.append(p.ecosystem == ecosystem)
         run = (
-            sa.select(a.advisory_id, a.repository_ref_id, sa.func.max(a.occurred_at).label("at"))
-            .select_from(self._assessments.join(self._refs, r.id == a.repository_ref_id))
+            sa.select(i.advisory_id, a.repository_ref_id, sa.func.max(a.occurred_at).label("at"))
+            .select_from(analysed)
             .where(*where)
-            .group_by(a.advisory_id, a.repository_ref_id)
+            .group_by(i.advisory_id, a.repository_ref_id)
             .cte("run")
         )
         rank = sa.case(
-            (f.advisory_match == AdvisoryMatch.CONFIRMED.value, 4),
-            (f.advisory_match == AdvisoryMatch.PROBABLE.value, 3),
-            (a.status == ASSESSMENT_DEGRADED, 2),
-            else_=1,
+            *((i.classification == verdict.value, n) for verdict, n in _VERDICT_RANK.items()),
+            else_=0,
         )
-        member = (
-            sa.select(a.advisory_id, a.repository_ref_id, rank.label("rank"))
-            .select_from(self._assessments)
+        worst = (
+            sa.select(i.advisory_id, sa.func.max(rank).label("rank"))
+            .select_from(counted)
             .join(
                 run,
                 sa.and_(
-                    a.kind == AssessmentKind.IMPACT.value,
-                    a.advisory_id == run.c.advisory_id,
+                    i.advisory_id == run.c.advisory_id,
                     a.repository_ref_id == run.c.repository_ref_id,
                     a.occurred_at == run.c.at,
                 ),
             )
-            .outerjoin(self._occurrences, o.assessment_id == a.id)
-            .outerjoin(
-                self._findings, sa.and_(f.id == o.finding_id, f.advisory_id == a.advisory_id)
-            )
-            .cte("member")
-        )
-        worst = (
-            sa.select(member.c.advisory_id, sa.func.max(member.c.rank).label("rank"))
-            .group_by(member.c.advisory_id, member.c.repository_ref_id)
+            .where(*members)
+            .group_by(i.advisory_id, a.repository_ref_id)
             .cte("worst")
         )
         stmt = sa.select(worst.c.advisory_id, worst.c.rank, sa.func.count()).group_by(
             worst.c.advisory_id, worst.c.rank
         )
-        tallies: dict[UUID, Counter[ImpactClassification]] = {}
         for advisory, worst_rank, commits in self._execute("impact advisory tallies", stmt):
-            tallies.setdefault(advisory, Counter())[_BUCKET_OF_RANK[worst_rank]] = commits
-        return tallies
+            yield advisory, _VERDICT_OF_RANK[worst_rank], commits
 
 
 class OrderReads(SqlRepository):

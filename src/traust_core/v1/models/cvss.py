@@ -144,6 +144,15 @@ class SelectedCvss(CvssStatement):
     reason: Literal["precedence"] = "precedence"
 
 
+class AuthorityCvss(Model):
+    """Every authority's statement, the one a reader is shown (by precedence) and whether two
+    authorities disagree on a band: what a finding's and an advisory's CVSS both carry."""
+
+    authority_scores: tuple[CvssStatement, ...] = ()
+    selected: SelectedCvss | None = None
+    conflict: bool = False
+
+
 class AdvisoryCvss(Model):
     """Every authority's scores for each linked advisory, ranked, from one day's kept documents,
     by canonical id and every id a finding names; `unreadable`: what scored nothing, and why."""

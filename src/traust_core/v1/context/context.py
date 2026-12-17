@@ -917,7 +917,7 @@ class Context:
             dialect = Dialect.of(engine)
             apply_schema(engine, contracts.database_ddl(dialect))
             data_migrations.run_channel(engine, local=True)
-            data_migrations.run(engine, cvss=self._advisory_cvss())
+            data_migrations.run(engine, cvss=self._advisory_cvss(), objects=self.object_store)
             log.info(
                 "store bootstrap fresh dialect=%s: baseline schema and the whole channel applied",
                 dialect,
@@ -931,14 +931,18 @@ class Context:
             # never an open's.
             if data_migrations.channel_stamped(engine):
                 data_migrations.run_channel(engine, local=local)
-                data_migrations.run_data_channel(engine, local=local, cvss=self._advisory_cvss())
+                data_migrations.run_data_channel(
+                    engine, local=local, cvss=self._advisory_cvss(), objects=self.object_store
+                )
             elif local:
                 # the verified prefix it carries is stamped, the remainder runs
                 # through the runner (opening is the consent), then the data
                 # channel applies on the same open
                 data_migrations.bring_store_on_channel(engine)
                 data_migrations.run_channel(engine, local=True)
-                data_migrations.run_data_channel(engine, local=True, cvss=self._advisory_cvss())
+                data_migrations.run_data_channel(
+                    engine, local=True, cvss=self._advisory_cvss(), objects=self.object_store
+                )
             else:
                 log.warning(
                     "configured database refused: not on the upgrade channel - its "
@@ -1058,7 +1062,9 @@ class Context:
                 f"the store is behind the db contract ({data_migrations.upgrade_plan(pending)}): "
                 "the data channel applies after its upgrades"
             )
-        return data_migrations.run(self._planable_store_engine(), cvss=self._advisory_cvss())
+        return data_migrations.run(
+            self._planable_store_engine(), cvss=self._advisory_cvss(), objects=self.object_store
+        )
 
     def store_status(self) -> StoreStatus:
         """The store's standing against the db contract, read without opening

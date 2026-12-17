@@ -444,13 +444,11 @@ def test_a_replica_only_advisory_guard_never_proves_0012(tmp_path: Path) -> None
 
 
 def _without_0014(conn: sa.Connection, sqlite: bool) -> None:
-    """A store back to its shape before 0014 (the advisory subject), so the prefix walk
+    """A store back to its shape before 0014 (assessment_impact), so the prefix walk
     reports the 0012/0013 partial carriage these tests construct, not 0014."""
-    if sqlite:
-        conn.exec_driver_sql("DROP INDEX idx_assessment_advisory")
-        conn.exec_driver_sql("ALTER TABLE assessment DROP COLUMN advisory_id")
-    else:
-        conn.exec_driver_sql("ALTER TABLE traust.assessment DROP COLUMN advisory_id")
+    conn.exec_driver_sql(
+        "DROP TABLE assessment_impact" if sqlite else "DROP TABLE traust.assessment_impact"
+    )
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
@@ -577,6 +575,7 @@ def test_a_postgres_store_with_part_of_0012_and_no_0013_is_refused(tmp_path: Pat
 
     with contract_db("postgres", tmp_path) as engine:
         with engine.begin() as conn:  # the store before 0013, then one 0012 guard dropped
+            _without_0014(conn, sqlite=False)
             for statement in (
                 "DROP TRIGGER decision_reject_delete ON traust.decision",
                 "DROP TRIGGER decision_reject_mutation ON traust.decision",
@@ -604,7 +603,7 @@ def test_a_sqlite_store_with_part_of_0012_and_no_0013_replays_it(tmp_path: Path)
     assert [u.name for u in plan.remainder] == [
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_assessment_advisory",
+        "0014_assessment_impact",
     ]
 
 
@@ -619,3 +618,62 @@ def test_a_sqlite_store_without_0013s_reused_id_guard_is_refused(tmp_path: Path)
             conn.exec_driver_sql("DROP TRIGGER decision_reject_reused_id")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_an_impact_assessment_from_before_assessment_impact_gets_its_row_once(
+    backend: str, tmp_path: Path
+) -> None:
+    """0006: an impact assessment recorded before contracts 0014 (assessment and artifact, no
+    child row) gets the row its document states, the one the impact door writes today; a
+    replay adds nothing."""
+    from tests.v1.services.test_exposure_impact import (
+        SAMPLE,
+        advisory_id,
+        refs,
+        service,
+    )
+    from traust_core.v1.models.assessment import AssessmentKind
+    from traust_core.v1.repositories.objects import InMemoryObjectStore
+    from traust_core.v1.services.exposure import IMPACT_ASSESSOR, _impact_member
+
+    objects = InMemoryObjectStore()
+    with contract_db(backend, tmp_path) as engine:
+        exposure = service(engine, objects=objects)
+        [ref] = refs(engine, 1)
+        assert ref.id is not None
+        exposure.ingest_sbom(SAMPLE, ref.id)
+        [prepared] = exposure.prepare(advisory_id(exposure), ref.id)
+        doc = prepared.document("1.0.0")
+        with SqlTraustUnitOfWork(engine) as uow:
+            # what the door wrote before 0014: the assessment and its document only
+            old, _, _ = exposure._record_document(
+                uow,
+                uow.repository_refs.get(ref.id),
+                doc,
+                AssessmentKind.IMPACT,
+                IMPACT_ASSESSOR,
+                "1.0.0",
+                prepared.prepared_at,
+            )
+            uow.commit()
+        assert old.id is not None
+
+        data_migrations._assessment_impact_backfill(engine, objects)
+        data_migrations._assessment_impact_backfill(engine, objects)  # replay: nothing new
+
+        with SqlTraustUnitOfWork(engine) as uow:
+            [facts] = uow.assessment_impacts.list_for_assessments([old.id])
+            package = uow.packages.find("go", "google.golang.org/grpc")
+            assert uow.assessment_impacts.list_for_advisory(facts.advisory_id) == [facts]
+        member = _impact_member(doc)
+        assert package is not None
+        assert (facts.advisory_id, facts.package_id, facts.version) == (
+            advisory_id(exposure),
+            package.id,
+            "v1.56.2",
+        )
+        assert (facts.classification, facts.evidence_level) == (
+            member.classification,
+            member.evidence.evidence_level,
+        )

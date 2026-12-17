@@ -36,7 +36,6 @@ ASSESSMENT = TableSpec(
         text_column("assessor_version"),
         timestamp_column("occurred_at"),
         text_column("target_purl", nullable=True),
-        uuid_column("advisory_id", nullable=True),
     ),
     append_only=True,
 )

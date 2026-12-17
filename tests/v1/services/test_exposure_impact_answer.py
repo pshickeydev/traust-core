@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,7 @@ from traust_core.v1.models.artifacts import (
     ManifestCoverageArtifact,
     RunManifestArtifact,
 )
-from traust_core.v1.models.assessment import AssessmentKind
+from traust_core.v1.models.assessment import Assessment, AssessmentImpact, AssessmentKind
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
@@ -66,7 +66,7 @@ from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher, PublishSpec, PublishSpecs
-from traust_core.v1.services.exposure import ExposureService, StoredPackages
+from traust_core.v1.services.exposure import ExposureService, StoredPackages, _degraded_runs
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.operations import OpsService
 from traust_core.v1.services.portfolio import Inventory, PortfolioPolicy, PortfolioService
@@ -139,7 +139,7 @@ def exposure(
     objects: InMemoryObjectStore,
     *records: AdvisoryRecord,
     ops: OpsService | None = None,
-    findings: bool = False,
+    findings: bool = True,  # Context always wires it: reading a filed verdict needs it
     product_definitions: ProductDefinitionsCache | None = None,
     analyzers: tuple[object, ...] = (),
 ) -> ExposureService:
@@ -597,14 +597,17 @@ BOTH_IN_RANGE = json.dumps(
 
 
 def _record(service: ExposureService, head: UUID, name: str, verdict: ImpactGovulncheck) -> None:
+    """One whole-scope run: the named package judged, every other member as prepared."""
     answer = service.impact(CVE)
-    for prepared in service.prepare(answer.advisory_id, head):  # type: ignore[arg-type]
-        if prepared.package.name != name:
-            continue
-        doc = prepared.model_copy(
-            update={"evidence": prepared.evidence.model_copy(update={"govulncheck": verdict})}
-        ).document("4.17.20")
-        service.record(head, doc, provenance())
+    prepared = [
+        item.model_copy(
+            update={"evidence": item.evidence.model_copy(update={"govulncheck": verdict})}
+        )
+        if item.package.name == name
+        else item
+        for item in service.prepare(answer.advisory_id, head)  # type: ignore[arg-type]
+    ]
+    service.record_scope(head, prepared, [item.document("4.17.20") for item in prepared])
 
 
 def test_one_packages_verdict_never_clears_another_held_on_the_ref(
@@ -817,6 +820,7 @@ def test_the_product_rollup_references_repos_by_id_and_lanes_the_unassigned(
     assert by_release.status is ImpactState.LIKELY_AFFECTED
     assert by_release.branch_count == 1
     assert by_release.repository_ids == (shipped.repository_id,)
+    assert by_release.repository_ref_ids == (shipped.id,)  # never `own`, though it's tracked
     [membership] = canonical[shipped.repository_id].products
     assert (membership.slug, membership.version) == ("ocp", "4.16.0")
     assert answer.unassigned is not None
@@ -1182,6 +1186,53 @@ def test_a_module_replaced_by_a_fork_reads_on_its_declared_pin(
     )
 
 
+@pytest.mark.parametrize(
+    ("target", "fork"),
+    [
+        ("github.com/example/forked-net v0.35.0-sec.4", True),  # another module: a fork
+        ("./staging/net", False),  # a local path builds the declared module's own code
+    ],
+)
+def test_a_replace_onto_another_module_files_the_forks_finding(
+    engine: Engine, tmp_path: Path, target: str, fork: bool
+) -> None:
+    """D38 / PR-B: the fork is its own finding, keyed with its marker and naming its target —
+    never the plain upstream package, which would split one dependency into two findings."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:golang/golang.org/x/net@v0.29.0"}]}
+    ).encode()
+    service = exposure(engine, tool, objects, X_NET, findings=True)
+    checkout = go_checkout(
+        tmp_path / "a",
+        "module github.com/example/widget\n\ngo 1.22\n\n"
+        f"require golang.org/x/net v0.29.0\n\nreplace golang.org/x/net => {target}\n",
+    )
+    service.ingest_dependencies(head, checkout)
+    answer = service.impact(X_NET.identifier)
+    assert answer.advisory_id is not None
+    prepared = service.prepare(answer.advisory_id, head, checkout)
+    [item] = prepared
+    assert item.evidence.replaced_by == (target if fork else None)
+    reached = item.model_copy(
+        update={
+            "evidence": item.evidence.model_copy(
+                update={
+                    "govulncheck": ImpactGovulncheck.SYMBOL_REACHABLE,
+                    "govulncheck_trace": ("widget.main", "html.Parse"),
+                }
+            )
+        }
+    )
+    [analysis] = service.record_scope(head, [reached], [reached.document("1")])
+    assert analysis.finding_id is not None
+    with SqlTraustUnitOfWork(engine) as uow:
+        finding = uow.findings.get(analysis.finding_id)
+    assert finding.fork is fork
+
+
 def test_an_uppercase_module_path_reads_on_its_declared_pin(engine: Engine, tmp_path: Path) -> None:
     """The module proxy case-encodes module paths, so uppercase is legal
     (github.com/BurntSushi/toml): a grammar that drops it from both sides of the join would
@@ -1281,12 +1332,12 @@ def test_a_degraded_run_names_its_gap_and_never_reads_clean(engine: Engine, tmp_
     assert service.evidence_due([ref.id])[head] == ()
 
 
-def test_a_recorded_impact_assessment_names_the_advisory_it_examined(
+def test_a_recorded_impact_assessment_states_its_facts_on_its_child_row(
     engine: Engine, tmp_path: Path
 ) -> None:
-    """S3.1: the subject of the examination lands on the assessment row, so per-advisory
-    reads query by column and never parse the corpus; a manifest scan's assessment names
-    none (the store's gate keeps every other kind null)."""
+    """`assessment_impact`, written in the assessment's transaction: the advisory examined, the
+    pin and the verdict, so per-advisory reads never parse the corpus. Only an impact
+    assessment has one, and the same bytes recorded again add none."""
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         head = default_ref(uow, Seed(uow))
@@ -1302,12 +1353,22 @@ def test_a_recorded_impact_assessment_names_the_advisory_it_examined(
     answer = service.impact(GRPC.identifier)
     [prepared] = service.prepare(answer.advisory_id, head, root)
     recorded = service.record(head, prepared.document("1"), provenance())
+    service.record(head, prepared.document("1"), provenance())  # the same bytes: no new row
 
     [assessment] = service._log.list_of(AssessmentKind.IMPACT, [head])
-    assert assessment.advisory_id == recorded.advisory_id
+    assert assessment.id is not None
     with SqlTraustUnitOfWork(engine) as uow:
-        [scan] = [a for a in uow.assessments.list_for_refs([head], None) if a.kind != "impact"]
-        assert scan.advisory_id is None
+        [facts] = uow.assessment_impacts.list_for_assessments([assessment.id])
+        package = uow.packages.find("go", "google.golang.org/grpc")
+        others = [a.id for a in uow.assessments.list_for_refs([head], None) if a.kind != "impact"]
+        assert others and uow.assessment_impacts.list_for_assessments(others) == []
+    assert package is not None
+    assert (facts.advisory_id, facts.package_id, facts.version, facts.classification) == (
+        recorded.advisory_id,
+        package.id,
+        "v1.56.2",
+        recorded.classification,
+    )
 
 
 def test_a_degraded_rows_reason_is_stripped_again_on_the_read(
@@ -1653,7 +1714,10 @@ def test_a_slug_tier_match_is_never_a_suggested_product(engine: Engine, tmp_path
     assert group.suggested_products == ()
 
 
-def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: Path) -> None:
+def _order_bound(
+    engine: Engine, tmp_path: Path
+) -> tuple[ExposureService, OpsService, MovingClock, UUID, UUID]:
+    """A worker's record door and its ops on one unit of work (an order-bound transaction)."""
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
@@ -1661,8 +1725,6 @@ def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: 
         uow.commit()
         head = default_ref(uow, seed, repository=repo)
     ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
-
-    # the worker's record door and its ops share one unit of work (an order-bound transaction)
     uow = SqlTraustUnitOfWork(engine)
     clock = MovingClock(AT)
     ops = OpsService(
@@ -1683,10 +1745,16 @@ def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: 
         ops=ops,
         findings=finding_service(engine),
     )
+    assert repo.id is not None
+    return service, ops, clock, head, repo.id
+
+
+def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: Path) -> None:
+    service, ops, clock, head, repository_id = _order_bound(engine, tmp_path)
     answer = service.impact(CVE)
     assert answer.advisory_id is not None
     held = ops.start(
-        OrderRequest(asset=AssetName("impact_evidence"), priority=30, repository_id=repo.id),
+        OrderRequest(asset=AssetName("impact_evidence"), priority=30, repository_id=repository_id),
         OPERATOR,
         W1,
         LEASE,
@@ -1721,6 +1789,68 @@ def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: 
         lease_generation=reclaimed.lease_generation,
     )
     assert recorded.repository_ref_id == head
+    with SqlTraustUnitOfWork(engine) as check:
+        # the record names the order that ran it
+        [linked] = check.assessments.list_for_run_order(held.id)
+    assert linked.id == recorded.assessment_id
+
+
+def test_a_lease_lost_between_scopes_keeps_the_first_and_refuses_the_second_whole(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, ops, clock, head, repository_id = _order_bound(engine, tmp_path)
+    answer = service.impact(CVE)
+    assert answer.advisory_id is not None
+    held = ops.start(
+        OrderRequest(asset=AssetName("impact_evidence"), priority=30, repository_id=repository_id),
+        OPERATOR,
+        W1,
+        LEASE,
+    )
+    first = service.prepare(answer.advisory_id, head)
+    service.record_scope(
+        head,
+        first,
+        [item.document("4.17.20") for item in first],
+        run_order_id=held.id,
+        worker=W1,
+        lease_generation=held.lease_generation,
+    )
+    second = [
+        item.model_copy(update={"prepared_at": item.prepared_at + timedelta(seconds=1)})
+        for item in service.prepare(answer.advisory_id, head)
+    ]
+    docs = [item.document("4.17.20") for item in second]
+
+    clock.at += LEASE  # the lease dies between the two scopes
+    assert ops.requeue_expired() == 1
+    reclaimed = ops.claim(W1, LEASE, order_id=held.id)
+    assert reclaimed is not None
+
+    with pytest.raises(ConflictError, match="stale lease generation"):
+        service.record_scope(
+            head,
+            second,
+            docs,
+            run_order_id=held.id,
+            worker=W1,
+            lease_generation=held.lease_generation,
+        )
+    with SqlTraustUnitOfWork(engine) as check:
+        kept = check.assessments.list_for_run_order(held.id)
+    # the committed scope stands, one stamp; nothing of the refused one landed
+    assert len(kept) == len(first)
+    assert len({a.occurred_at for a in kept}) == 1
+
+    retried = service.record_scope(
+        head,
+        second,
+        docs,
+        run_order_id=held.id,
+        worker=W1,
+        lease_generation=reclaimed.lease_generation,
+    )
+    assert len(retried) == len(second)
 
 
 def test_a_degraded_analysis_at_a_head_is_not_due_again(engine: Engine, tmp_path: Path) -> None:
@@ -1746,13 +1876,54 @@ def test_a_degraded_analysis_at_a_head_is_not_due_again(engine: Engine, tmp_path
             status="degraded",
             assessor="impact-analysis",
             occurred_at=AT,
-            advisory_id=answer.advisory_id,  # what record() writes: the gate reads the column
+        )
+        assert degraded.id is not None
+        lodash = uow.packages.find("npm", "lodash")
+        assert lodash is not None and lodash.id is not None
+        uow.assessment_impacts.add(  # what record() writes: the gate reads the child row
+            AssessmentImpact(
+                assessment_id=degraded.id,
+                advisory_id=answer.advisory_id,
+                package_id=lodash.id,
+                version="4.17.20",
+                classification=ImpactClassification.NOT_IMPORTED,
+            )
         )
         service._attach_document(uow, degraded, ImpactAnalysisArtifact.from_document(payload))
         uow.commit()
 
     # the run degraded: the pass doesn't retry this head; only an Investigate's order reopens it
     assert service.evidence_due([head])[head] == ()
+
+
+def test_a_run_is_degraded_when_any_member_is_whatever_the_row_order() -> None:
+    """One run = the rows sharing its stamp: a degraded member settles the whole run, so a
+    completed sibling sorting after it (by id) never reopens the head every pass."""
+    ref, advisory = uuid4(), uuid4()
+
+    def row(at: datetime, status: str, rank: int) -> Assessment:
+        return Assessment(
+            id=UUID(int=rank),
+            created_at=at,
+            repository_ref_id=ref,
+            kind="impact",
+            status=status,
+            assessor="impact-analysis",
+            assessor_version="1",
+            occurred_at=at,
+        )
+
+    earlier, newest = AT, AT + timedelta(hours=1)
+    rows = [
+        row(earlier, "completed", 9),
+        row(newest, "degraded", 1),
+        row(newest, "completed", 2),  # sorts after the degraded member
+        row(newest, "completed", 3),
+    ]
+    assert _degraded_runs((r, advisory) for r in rows) == {(ref, advisory)}
+    # an older degraded run doesn't settle a newer completed one
+    older = [row(earlier, "degraded", 1), row(newest, "completed", 2)]
+    assert _degraded_runs((r, advisory) for r in older) == set()
 
 
 def test_evidence_dues_read_count_is_constant_per_pass(engine: Engine, tmp_path: Path) -> None:
@@ -2067,8 +2238,7 @@ def test_the_summary_names_the_advisory_by_its_cve_alias(engine: Engine, tmp_pat
     assert row.commits == 1
     assert row.names == ("CVE-2026-0001", "GHSA-2026-0001-0001")
     [view_row] = ExposureRow.of_rollups([row])
-    assert view_row.model_dump() == row.model_dump(exclude={"names"})
-
+    assert view_row.model_dump() == row.model_dump(include=set(ExposureRow.model_fields))
     [bare] = service.summary(
         ExposureFilter(advisory_id=asked.advisory_id),
         ExposureDimension.ADVISORY,

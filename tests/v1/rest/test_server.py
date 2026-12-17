@@ -581,5 +581,5 @@ def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
     assert (
         "applied 6 upgrade(s): 0009_artifact_role, 0010_artifact_role_report, "
         "0011_finding_package, 0012_advisory_append_only, 0013_decision_rebaseline_move, "
-        "0014_assessment_advisory"
+        "0014_assessment_impact"
     ) in out

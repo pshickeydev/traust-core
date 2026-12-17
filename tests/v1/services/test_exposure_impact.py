@@ -69,6 +69,7 @@ from traust_core.v1.repositories.objects import (
     ObjectStore,
 )
 from traust_core.v1.services.exposure import (
+    FILING_RULE,
     REACHED_THROUGH,
     SHARED_FIX,
     UNKNOWN_COVERAGE,
@@ -118,6 +119,8 @@ def service(
     uow: SqlTraustUnitOfWork | None = None,
     objects: ObjectStore | None = None,
 ) -> ExposureService:
+    from tests.v1.services.findings.test_reads import service as finding_service
+
     uow = uow or SqlTraustUnitOfWork(engine)
     return ExposureService(
         uow,
@@ -127,6 +130,7 @@ def service(
         advisories=Lookup(*(records or (GRPC,))),  # type: ignore[arg-type]
         portfolio=PortfolioService(uow, PortfolioPolicy()),
         clock=FixedClock(AT),
+        findings=finding_service(engine),  # Context always wires it: filed verdicts link it
         analyzers=analyzers,  # type: ignore[arg-type]
     )
 
@@ -248,11 +252,8 @@ def test_the_recorded_sample_against_the_real_grpc_advisory(engine: Engine) -> N
     assert doc.repos[0].classification == "inconclusive"
     assert doc.metadata.fixed_version == "1.56.3"
     recorded = exposure.record(app.id, doc, provenance())
-    assert (recorded.classification, recorded.finding_id, recorded.advisory_id) == (
-        "inconclusive",
-        None,
-        found,
-    )
+    assert (recorded.classification, recorded.advisory_id) == ("inconclusive", found)
+    assert recorded.finding_id is not None  # an undecided verdict files unverified (CVSS D8)
     assert exposure.record(app.id, doc, provenance()) == recorded
     with SqlTraustUnitOfWork(engine) as uow:
         assessment = uow.assessments.get(recorded.assessment_id)
@@ -747,9 +748,8 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
 
     recorded = exposure.record(app.id, doc, reported)
     assert recorded.classification == expected
-    # both positive tiers file a finding the summary can count without a doc parse:
-    # affected is confirmed, likely_affected probable (the four-bucket ruling)
-    filed = int(expected in ("affected", "likely_affected"))
+    # the filing rule (CVSS D8): every verdict but an elimination files a finding
+    filed = int(FILING_RULE[ImpactClassification(expected)] is not None)
     assert record_counts(engine) == before | {
         "assessments": before["assessments"] + 1,
         "artifacts": before["artifacts"] + 1,
@@ -776,9 +776,8 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
         assert json.loads(payload)["repos"][0]["evidence"] == evidence.model_dump(
             mode="json", exclude_none=True
         )
-        if expected in ("affected", "likely_affected"):
-            # both positive tiers file their finding (confirmed | probable), so the
-            # summary counts them without parsing a doc
+        if FILING_RULE[ImpactClassification(expected)] is not None:
+            # every verdict but an elimination files its finding (confirmed | probable)
             assert recorded.finding_id is not None
             finding = uow.findings.get(recorded.finding_id)
             assert (finding.advisory_id, finding.kind) == (found, None)
@@ -1447,9 +1446,9 @@ def test_shared_alias_preparation_keeps_ecosystem_version_fix_scope_and_record_i
     )
     assert documents[Ecosystem.NPM, "2.3.0"].repos[0].classification == "version_not_in_range"
     before = record_counts(engine)
-    for document in documents.values():
-        saved = exposure.record(ref.id, document, provenance())
-        assert exposure.record(ref.id, document, provenance()) == saved
+    items = list(by_version.values())
+    saved = exposure.record_scope(ref.id, items, [documents[key] for key in by_version])
+    assert exposure.record_scope(ref.id, items, [documents[key] for key in by_version]) == saved
     after = record_counts(engine)
     assert after["assessments"] == before["assessments"] + 3
     assert after["artifacts"] == before["artifacts"] + 3

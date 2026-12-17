@@ -6,10 +6,13 @@ from collections.abc import Sequence
 from decimal import Decimal
 
 from traust_core.v1.models.cvss import (
+    AuthorityCvss,
     CvssScore,
     CvssSource,
+    CvssStatement,
     CvssVersion,
     EffectiveCvss,
+    SelectedCvss,
     distinct,
     score_of,
     severity_of,
@@ -55,6 +58,18 @@ def selection(
         stated = canonical_decimal(score)
         scanner = score_of(CvssSource.SCANNER, vector, document=document, stated=stated)
     return effective([*authority, *([scanner] if scanner is not None else [])])
+
+
+def authority_cvss(picked: EffectiveCvss) -> AuthorityCvss:
+    """`picked` as a view shows it: the authorities' statements (never the scanner's), the
+    chosen one and the conflict between them."""
+    stated = [s for s in picked.scores if s.source is not CvssSource.SCANNER]
+    chosen = picked.chosen
+    return AuthorityCvss(
+        authority_scores=tuple(CvssStatement.of(s) for s in stated),
+        selected=None if chosen is None else SelectedCvss(**CvssStatement.of(chosen).model_dump()),
+        conflict=conflicting(stated),
+    )
 
 
 def conflicting(scores: Sequence[CvssScore]) -> bool:

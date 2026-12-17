@@ -471,18 +471,20 @@ def test_a_channel_error_in_the_control_surface_is_a_config_error(
         context.apply_db_upgrades()
 
 
-def test_every_registered_analyzer_runs_and_the_impact_section_is_ignored(
+def test_every_registered_analyzer_runs_and_an_impact_section_is_refused(
     tmp_path: Path,
 ) -> None:
-    # which tools exist is the project's choice: a config naming any (or none) still loads,
-    # and the context builds the whole arsenal, readiness deciding what runs
-    config = Config.from_file(
-        _write(tmp_path, f"home: {tmp_path / 'home'}\nimpact:\n  analyzers: [govulncheq]\n")
-    )
+    # which tools exist is the project's choice: the context builds the whole arsenal,
+    # readiness deciding what runs, and traust.yaml no longer names them (contracts dropped
+    # the impact section, so a config still carrying one is refused, never half-read)
     from traust_core.v1.providers.analysis import IMPACT_ARSENAL
 
-    built = Context(config)._impact_analyzers()
-    assert {a.name for a in built} == IMPACT_ARSENAL
+    config = Config.from_file(_write(tmp_path, f"home: {tmp_path / 'home'}\n"))
+    assert {a.name for a in Context(config)._impact_analyzers()} == IMPACT_ARSENAL
+    with pytest.raises(ConfigError, match="the schema does not allow"):
+        Config.from_file(
+            _write(tmp_path, f"home: {tmp_path / 'home'}\nimpact:\n  analyzers: [govulncheck]\n")
+        )
 
 
 def test_the_arsenal_names_are_the_analyzers_context_builds() -> None:
@@ -610,7 +612,7 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
         "0011_finding_package",
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_assessment_advisory",
+        "0014_assessment_impact",
     ]
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
@@ -634,7 +636,7 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
         "0011_finding_package",
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_assessment_advisory",
+        "0014_assessment_impact",
     ]
     assert pending[0].destructive  # the reason is visible before the apply refuses
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
@@ -684,7 +686,7 @@ def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_t
         "0011_finding_package",
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_assessment_advisory",
+        "0014_assessment_impact",
     ]
 
 
@@ -792,7 +794,7 @@ def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_00
     assert [u.name for u in remainder] == [
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
-        "0014_assessment_advisory",
+        "0014_assessment_impact",
     ]
     reopened = Context(Config(home=tmp_path)).database  # opening is the consent
     with reopened.connect() as connection:
