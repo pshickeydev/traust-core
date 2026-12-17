@@ -61,7 +61,8 @@ def services(engine: Engine, tmp_path: Path) -> Any:
 @pytest.fixture
 def ref(engine: Engine) -> UUID:
     with SqlTraustUnitOfWork(engine) as uow:
-        saved = Seed(uow).repository_ref()
+        seed = Seed(uow)
+        saved = seed.repository_ref(seed.repository(url=BODY["metadata"]["repository"]))
         uow.commit()
     assert saved.id is not None
     return saved.id

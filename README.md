@@ -10,7 +10,7 @@ All modules live under `traust_core.v1` (see [Versioning](#versioning)).
 | **Errors** | `errors` | the exception hierarchy every layer raises (`ValidationError`, `NotFoundError`, …) | ad hoc exceptions |
 | **Models** | `models` | one model per contract table, grouped by section — `inventory`, `dependencies`, `assessment`, `findings`, `operations`, `ledger` (fields = columns) — next to that section's service types; `base` (`Model` strict, `Dto` tolerant, `Entity` with a database-generated UUIDv4 id, `AppendOnly` for tables that are never updated), `values` (`HttpsRepoUrl`, `GitSha`, `CveId`, `ImageReference` (an image pinned by digest), `to_rfc3339` / `TimestampError`: the contracts' one RFC 3339 rule), `integrity` | dicts passed between scripts |
 | **Validation rules** | `models.validation` | `ValidationScope.permits(action, target, as_of=…)`, `ValidationPlan.requires_approval()`, `ValidationAttempt.soundness()` — pure scope, approval and refutation rules | duplicated harness scope and soundness rules |
-| **CVSS sources** | `models.cvss`, `services.findings.cvss`, `models.feed_documents`, `services.exposure` | the per-source documents kept daily (`exposure.refresh_documents`: one manifest snapshot per source, a failed fetch keeping the last document; `exposure.stored_document` reads one back, digest-checked); `exposure.advisory_names` is the batched door every advisory join goes through (canonical name plus aliases, CVEs split out), and `exposure.refresh_advisory_documents` keeps every linked advisory's documents, then ranks their scores into the daily `advisory-cvss` build that every finding view reads (`exposure.AdvisoryCvssReader`); each advisory source's CVSS from its stored document (`cve_list_scores`, `nvd_scores`, `osv_scores`, `rh_cve_scores`, `csaf_scores`, `scanner_score`; `score_of` refuses a malformed vector, a version that disagrees with it, a score outside 0–10 or one its vector doesn't compute; FIRST's 3.x and 4.0 formulas through the `cvss` library), and the one a finding shows: `effective(scores)` ranks NIST > GitHub-reviewed GHSA > CNA > ADP > vendor > scanner, takes a source's 3.1 before its 3.0, and a 4.0 score only when no source has a 3.x one (the highest-ranked 4.0 shown alongside) | `AdvisoryRecord.cvss_score`, which reads only one feed's 3.x vectors |
+| **CVSS sources** | `models.cvss`, `services.findings.cvss`, `models.feed_documents`, `services.exposure` | the per-source documents kept daily (`exposure.refresh_documents`: one manifest snapshot per source, a failed fetch keeping the last document; `exposure.stored_document` reads one back, digest-checked); `exposure.advisory_names` is the batched door every advisory join goes through (canonical name plus aliases, CVEs split out), and `exposure.refresh_advisory_documents` keeps every linked advisory's documents, then ranks their scores into the daily `advisory-cvss` build that every finding view reads (`exposure.AdvisoryCvssReader`); each advisory source's CVSS from its stored document (`cve_list_scores`, `nvd_scores`, `osv_scores`, `rh_cve_scores`, `csaf_scores`, `scanner_score`; `score_of` refuses a malformed vector, a version that disagrees with it, a score outside 0–10 or one its vector doesn't compute; FIRST's 3.x and 4.0 formulas through the `cvss` library), and the one a finding shows: `effective(scores, package)` takes a vendor's score scoped to a product that is the finding's own package first (the highest when several match), else ranks NIST > GitHub-reviewed GHSA > CNA > ADP > vendor > scanner among the statements scoped to no product, takes a source's 3.1 before its 3.0, and a 4.0 score only when no source has a 3.x one (the highest-ranked eligible 4.0 shown alongside) | `AdvisoryRecord.cvss_score`, which reads only one feed's 3.x vectors |
 | **Validation recording** | `services.validation`, `models.validation` | `record_order(doc, provenance, bindings, run_order_id, principal, lease_generation=…)` binds machine reports to a live order lease; trusted-local `record(doc, provenance, bindings)` and `evidence(artifact_id)` retain their existing semantics | re-running probes, interpreting source labels as database IDs |
 | **Artifacts** | `models.artifacts` | the `ArtifactDocument` base + `SchemaView` (fields from the installed schema, `doc.findings[0].verdict`, unknown names raise) and the named documents (`TriageArtifact`, `SecurityAuditArtifact`, …, `Verdict`, `Severity`) | `json.load` + `.get("key")` |
 | **Artifact publishing** | `services.artifact_publishing` | `ctx.artifact_publisher(specs).publish(name, raw)` or `.publish_artifact(artifact)`: exact gate → content-addressed objects → an artifact UUID on SQLite and Postgres; `get(artifact_id)` verifies the persisted digest; `list_for_assessment(id, kind=…)` reads metadata | writing `analysis-results` files by hand or optional indexing |
@@ -34,7 +34,7 @@ All modules live under `traust_core.v1` (see [Versioning](#versioning)).
 | **Verification records** | `rest.remediation` | `POST /v1/verification-records`: exact UTF-8 report text, native `Provenance`, and `run_order_id` → `VerificationService.record_order` → native `Verification`; a verified machine must own a live lease for the report repository and a server-allowed verification asset | event envelopes, caller-supplied actor/signer, human countersigns |
 | **Remediation records** | `rest.remediation`, `services.remediation` | `POST /v1/remediation-records`: exact report bytes, provenance and a live `remediate_finding` lease; the order's named work item scopes recording and replay | accepting a different attempt or a triage lease as remediation authority |
 | **Validation report REST** | `rest.validation` | `POST /v1/validation-records` → `services.validation.record_order`; live leased `run_order_id`, exact report text, `Provenance`, native `ValidationRecordInput` bindings → `ValidationRecordResult` | source-label lookups, route-owned authorization or verdict rules, human decision commands |
-| **Reporting** | `services.reporting`, `providers.report_files` | `ctx.reporting` (the same instance as `ctx.services().reporting`; it never opens the record store, so file-only callers use it) over a report document the caller holds, nothing stored: `validate(payload, XArtifact)` → contract `Issue`s; `validate_reports(path, strict=, schema=)` → a `ReportValidation` (errors, warnings) per report file at `path` (a directory sweeps its .json files; the schema comes from each file name unless a contract schema is named): the contract schema, then the family's content checks (`services.reporting.checks`: counts against findings, canonical ids, `metadata.repository` (a container audit's image pinned by digest, any other audit's repository URL), dispositions, review surfaces, OWASP threat ratings; for reports and vuln-findings dated from `checks.SEVERITY_EVIDENCE_SINCE`, `check_severity_evidence`: each severity is `severity_of` its own vector, an `advisory_backed` finding carries `dependency`, a classification has its `impact_artifact`, a filed `version_not_in_range` / `not_imported` match carries `dependency.gap`, and `metadata.additional.precision_gates` is present; for audits dated from `checks.CANONICAL_WRITE_SINCE`, `check_canonical_write`: what the record door refuses, a finding no location anchors (`identity.require_anchor`, intake's rule) and a legacy effort label (the contract's `effort`)) and, with `strict`, the audit-report warnings; `check(doc)` runs the same checks on a report Core is about to record; `lint(doc, files=None)` runs every core `Lint` registered for the type; `render(doc, RenderFormat.MARKDOWN \| HTML)` (triage in both; security reports and threat models as Markdown: `services.reporting.report_markdown`, `services.reporting.threat_model`); `lint_threat_models(paths, strict=)` lints THREAT_MODEL.md prose (`threat_model.lint_threat_model`, OWASP cells via `services.reporting.threat_rating`; ATT&CK and ATLAS ids against the registered catalogs, which the pack always pins; without them the door raises naming the register doors); `lost_sections(existing, rendered)` (the render guard); `sarif_reports(root)` is the SARIF sweep's report selection; `sarif(doc)` for report and cloud-config audits (`SarifExport.report`, `locations.sarif_tool_uri` as `informationUri`). `ctx.services().redaction.redact(payload)` scrubs secrets (`RedactionPolicy`; `scan(text)` finds them without redacting) | `traust_engine.reporting` (`validate`, `lint`, `render`, `sarif`), `_util/redact.py` |
+| **Reporting** | `services.reporting`, `providers.report_files` | `ctx.reporting` (the same instance as `ctx.services().reporting`; it never opens the record store, so file-only callers use it) over a report document the caller holds, nothing stored: `validate(payload, XArtifact)` → contract `Issue`s; `validate_reports(path, strict=, schema=)` → a `ReportValidation` (errors, warnings) per report file at `path` (a directory sweeps its .json files; the schema comes from each file name unless a contract schema is named): the contract schema, then the family's content checks (`services.reporting.checks`: counts against findings, canonical ids, `metadata.repository` (a container audit's image pinned by digest, any other audit's repository URL), dispositions, review surfaces, OWASP threat ratings; for reports and vuln-findings dated from `checks.SEVERITY_EVIDENCE_SINCE`, `check_severity_evidence`: each severity is `severity_of` its own vector, an `advisory_backed` finding carries `dependency`, a classification has its `impact_artifact`, a filed `version_not_in_range` / `not_imported` match carries `dependency.gap`, and `metadata.additional.precision_gates` is present; for audits dated from `checks.CANONICAL_WRITE_SINCE`, `check_canonical_write`: what the record door refuses, a finding no location anchors (`identity.require_anchor`, intake's rule) and a legacy effort label (the contract's `effort`), and from `checks.HARNESS_VERSION_SINCE` (the score check's date, `SEVERITY_EVIDENCE_SINCE`) a missing or malformed `metadata.additional.harness_version`, which the version-gated checks read) and, with `strict`, the audit-report warnings; `check(doc)` runs the same checks on a report Core is about to record; `lint(doc, files=None)` runs every core `Lint` registered for the type; `render(doc, RenderFormat.MARKDOWN \| HTML)` (triage in both; security reports and threat models as Markdown: `services.reporting.report_markdown`, `services.reporting.threat_model`); `lint_threat_models(paths, strict=)` lints THREAT_MODEL.md prose (`threat_model.lint_threat_model`, OWASP cells via `services.reporting.threat_rating`; ATT&CK and ATLAS ids against the registered catalogs, which the pack always pins; without them the door raises naming the register doors); `lost_sections(existing, rendered)` (the render guard); `sarif_reports(root)` is the SARIF sweep's report selection; `sarif(doc)` for report and cloud-config audits (`SarifExport.report`, `locations.sarif_tool_uri` as `informationUri`). `ctx.services().redaction.redact(payload)` scrubs secrets (`RedactionPolicy`; `scan(text)` finds them without redacting) | `traust_engine.reporting` (`validate`, `lint`, `render`, `sarif`), `_util/redact.py` |
 | **Rendering** | `rendering` | `Report` → `MarkdownRenderer` → `publish()`; `markdown_table()`; `markdown_text()` escapes a structured cell as plain text (no HTML, links or inline formatting) | 18 copies of `render_md` |
 | **Detection-quality and compliance renderers** | `rendering.benchmark`, `rendering.compliance`, `rendering.compliance_precision` | `benchmark_markdown(run)` (scoring a runs dir; recorded scorecards are the `benchmark-scorecards` view) and `compliance_precision_markdown(calibration)` render typed results with untrusted cells escaped; `rendering.compliance.assessment_report(document)` → `ComplianceService.render_assessment(document)` Markdown bytes | consumer-owned report renderers |
 | **Compliance field precision** | `models.insight`, `services.insight` | `insight.publish(ViewName.COMPLIANCE_PRECISION, ViewFilter(framework=…, precision_gate=…))`: native calibration under `calibration`, with shared Markdown/HTML and a packaged view schema | standalone Markdown helpers or consumer-owned precision calculations |
@@ -391,8 +391,37 @@ The remaining correctness changes are:
 
 An advisory-backed finding (a dependency, image or SBOM finding tied to a CVE or GHSA) can be
 scored by several sources. `models.cvss` reads each source's scores from its stored document,
-and `services.findings.cvss.effective` picks the one the finding shows. The first source in this
-order with a usable CVSS 3.x score wins:
+and `services.findings.cvss.effective` picks the one the finding shows (`reason: precedence`
+either way):
+
+1. **A vendor's own score for its own product (D2).** A vendor's CSAF VEX score is scoped to the
+   products it lists (`CvssScore.product_scope`: the scored product ids and every product their
+   relationships reach, each with its purl, CPE and relationship). It applies when a scored
+   product, or what it is a component of through `product_reference` (never the platform end),
+   has a package URL naming the package URL identity the finding is filed against (D33,
+   `FindingPackage`, from `finding.package_id` and `finding.distribution`): a purl type of the
+   finding's ecosystem, its canonical name (any namespace that is part of it included) and, for
+   a distribution package (rpm, deb, apk), its distribution as the namespace; a distro finding
+   with no distribution matches nothing. Qualifiers (an architecture, a distro release, a
+   classifier) are never matched. Names compare
+   casefolded only for case-insensitive purl types (`github`, `githubactions`, `npm`, `pypi`,
+   `oci`, `apk`, `nuget`); a Maven artifact keeps its case (`Purl.names`, the one comparison
+   intake uses too). Unversioned purls match. A scope indexes its packages, and which products
+   are made of which, once (`CvssProductScope.packages`, `scored_of`): a lookup walks up from
+   the products naming the package, and the index lives and goes with the stored build. With several matches, the highest matching vendor score, 3.x before 4.0. A CPE
+   names a platform and never matches a package; choosing among matches by the finding's
+   platform waits for Core to record one (`NEED(cvss-platform)`).
+2. **Otherwise the normal order,** among the statements scoped to no product: the first source
+   in this order with a usable CVSS 3.x score wins. A score scoped only to other products is kept
+   (`EffectiveCvss.scores`) but never selected; `EffectiveCvss.eligible` holds the statements
+   that could be.
+
+A finding's view shows a vendor score's scope narrowed to what bears on it (traust-contracts#214,
+`CvssMatchedScope`): the scored products that matched its package (`matched`), every product
+they name, and how many products the score covers (`scored_count`). A score that matched nothing
+carries its count alone. The whole scope stays in the stored `advisory-cvss` build; a reader that
+re-selects (the container findings view) reads that build (`FindingService.authority`), never a
+view's statements.
 
 | Rank | Source (`CvssSource`) | Read from (`models.cvss`) | How it is recognised |
 |---|---|---|---|
@@ -400,7 +429,7 @@ order with a usable CVSS 3.x score wins:
 | 2 | GitHub (`ghsa`) | OSV record (`osv_scores`) | a `GHSA-` record with `github_reviewed: true`; OSV's copy of a CVE record ranks nowhere (it can drop the CNA's scores) |
 | 3 | CNA (`cna`) | the CVE List record from cve.org (`cve_list_scores`); NVD's copy as a backup | the record's `cna` container, named by its `shortName`; an NVD `Secondary` metric from the record's own `sourceIdentifier` |
 | 4 | ADP (`adp`), e.g. CISA Vulnrichment, Red Hat's SADP | the CVE List record; NVD's copy as a backup | each `adp` container, by name; any other NVD `Secondary` metric (one from `nvd@nist.gov` ranks nowhere) |
-| 5 | A vendor (`vendor`), named by `publisher` (name and namespace, as CSAF's `document.publisher` names one), which the vendor's feed declares in `feeds.yaml`; an `advisory-cvss` build stored before the rename reads its `red-hat` statements as `vendor` with that publisher (none declared: left out, its documents listed unreadable) | a vendor's CVE-wide record (`rh_cve_scores`), then CSAF VEX (`csaf_scores`) | `cvss3`; `vulnerabilities[].scores[].cvss_v3` |
+| 5 | A vendor (`vendor`), named by `publisher` (name and namespace, as CSAF's `document.publisher` names one); an `advisory-cvss` build stored before the rename reads its `red-hat` statements as `vendor` with the publisher their feed declares (none declared: left out, its documents listed unreadable) | a vendor's CVE-wide record (`rh_cve_scores`, named by the publisher its feed declares in `feeds.yaml`), and CSAF VEX documents (`csaf_scores`, the `vex` feed, named by their own `document.publisher` and scoped to their products) | `cvss3`; `vulnerabilities[].scores[].cvss_v3` with `scores[].products` resolved through `product_tree` |
 | 6 | Scanner (`scanner`) | the occurrence (`scanner_score`) | the vector the scanner reported |
 
 - **Version.** Within the winning source, its CVSS 3.1 score, else its 3.0 score. Any source's
@@ -408,6 +437,38 @@ order with a usable CVSS 3.x score wins:
   taken in the same source order. The highest-ranked 4.0 score is also shown alongside
   (`EffectiveCvss.v4`). CVSS 2 is not read.
 - **Ties.** Two scores from the same source and version: the higher one.
+- **Conflict.** `conflicting` compares the eligible statements only, and tells vendors apart by
+  their publisher's namespace: one vendor's two scores for two products are no conflict.
+- **CSAF documents.** `csaf_scores` reads CSAF 2.0 `scores` (3.x) and CSAF 2.1 `metrics`
+  (3.x and 4.0), 2.0 `purl` and 2.1 `purls`, 2.0 `relationships` and 2.1 `product_paths`. A
+  product's `purls` are alternatives, each matched (`CvssScopedProduct.alternatives`; a view
+  shows the one a finding matched, else the first); CSAF lets them differ only in qualifiers,
+  so a product listing another package, distribution, version or subpath beside its own makes
+  the document unreadable. A path is shown by its first step, its
+  component the beginning product; its later nodes are kept in the build (`path`), never
+  matched, and left out of a view, whose products are exactly what its relationships reach.
+  Repeated definitions listing the same `purls` keep each one. A 2.1 metric is the vendor's
+  when it names no `source`, or one of the document's `self` references, the publisher's
+  namespace, or a URL under it (same scheme and host, the namespace's path segments a prefix;
+  a dot segment, plain or encoded, is never under it); another party's is quoted and left out,
+  logged by count. Every `self` reference is checked before any metric is attributed, each URL
+as the contract checks a publisher's namespace (RFC 3986). A score listing no
+  product, a malformed publisher (its namespace must be an absolute URI), metric source or
+  `self` reference, a malformed relationship, an undefined reference, a cycle, or an in-scope
+  purl or CPE outside the contract's patterns makes the document unreadable; refusals name the
+  CVE asked for, never the document's own strings. Every definition of an id (CSAF forbids
+  two, vendor documents have them) is checked before they are merged, and several name one
+  package only when one of their purls is covered by every other (the least qualified,
+  versions dropped); purls no one covers, such as two architectures, name none, so the product
+  never matches rather than matching wider. Each product is resolved once.
+- **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
+  `red-hat` source as `vendor`, named by the publisher its document source declares; with none
+  declared it is left out and the build reads stale (`unreadable`) until the next rebuild. Data
+  channel `0006` restamps every finding's current answer under the vendor selection.
+- **A challenge with no Base.** When no eligible published Base remains (nothing selected and no
+  vector of the report's own), an Environmental challenge stays recorded with status
+  `awaiting_base`, not applied; when a Base returns it is re-applied on it (D18) and its
+  direction checked again (D17).
 - **Trust.** `score_of` refuses rather than guesses. It refuses:
   - a key or value outside FIRST's CVSS 3.0/3.1 or 4.0 metric tables, or a missing base metric;
   - a 4.0 vector whose metrics are out of the spec's order;
@@ -424,7 +485,8 @@ order with a usable CVSS 3.x score wins:
   `ValidationError`, never a silently missing score.
 - **Provenance.** Every statement is kept, once each (`EffectiveCvss.scores`, in ranking order):
   source, version, vector, score, the document it came from (`cve-list:CVE-…`, `nvd:CVE-…`,
-  `osv:GHSA-…`, `rh-cve:CVE-…`, `csaf:…`) and who scored it, so a reader sees what every
+  `osv:GHSA-…`, `rh-cve:CVE-…`, `csaf:…`), who scored it, a vendor's `publisher` and the
+  `product_scope` a CSAF score is for, so a reader sees what every
   source said. A CNA or ADP score that both the CVE List and NVD carry appears once per
   document; ranking is unaffected, since both are the same source.
 - **Unscored.** No usable 3.x or 4.0 score anywhere is `None`, never 0.
@@ -496,7 +558,8 @@ scores without a rescan.
 
 `exposure.refresh_documents(source, identifiers, run_order_id)` keeps
 a registered source's document for each identifier: `cve-list` (CVE Services API), `nvd`, `ghsa`
-(OSV's record by GHSA id) and `rh-cve` (the per-CVE Security Data record). One refresh is one
+(OSV's record by GHSA id), `rh-cve` (a vendor's per-CVE record) and `vex` (a vendor's CSAF VEX
+document per CVE; one stating other CVEs too is read for the one asked). One refresh is one
 manifest (`models.feed_documents.FeedDocumentManifest`: each identifier's sha256 and fetch time)
 recorded as a `feed` artifact plus a `feed_snapshot` named `<source>-documents`; the documents sit
 in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per distinct document.
@@ -508,7 +571,14 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
   refresh is the same manifest, so it is one artifact however many days it is confirmed.
 - **A failed fetch keeps the last document.** Its entry carries over from the previous manifest
   (`DocumentRefresh.carried`) while the store still holds it; a failed identifier with nothing to
-  carry has no entry. Every failure is logged and reported in `DocumentRefresh.failed`.
+  carry has no entry. Every failure is logged and reported in `DocumentRefresh.failed`. A `vex`
+  document the last manifest held and the source now answers 404 for is withdrawn, never
+  carried: it drops out (`DocumentRefresh.withdrawn`, logged once its manifest is recorded).
+  That needs another document the source served in the same refresh to be one the build reads
+  whole (it states its own record, and every score parses and is the one its vector computes;
+  read only when a held document is gone);
+  otherwise the 404s may be a fault, and are failures that keep the last documents. A 404 for
+  a document never held is a failure, never a withdrawal.
 - **An outage writes nothing.** When no document was fetched at all, the refresh raises
   `ServiceError` and the last snapshot stays the latest. An unreadable last manifest stops the
   refresh too: carrying forward needs it, so a person acts.
@@ -1079,7 +1149,15 @@ written, and warnings never refuse. Every secure-code recording runs them (`reco
 kind `secure_code` too), and so does every `container` and `rpm` recording through `record`, so
 Core is the one validator. A container audit's `metadata.repository` is its image pinned by
 digest (`ImageReference`, the container profile); every other audit's, an RPM audit's dist-git
-URL included, is its repository URL. The checks read the profile, so a checked kind's report
+URL included, is its repository URL; a new secure-code write whose https `metadata.repository`
+names a repository other than the one it records on (`names_other_repository`: `HttpsRepoUrl`
+identity with path case folded as on the forges, so `.git`, a trailing slash, host and path case
+fold; a value that does not parse, a port or a control character names another; a repository
+recorded under a URL that is not https has nothing to compare) is refused (422); a replay of a
+recorded report is never re-checked. A leased recording whose `metadata.target` differs from the order's
+server-resolved target (a component order without one, a whole-repository order with one) is the
+report's content, so it is refused as a payload (422, `ValidationError`); the wrong lease holder,
+asset or repository scope stays an authorization refusal (403). The checks read the profile, so a checked kind's report
 must state the one its skill writes (`REPORT_PROFILES`: `container` for a container assessment,
 `rpm` for an RPM one; `code` or none for secure-code). An RPM audit records no PEACH review:
 from harness 0.15.0 the checks require `peach_isolation_review` of code and container audits

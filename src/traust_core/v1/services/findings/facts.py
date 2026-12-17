@@ -9,8 +9,9 @@ from uuid import UUID
 
 from traust_core.v1.models.assessment import Assessment
 from traust_core.v1.models.common import RecordBudget
-from traust_core.v1.models.cvss import CvssScore
+from traust_core.v1.models.cvss import CvssScore, FindingPackage
 from traust_core.v1.models.findings import (
+    CensusFinding,
     Decision,
     DecisionDivergence,
     Disposition,
@@ -31,6 +32,29 @@ if TYPE_CHECKING:
     from traust_core.v1.services.exposure import AdvisoryCvssReader
 
 
+def finding_packages(
+    uow: TraustUnitOfWork, cvss: AdvisoryCvssReader | None, findings: Sequence[Finding]
+) -> dict[UUID, FindingPackage]:
+    """The package each finding is filed against, by finding id, which a vendor's scope in
+    `cvss`'s build matches; a finding filed against none, or read with no build, is absent."""
+    if cvss is None:
+        return {}
+    return cvss.packages.filed(
+        uow, {f.id: (f.package_id, f.distribution) for f in findings if f.id and f.package_id}
+    )
+
+
+def census_packages(
+    uow: TraustUnitOfWork, cvss: AdvisoryCvssReader | None, findings: Sequence[CensusFinding]
+) -> dict[UUID, FindingPackage]:
+    """Each advisory finding's package, from its census columns, with one read for the batch."""
+    if cvss is None:
+        return {}
+    return cvss.packages.filed(
+        uow, {row[0]: (row[6], row[7]) for row in findings if row[5] is not None and row[6]}
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class FindingFacts:
     """What a set of findings' views fold from, loaded with one query per table."""
@@ -48,6 +72,8 @@ class FindingFacts:
     authority: Mapping[UUID, Sequence[CvssScore]] = field(default_factory=dict)
     # what re-applications (D18) dropped, each prior value read from the admitting vector
     dropped: Mapping[UUID, Sequence[DroppedMetric]] = field(default_factory=dict)
+    # the package each advisory finding is filed against, which a vendor's scope matches (D2)
+    packages: Mapping[UUID, FindingPackage] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -148,6 +174,9 @@ class FindingFacts:
                 else {}
             ),
             dropped=dropped,
+            packages=finding_packages(
+                uow, cvss, [f for f in findings if f.advisory_id is not None]
+            ),
         )
 
     def dropped_metrics(self, disposition: Disposition | None) -> Sequence[DroppedMetric]:

@@ -267,7 +267,7 @@ def test_mismatched_purl_and_module_path_cannot_obtain_a_lease_or_queue(
     assert manifest_target["verification"]["strategy"] == "shared_release"
     assert manifest_target["verification"]["manifest_paths"] == ["pom.xml", "spring-beans/pom.xml"]
 
-    # 4c. Tampering verification.strategy (reconstructed/altered target) is refused (403).
+    # 4c. Tampering verification.strategy (reconstructed/altered target) is refused (422).
     tampered_doc = json.loads(
         _report_json(
             spring.repo_url,
@@ -294,9 +294,9 @@ def test_mismatched_purl_and_module_path_cannot_obtain_a_lease_or_queue(
             "payload": json.dumps(tampered_doc),
         },
     )
-    assert tampered.status_code == 403, tampered.text
+    assert tampered.status_code == 422, tampered.text
 
-    # 5. Sibling-B report at the same (repo, SHA) is refused on sibling-A's lease (403).
+    # 5. Sibling-B report at the same (repo, SHA) is refused on sibling-A's lease (422).
     swapped = client.post(
         "/v1/assessment-records",
         headers=_auth(runner_tok),
@@ -319,7 +319,7 @@ def test_mismatched_purl_and_module_path_cannot_obtain_a_lease_or_queue(
             ),
         },
     )
-    assert swapped.status_code == 403, swapped.text
+    assert swapped.status_code == 422, swapped.text
 
     # 6. Matching sibling-A report succeeds and stamps target_purl.
     ok = client.post(
@@ -877,3 +877,79 @@ def test_a_takeover_naming_another_release_tag_is_refused_not_leased(
     same = start(spring.tag)
     assert same.status_code == 200, same.text
     assert same.json()["id"] == str(planned.id)
+
+
+def test_a_refused_report_is_a_422_the_runner_closes_failed_and_a_stranger_gets_403(
+    engine: Engine, tmp_path: Path
+) -> None:
+    context, client, spring, repo_id, ref_id, runner_tok, _ = _setup(engine, tmp_path)
+    stranger_tok = context.local_issuer.mint("runner-8", machine=True).token.get_secret_value()
+    purl = "pkg:maven/org.springframework/spring-beans@7.1.0"
+
+    def start(**target: str) -> dict[str, Any]:
+        started = client.post(
+            "/v1/orders/start",
+            headers=_auth(runner_tok),
+            json={
+                "order": {"asset": "sci_scan", "priority": 1, "repository_id": repo_id, **target},
+                "lease_seconds": 300,
+            },
+        )
+        assert started.status_code == 200, started.text
+        return started.json()
+
+    def record(order: dict[str, Any], doc: dict[str, Any], token: str = runner_tok) -> Any:
+        return client.post(
+            "/v1/assessment-records",
+            headers=_auth(token),
+            json={
+                "run_order_id": order["id"],
+                "lease_generation": order["lease_generation"],
+                "repository_ref_id": ref_id,
+                "assessor_version": "1.0.0",
+                "provenance": {
+                    "run_id": order["id"],
+                    "source": "vuln_scan_report",
+                    "occurred_at": T0.isoformat(),
+                },
+                "payload": json.dumps(doc),
+            },
+        )
+
+    def report() -> dict[str, Any]:
+        return json.loads(
+            _report_json(spring.repo_url, spring.commit, purl, "spring-beans", "Beans Audit")
+        )
+
+    component = start(target_purl=purl, target_sha=spring.commit)
+    assert record(component, report(), stranger_tok).status_code == 403
+    altered = report()
+    altered["metadata"]["target"]["module_path"] = "spring-context"
+    refused = record(component, altered)
+    assert refused.status_code == 422, refused.text
+    assert "does not match leased order target" in refused.text
+    listed = client.get(f"/v1/orders/{component['id']}/assessments", headers=_auth(runner_tok))
+    assert listed.json() == []
+    closed = client.post(
+        f"/v1/orders/{component['id']}/complete",
+        headers=_auth(runner_tok),
+        json={
+            "lease_generation": component["lease_generation"],
+            "result": {"outcome": "failed", "reason": "session-output-invalid"},
+        },
+    )
+    assert closed.status_code == 200, closed.text
+    assert (closed.json()["state"], closed.json()["reason"]) == ("failed", "session-output-invalid")
+
+    whole = start()
+    other_repository = report()
+    del other_repository["metadata"]["target"]
+    other_repository["metadata"]["repository"] = "https://github.com/example/other"
+    refused = record(whole, other_repository)
+    assert refused.status_code == 422, refused.text
+    assert "metadata.repository does not name" in refused.text
+    stated_with_suffix = report()
+    del stated_with_suffix["metadata"]["target"]
+    stated_with_suffix["metadata"]["repository"] = f"{spring.repo_url}.git"
+    recorded = record(whole, stated_with_suffix)
+    assert recorded.status_code == 200, recorded.text

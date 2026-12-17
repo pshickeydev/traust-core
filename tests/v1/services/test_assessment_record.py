@@ -62,6 +62,7 @@ from traust_core.v1.services.artifact_publishing import AssessmentLog, PublishSp
 from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.ledger import LedgerConfig
 from traust_core.v1.services.reporting import ReportingService, ReportValidation
+from traust_core.v1.services.reporting.checks import HARNESS_VERSION_SINCE
 
 FIXTURES = Path(__file__).parents[2] / "fixtures"
 WHEN = datetime(2026, 10, 23, 9, tzinfo=UTC)
@@ -217,8 +218,10 @@ def ledger_writer(context: Context) -> Context:
 def ref(engine: Engine) -> UUID:
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
-        # Onboarded (a default line), so the subject gate admits orders for the repository.
-        saved = seed.repository_ref(seed.repository(), is_default=True)
+        # Onboarded (a default line), so the subject gate admits orders for the repository;
+        # the repository the fixture report names.
+        repository = seed.repository(url=REPOSITORIES[AssessmentKind.SECURE_CODE_CANONICAL])
+        saved = seed.repository_ref(repository, is_default=True)
         uow.commit()
     assert saved.id is not None
     return saved.id
@@ -563,8 +566,16 @@ def test_a_report_published_with_uppercase_priorities_is_recorded_as_published(
     assert held_roadmap_priorities(context, saved) == ["P3"]
 
 
-def authored_report() -> SecurityAuditArtifact:
+def stated_repository(context: Context, ref: UUID) -> str:
+    """The URL a report recorded on `ref` names in `metadata.repository`."""
+    return context.services().portfolio.inventory.resolve(ref)[1].url
+
+
+def authored_report(
+    repository: str = REPOSITORIES[AssessmentKind.SECURE_CODE_CANONICAL],
+) -> SecurityAuditArtifact:
     body = json.loads(fixture("reporting/widget-report.json"))
+    body["metadata"]["repository"] = repository
     body["remediation_roadmap"] = [
         {**item, "priority": "p3", "effort": None} for item in body["remediation_roadmap"]
     ]
@@ -800,6 +811,21 @@ def test_a_secure_code_report_failing_the_report_checks_records_nothing(
         assert uow.assessments.list_for_ref(ref) == []
         assert uow.artifacts.find(None, sha256_hex(doc.payload)) is None
     assert tuple(context.object_store.list()) == ()
+
+
+@pytest.mark.parametrize("kind", sorted(REPORT_PROFILES))
+def test_a_new_audit_without_a_harness_version_records_nothing(
+    context: Context, ref: UUID, kind: AssessmentKind
+) -> None:
+    body = json.loads(profiled(authored_report(), kind).payload)
+    body["metadata"]["date"] = HARNESS_VERSION_SINCE
+    del body["metadata"]["additional"]["harness_version"]
+    doc = SecurityAuditArtifact.from_document(body)
+    with pytest.raises(ValidationError, match=r"metadata\.additional\.harness_version None"):
+        record(context, doc, ref, kind)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.assessments.list_for_ref(ref) == []
+        assert uow.artifacts.find(None, sha256_hex(doc.payload)) is None
 
 
 def test_a_clean_secure_code_report_records(context: Context, ref: UUID) -> None:

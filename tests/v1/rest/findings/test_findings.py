@@ -333,6 +333,7 @@ def test_a_finding_recorded_from_a_report_carries_its_prose(
         ref = seed.repository_ref(repo)
         uow.commit()
     raw = json.loads(json.dumps(AUDIT))
+    raw["metadata"]["repository"] = repo.url
     del raw["metadata"]["additional"]  # a legacy, unstamped report: identity is recomputed
     raw["remediation_roadmap"] = [  # recorded canonically, so priorities are the canonical enum
         {**item, "priority": item["priority"].lower()} for item in raw["remediation_roadmap"]

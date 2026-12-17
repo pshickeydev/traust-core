@@ -614,11 +614,27 @@ MEDIUM_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"  # 5.3
 PRECISION_GATES = {"crit_high_evaluated": 1, "fired": []}
 
 
+def harness_versioned(r: Doc) -> Doc:
+    """`r` as a harness-versioned audit writes it: the version, its commit, canonical finding IDs
+    and the PEACH review its version requires."""
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    ids = {f["id"]: f"WIDGET-{commit[:7]}-{n:03d}" for n, f in enumerate(r["findings"], 1)}
+    text = json.dumps(r)
+    for old, new in ids.items():
+        text = text.replace(f'"{old}"', f'"{new}"')
+    r = json.loads(text)
+    r["metadata"]["commit"] = commit
+    r["metadata"].setdefault("additional", {})["harness_version"] = "0.1.0"
+    r.setdefault("peach_isolation_review", {"applicable": False, "rationale": "One tenant."})
+    return r
+
+
 def severity_evidence_report() -> Doc:
     """`valid_report` dated from the severity-evidence rules, each severity its vector's band."""
     r = valid_report()
     r["metadata"]["date"] = SEVERITY_EVIDENCE_SINCE
     r["metadata"]["additional"] = {"precision_gates": dict(PRECISION_GATES)}
+    r = harness_versioned(r)
     r["findings"][0]["cvss"] = {"vector": HIGH_VECTOR}
     r["findings"][1]["cvss"] = {"vector": MEDIUM_VECTOR}
     return r

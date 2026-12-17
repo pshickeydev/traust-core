@@ -11,6 +11,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
+from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
 from time import monotonic
@@ -52,6 +53,8 @@ from traust_core.v1.models.cvss import (
     CvssPublisher,
     CvssScore,
     CvssSource,
+    FindingPackage,
+    csaf_scores,
     cve_list_scores,
     nvd_scores,
     osv_scores,
@@ -250,7 +253,13 @@ if TYPE_CHECKING:
 
 FEED_ARTIFACT_KIND = "feed"
 # the per-identifier sources an advisory's names are kept from, and which names each takes
-_ADVISORY_DOCUMENT_SOURCES = {"cve-list": "cve", "nvd": "cve", "rh-cve": "cve", "ghsa": "ghsa"}
+_ADVISORY_DOCUMENT_SOURCES = {
+    "cve-list": "cve",
+    "nvd": "cve",
+    "rh-cve": "cve",
+    "vex": "cve",
+    "ghsa": "ghsa",
+}
 _SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
     "cve-list": cve_list_scores,
     "nvd": nvd_scores,
@@ -261,8 +270,20 @@ _SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
 _VENDOR_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
     "rh-cve": rh_cve_scores,
 }
+# a vendor's CSAF VEX: each document names its own publisher and scores per product (D2)
+_CSAF_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {"vex": csaf_scores}
 # the record name each source's parser gives its scores' `document` (`osv:` for GHSA records)
-_DOCUMENT_PREFIX = {"cve-list": "cve-list", "nvd": "nvd", "rh-cve": "rh-cve", "ghsa": "osv"}
+_DOCUMENT_PREFIX = {
+    "cve-list": "cve-list",
+    "nvd": "nvd",
+    "rh-cve": "rh-cve",
+    "vex": "csaf",
+    "ghsa": "osv",
+}
+# a document that may state several records, read for the one asked for (a CSAF document)
+_MANY_RECORDS = frozenset({"csaf"})
+# a source whose 404 means the document was withdrawn, so the last one is never carried
+_WITHDRAWN_WHEN_GONE = frozenset({"vex"})
 _REFRESH_DOCUMENTS = "refresh the advisory documents (refresh_advisory_documents)"
 # the daily ranked build of every authority's scores the views read (`refresh_advisory_cvss`)
 ADVISORY_CVSS_FEED = "advisory-cvss"
@@ -423,6 +444,15 @@ _ITEM_LISTS = ("findings", "candidates")
 _ITEM_KEYS = ("id", "fingerprint", "osv_id")
 
 log = logging.getLogger(__name__)
+
+
+class SnapshotOutcome(StrEnum):
+    """What recording a feed snapshot did: recorded it, found a retry's already recorded, or
+    found the order superseded by a newer one."""
+
+    RECORDED = "recorded"
+    REPEATED = "repeated"
+    SUPERSEDED = "superseded"
 
 
 @dataclass(frozen=True)
@@ -1829,8 +1859,9 @@ class ExposureService:
         self, run_order_id: UUID | None = None
     ) -> list[AdvisoryDocumentsRefresh]:
         """Keep the documents for every advisory a finding names, from each registered source:
-        CVE ids to the CVE List, NVD and Red Hat, GHSA ids to `ghsa`. A failed source keeps its
-        last manifest and says why (`ok` false); when every source asked fails, it raises."""
+        CVE ids to the CVE List, NVD and the vendor sources, GHSA ids to `ghsa`. A failed source
+        keeps its last manifest and says why (`ok` false); when every source asked fails, it
+        raises."""
         linked = self._names_of(self._findings.linked_advisory_ids())
         names = list(linked.values())
         cves = sorted({c for n in names for c in n.cves})
@@ -1983,16 +2014,17 @@ class ExposureService:
         return build
 
     def _document_scores(
-        self, source: str, identifier: str, entry: FeedDocument
+        self, source: str, identifier: str, entry: FeedDocument, *, whole: bool = False
     ) -> tuple[CvssScore, ...]:
         """The scores a kept document states: its bytes checked against the manifest's digest,
-        every score from the record asked for (a source can answer with another one)."""
+        every score from the record asked for (a source can answer with another one). `whole`:
+        a CSAF document with a score left out as untrusted is refused."""
         raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
-        named = record_ids(_DOCUMENT_PREFIX[source], raw)
-        if not named:  # an NVD reply with no vulnerability: the record asked for isn't in it
-            raise ValidationError(f"{source}: {identifier}: the document names no record")
-        if any(i.casefold() != identifier.casefold() for i in named):
-            raise ValidationError(f"{source}: {identifier}: the document is {', '.join(named)}'s")
+        _checked_record(source, identifier, raw)
+        if source in _CSAF_SCORES_OF:  # each document names its own publisher and products (D2)
+            return _CSAF_SCORES_OF[source](
+                raw, identifier, acquired_at=entry.acquired_at, whole=whole
+            )
         if source not in _VENDOR_SCORES_OF:
             return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
         publisher = self._feed_sources.get(source).publisher
@@ -4094,7 +4126,10 @@ class ExposureService:
         self, source: str, identifiers: Sequence[str], run_order_id: UUID | None = None
     ) -> DocumentRefresh:
         """Snapshot a manifest of exactly these identifiers' documents, a failed fetch keeping the
-        last one; nothing fetched (or nothing asked) raises and writes nothing."""
+        last one, except a vendor's withdrawn one: a `vex` 404 for a document the last manifest
+        held, dropped only when the source serves another that states its own record in the
+        same refresh. Nothing fetched (or nothing asked) raises and writes nothing, so a source
+        answering 404 to every document withdraws none."""
         provider = self._feed_source(source)
         wanted = list(dict.fromkeys(map(_canonical, identifiers)))
         if not wanted:
@@ -4105,23 +4140,42 @@ class ExposureService:
         fetched: list[str] = []
         failed: list[DocumentFailure] = []
         carried: list[str] = []
+        gone: list[DocumentFailure] = []
+        served: list[tuple[str, FeedDocument]] = []  # what may corroborate a withdrawal
         for identifier in wanted:
             last = held.get(identifier)
             try:
                 entry = self._fetch_document(source, provider, identifier)
             except (ServiceError, ValidationError) as e:
                 error = _redacted(str(e))
+                withdrawable = source in _WITHDRAWN_WHEN_GONE and last is not None
+                if withdrawable and getattr(e, "status", None) == 404:
+                    gone.append(DocumentFailure(identifier=identifier, error=error))
+                    continue
                 log.warning("%s: %s not fetched: %s", source, identifier, error)
                 failed.append(DocumentFailure(identifier=identifier, error=error))
                 if last is not None and self._still_held(source, last):
                     documents[identifier] = last
                     carried.append(identifier)
                 continue
+            if source in _WITHDRAWN_WHEN_GONE:
+                served.append((identifier, entry))
             # unchanged content keeps its first fetch time, so an unchanged refresh is the same
             # manifest bytes (one artifact, and a retry the snapshot check recognizes)
             unchanged = last is not None and last.digest == entry.digest
             documents[identifier] = last if unchanged and last is not None else entry
             fetched.append(identifier)
+        # read only when a held document may be withdrawn, and only until one is readable
+        if gone and not any(self._states_record(source, *each) for each in served):
+            # nothing the source served corroborates its 404s: an outage keeps the last ones
+            for missing in gone:
+                log.warning("%s: %s not fetched: %s", source, missing.identifier, missing.error)
+                failed.append(missing)
+                last = held[missing.identifier]
+                if self._still_held(source, last):
+                    documents[missing.identifier] = last
+                    carried.append(missing.identifier)
+            gone = []
         if not fetched:
             raise ServiceError(
                 f"{source}: no document fetched ({len(failed)} failed, each logged; "
@@ -4129,10 +4183,28 @@ class ExposureService:
             )
         raw = FeedDocumentManifest(source=source, documents=documents).to_bytes()
         key = ObjectKey.parse(f"feeds/{source}/manifests/{sha256_hex(raw)}.json")
-        self._snapshot(_documents_feed(source), key, raw, run_order_id)
+        snapshot = self._snapshot(_documents_feed(source), key, raw, run_order_id)
+        superseded = snapshot is SnapshotOutcome.SUPERSEDED
+        withdrawn = [] if superseded else [missing.identifier for missing in gone]
+        if withdrawn and snapshot is SnapshotOutcome.RECORDED:
+            log.info("%s: %d document(s) withdrawn (404), dropped", source, len(withdrawn))
         return DocumentRefresh(
-            source=source, fetched=tuple(fetched), failed=tuple(failed), carried=tuple(carried)
+            source=source,
+            fetched=tuple(fetched),
+            failed=tuple(failed),
+            carried=tuple(carried),
+            withdrawn=tuple(withdrawn),
         )
+
+    def _states_record(self, source: str, identifier: str, entry: FeedDocument) -> bool:
+        """Whether a fetched document is one the build reads whole: it states the record it was
+        asked for and every score parses and is the one its vector computes (`_document_scores`,
+        the builder's own read, leaving none out)."""
+        try:
+            self._document_scores(source, identifier, entry, whole=True)
+        except (ValidationError, NotFoundError, IntegrityError):
+            return False
+        return True
 
     def document_manifest(self, source: str) -> FeedDocumentManifest | None:
         """The source's latest document manifest; None before its first refresh."""
@@ -4184,9 +4256,12 @@ class ExposureService:
         ref = self._objects.put(_document_object(source, sha256_hex(result.data)), result.data)
         return FeedDocument(digest=ref.sha256, acquired_at=result.acquisition.acquired_at)
 
-    def _snapshot(self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None) -> None:
+    def _snapshot(
+        self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None
+    ) -> SnapshotOutcome:
         """Record the bytes and the feed's snapshot; the retry checks run after the artifact
-        insert, which serializes writers of the kind, so concurrent refreshes see each other."""
+        insert, which serializes writers of the kind, so concurrent refreshes see each other.
+        Says whether it recorded them, a retry found them recorded, or a newer order holds."""
         ref = self._objects.put(key, raw)
         with self._uow as uow:
             artifact = record_artifact(
@@ -4196,11 +4271,12 @@ class ExposureService:
             latest = uow.feed_snapshots.latest(feed)
             if run_order_id is not None and latest is not None:
                 if latest.run_order_id == run_order_id and latest.artifact_id == artifact.id:
-                    return  # a retry that kept the same bytes
+                    return SnapshotOutcome.REPEATED  # a retry that kept the same bytes
                 if latest.run_order_id != run_order_id and uow.feed_snapshots.for_run_order(
                     feed, run_order_id
                 ):
-                    return  # a late retry of an order a newer one has superseded
+                    # a late retry of an order a newer one has superseded
+                    return SnapshotOutcome.SUPERSEDED
             now = self._clock.now()
             # strictly after the latest, so a clock that stepped back can't hide this manifest
             if latest is not None and now <= latest.retrieved_at:
@@ -4211,6 +4287,7 @@ class ExposureService:
                 )
             )
             uow.commit()
+        return SnapshotOutcome.RECORDED
 
     def _required_payload(self, feed: FeedName) -> bytes:
         payload = self.feed_payload(feed)
@@ -4222,6 +4299,22 @@ class ExposureService:
 # one parse per feed snapshot: every answer read (and its polling) asks for one advisory
 _epss = lru_cache(maxsize=1)(epss_scores)
 _kev = lru_cache(maxsize=1)(kev_entries)
+
+
+def _checked_record(source: str, identifier: str, raw: bytes) -> None:
+    """Refuse a document that doesn't state the record asked for: a source can answer with
+    another one."""
+    kind = _DOCUMENT_PREFIX[source]
+    named = record_ids(kind, raw)
+    if not named:  # an NVD reply with no vulnerability: the record asked for isn't in it
+        raise ValidationError(f"{source}: {identifier}: the document names no record")
+    names = {i.casefold() for i in named}
+    if identifier.casefold() not in names or (kind not in _MANY_RECORDS and len(names) > 1):
+        # the count, never the document's own ids: the refusal is logged
+        raise ValidationError(
+            f"{source}: {identifier}: the document states another record ({len(names)} named)"
+        )
+
 
 _Items = list[tuple[str | None, list[AdvisoryIdentifier]]]
 
@@ -5256,7 +5349,7 @@ class AdvisoryCvssCache:
 
 class StoredPackages:
     """The packages findings are filed against, in the caller's transaction: the findings
-    domain's one door onto the packages table (D28)."""
+    domain's one door onto the packages table (D28; a vendor's scope matches them, D2)."""
 
     def file(self, uow: TraustUnitOfWork, ecosystem: str, name: str) -> Package:
         return uow.packages.get_or_add(Package(ecosystem=ecosystem, name=name))
@@ -5265,11 +5358,28 @@ class StoredPackages:
         """The package a finding is filed against."""
         return uow.packages.get(package_id)
 
+    def filed(
+        self, uow: TraustUnitOfWork, filed: Mapping[UUID, tuple[UUID, str | None]]
+    ) -> dict[UUID, FindingPackage]:
+        """Each finding's package, from its stored (package id, distribution), with one read of
+        the packages named; one whose ecosystem no vendor's product can name is absent."""
+        if not filed:
+            return {}
+        stored = {p.id: p for p in uow.packages.list_by_ids({p for p, _ in filed.values()})}
+        return {
+            finding_id: found
+            for finding_id, (package_id, distribution) in filed.items()
+            if (package := stored.get(package_id)) is not None
+            and (found := FindingPackage.of(package.ecosystem, package.name, distribution))
+            is not None
+        }
+
 
 class AdvisoryCvssReader:
     """The latest `advisory-cvss` build, read in the caller's transaction: the door every
     view's authority scores come through; inside `pinned`, which build is read once.
-    `packages`: the door intake files a finding's package through."""
+    `packages`: the door intake files a finding's package through, and what those scores'
+    vendor scopes are matched against."""
 
     def __init__(self, objects: ObjectStore, cache: AdvisoryCvssCache) -> None:
         self._objects = objects

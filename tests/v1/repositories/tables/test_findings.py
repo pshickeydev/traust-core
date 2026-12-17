@@ -813,6 +813,8 @@ def test_a_finding_saves_and_reads_its_package_facts(seed: Seed) -> None:
     assert (u.findings.get(plain.id).package_id, u.findings.get(plain.id).fork) == (None, False)
     assert "fork" not in got.model_dump() and "package_id" not in got.model_dump(mode="json")
     assert "distribution" not in got.model_dump(mode="json")
+    rows = {row[0]: row[6:] for row in u.findings.census_for_repositories([fork.repository_id])}
+    assert rows[fork.id] == (package.id, "vendor-a")
 
 
 def test_record_package_fills_only_a_finding_filed_without_one(seed: Seed) -> None:

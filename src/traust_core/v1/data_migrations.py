@@ -270,8 +270,10 @@ ENTRIES: tuple[DataMigration, ...] = (
     DataMigration("0003_finding_current_validity_backfill", _finding_current_backfill),
     DataMigration("0004_finding_current_cvss_backfill", _finding_current_backfill),
     DataMigration("0005_artifact_role_backfill", _artifact_role_backfill),
+    # the same restamp: the vendor source and its product-scoped scores select anew (D2)
+    DataMigration("0006_finding_current_vendor_cvss_backfill", _finding_current_backfill),
     DataMigration(
-        "0006_assessment_impact_backfill", _assessment_impact_backfill, reads_objects=True
+        "0007_assessment_impact_backfill", _assessment_impact_backfill, reads_objects=True
     ),
 )
 

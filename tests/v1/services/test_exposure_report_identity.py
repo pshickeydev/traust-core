@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.engine import Engine
 
+from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.services.test_assessment_record import checked
 from tests.v1.services.test_exposure_impact import (
     GHSA,
@@ -22,7 +23,6 @@ from tests.v1.services.test_exposure_impact import (
     affected_doc,
     one,
     provenance,
-    refs,
     service,
 )
 from tests.v1.services.test_exposure_impact import engine as engine
@@ -30,6 +30,7 @@ from traust_core.v1.context import Config, Context
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.common import Provenance
+from traust_core.v1.models.inventory import RepositoryRef
 from traust_core.v1.models.vocabulary import ImpactGovulncheck, SourceType
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
@@ -71,6 +72,15 @@ def _report(path: str = "go.mod") -> SecurityAuditArtifact:
     return SecurityAuditArtifact.from_document(checked(body))
 
 
+def audited_ref(engine: Engine) -> RepositoryRef:
+    """A commit of the repository the report names."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        made = seed.repository_ref(seed.repository(url=BODY["metadata"]["repository"]))
+        uow.commit()
+    return made
+
+
 def _services(engine: Engine, tmp_path: Path) -> Any:
     ctx = Context(Config(home=tmp_path))
     ctx.__dict__["database"] = engine
@@ -80,7 +90,7 @@ def _services(engine: Engine, tmp_path: Path) -> Any:
 def test_an_impact_after_the_report_is_the_same_finding_and_keeps_its_places_and_score(
     engine: Engine, tmp_path: Path
 ) -> None:
-    [app] = refs(engine, 1)
+    app = audited_ref(engine)
     assert app.id is not None
     exposure = service(engine)
     exposure.ingest_sbom(SAMPLE, app.id)
@@ -136,7 +146,7 @@ def test_the_newest_located_occurrence_is_shown_and_only_it_is_read(
     stepping back one occurrence, never by reading the whole history."""
     from traust_core.v1.repositories.traust.assessments import SqlLocationRepository
 
-    [app] = refs(engine, 1)
+    app = audited_ref(engine)
     assert app.id is not None
     exposure = service(engine)
     exposure.ingest_sbom(SAMPLE, app.id)
@@ -167,7 +177,7 @@ def test_many_impact_occurrences_cost_two_reads_not_one_per_occurrence(
     places with one ids-only read and one location read, however long the history."""
     from traust_core.v1.repositories.traust.assessments import SqlLocationRepository
 
-    [app] = refs(engine, 1)
+    app = audited_ref(engine)
     assert app.id is not None
     exposure = service(engine)
     exposure.ingest_sbom(SAMPLE, app.id)
@@ -264,7 +274,7 @@ def test_one_advisory_across_scanning_points_is_one_finding_with_each_its_own_ev
     from tests.v1.services.test_exposure_impact import GRPC
     from traust_core.v1.models.dependencies import AdvisoryIdentifier
 
-    [app] = refs(engine, 1)
+    app = audited_ref(engine)
     assert app.id is not None
     aliased = GRPC.model_copy(update={"aliases": (*GRPC.aliases, AdvisoryIdentifier(CVE_ALIAS))})
     exposure = service(engine, aliased)

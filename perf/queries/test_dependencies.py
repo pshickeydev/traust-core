@@ -336,6 +336,20 @@ def test_a_pages_advisories_by_id_are_read_by_primary_key(
         assert statement.execution_ms < 25, statement.plan
 
 
+def test_the_packages_findings_are_filed_against_are_read_by_primary_key(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """A census batch's filed packages, which a vendor's CVSS scope is matched against (D2:
+    `StoredPackages.filed`)."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        table = uow.packages.table
+        ids = list(uow.connection.scalars(sa.select(table.c.id).limit(500)))
+    for statement in explained(lambda uow: uow.packages.list_by_ids(ids)):
+        assert statement.uses_index("package_pkey"), statement.plan
+        assert not statement.seq_scans(), statement.plan
+        assert statement.execution_ms < 25, statement.plan
+
+
 def test_the_aliases_of_many_advisories_are_read_from_the_alias_index(
     engine: sa.Engine, explained: Profile
 ) -> None:
