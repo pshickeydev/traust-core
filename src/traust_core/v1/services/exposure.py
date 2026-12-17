@@ -331,8 +331,8 @@ _ABSENCE_UNPROVEN = "absence unproven: no manifest coverage rule for "
 # The skill's ceiling contract: manifest evidence caps at likely_affected; only a reachability
 # tier (govulncheck, joern) recorded at this head says affected.
 _CAVEAT_SURFACES = (
-    "evidence is manifest SBOMs and recorded image SBOMs: vendored copies, shaded jars, "
-    "static binaries and images without a recorded SBOM are not covered"
+    "based on manifest and image SBOMs; vendored code, shaded JARs and static binaries "
+    "are not checked"
 )
 _RECORDED_STATE = {
     ImpactClassification.AFFECTED: ImpactState.AFFECTED,
