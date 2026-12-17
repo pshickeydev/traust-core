@@ -3,6 +3,7 @@ needs no binary; every incomplete case must read degraded, never as a clean not-
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -1016,6 +1017,11 @@ def test_a_reader_sees_one_short_reason_and_the_record_keeps_every_guard() -> No
     assert f"guarded by {', '.join(guards)}" in notes
 
 
+# git run by a hook (pre-push) exports GIT_DIR: the test's git must never inherit it, or it
+# would commit into the repository under test instead of its own
+_GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 class GitRunner(Runner):
     """`Runner`, with git run for real against the test's own repository."""
 
@@ -1029,7 +1035,7 @@ class GitRunner(Runner):
     ) -> ProcessResult:
         if argv[0] != "git":
             return super().run(argv, check=check, cwd=cwd, max_output_bytes=max_output_bytes)
-        done = subprocess.run(argv, capture_output=True, check=False)
+        done = subprocess.run(argv, capture_output=True, check=False, env=_GIT_ENV)
         return ProcessResult(tuple(argv), done.returncode, done.stdout, done.stderr, 0.01)
 
 
@@ -1038,9 +1044,10 @@ def _commit(repo: Path, message: str) -> str:
     subprocess.run(
         [*git, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", message],
         check=True,
+        env=_GIT_ENV,
     )
     return subprocess.run(
-        [*git, "rev-parse", "HEAD"], capture_output=True, check=True, text=True
+        [*git, "rev-parse", "HEAD"], capture_output=True, check=True, text=True, env=_GIT_ENV
     ).stdout.strip()
 
 
@@ -1065,7 +1072,7 @@ def test_the_repository_that_is_the_advisorys_package_is_judged_by_its_history(
         tmp_path,
         {"go.mod": "module example.test/root\n\ngo 1.21\n", "grpc/go.mod": f"module {GRPC}\n"},
     )
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=_GIT_ENV)
     commits = {name: _commit(tmp_path, name) for name in ("before", "fix", "reintroduced")}
     url = "https://github.com/grpc/grpc-go/commit/{}".format
     stated = (
