@@ -4,6 +4,8 @@ costlier step (an LLM reading the diff) would declare a higher cost; none exists
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +24,8 @@ from traust_core.v1.providers.tools import ToolRequest
 
 # The registered arsenal: every one runs, readiness deciding (Context._impact_analyzers).
 IMPACT_ARSENAL = frozenset({"govulncheck", "source-scan"})
+
+log = logging.getLogger(__name__)
 
 
 class DependencyExtractor(Protocol):
@@ -95,8 +99,27 @@ def analyze(request: AnalysisRequest, steps: Sequence[Step]) -> AnalysisOutcome:
         ready = step.ready()
         if not ready.ready:
             notes.append(f"{step.name} skipped: {ready.detail}")
+            log.debug(
+                "analysis step %s skipped: %s",
+                step.name,
+                ready.detail,
+                extra={"operation": "impact.step", "outcome": "skipped"},
+            )
             continue
+        started = time.monotonic()
         result = step.run(request, carried)
+        log.debug(
+            "analysis step %s for %s: level %s, %s",
+            step.name,
+            request.query.package.name,
+            result.level,
+            "decided" if result.decided else "undecided",
+            extra={
+                "operation": "impact.step",
+                "outcome": "decided" if result.decided else "ran",
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            },
+        )
         carried = result.symbols or carried
         observed = result.evidence.model_dump(exclude_none=True, exclude={"notes"})
         evidence = evidence.model_copy(update=observed)

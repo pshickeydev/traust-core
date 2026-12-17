@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -1164,7 +1165,9 @@ class ExposureService:
     ) -> tuple[ImpactEvidence, list[ImpactTier]]:
         """The pipeline runs its cheapest ready steps for the ecosystem and reports what they
         observed; one that can't run says so in the notes, never as a finding of nothing."""
+        started = monotonic()
         outcome = analyze(AnalysisRequest(query, checkout, sha), self._analyzers)
+        elapsed_ms = round((monotonic() - started) * 1000)
         observed = outcome.evidence.model_dump(exclude_none=True, exclude={"notes"})
         merged = evidence.model_copy(update=observed)
         levels = list(outcome.levels)
@@ -1183,6 +1186,17 @@ class ExposureService:
             # a replace onto another module builds that fork: its finding is keyed as one
             targets = {module: target for module, _, target, _ in go_replaced_pins(checkout)}
             update["replaced_by"] = targets.get(query.package.name)
+        log.info(
+            "impact analysis of %s for %s@%s at %s: %s via %s%s",
+            query.advisory.identifier,
+            query.package.name,
+            query.version,
+            (sha or "?")[:12],
+            level,
+            ", ".join(str(t) for t in outcome.tiers) or "no tier",
+            f" ({joined[:300]})" if joined else "",
+            extra={"operation": "impact.analyze", "outcome": str(level), "duration_ms": elapsed_ms},
+        )
         return merged.model_copy(update=update), list(outcome.tiers)
 
     def record(
@@ -1285,6 +1299,19 @@ class ExposureService:
                 for m in members
             ]
             uow.commit()
+        verdicts = dict(Counter(str(a.classification) for a in analyses))
+        filed = sum(a.finding_id is not None for a in analyses)
+        self._uow.after_commit(
+            lambda: log.info(
+                "impact scope of %s on ref %s: %d member(s) %s, %d finding(s) filed",
+                identifier,
+                repository_ref_id,
+                len(analyses),
+                verdicts,
+                filed,
+                extra={"operation": "impact.record", "outcome": "recorded", "count": len(analyses)},
+            )
+        )
         return analyses
 
     def _impact_target(
@@ -3070,9 +3097,16 @@ class ExposureService:
         ]
         # a repository the caller may not ask about is absent from the plan, learning nothing
         plans = tuple(p for p in self._plans(groups) if _may_ask(ops, principal, p))
-        return InvestigationPlan(
-            batch=self._queue(record, plans, principal, ops), repositories=plans
+        batch = self._queue(record, plans, principal, ops)
+        log.info(
+            "investigate %s: %d repositor(y/ies) %s, batch %s",
+            record.identifier,
+            len(plans),
+            dict(Counter(f"{p.action}:{p.reason}" if p.reason else str(p.action) for p in plans)),
+            batch.id if batch is not None else None,
+            extra={"operation": "impact.investigate", "count": len(plans)},
         )
+        return InvestigationPlan(batch=batch, repositories=plans)
 
     def chain(self, order: RunOrder, batch: RunBatch) -> None:
         """The `impact_investigate` completion hook: a finished scan queues the analysis into
@@ -3149,7 +3183,7 @@ class ExposureService:
                 relations[record.identifier] = lookup.related(record).data
             return relations[record.identifier]
 
-        return {
+        due = {
             ref_id: found
             for start in range(0, len(asked), MAX_ORDER_QUERY_IDS)
             for ref_id, found in self._dues_of(
@@ -3159,6 +3193,14 @@ class ExposureService:
                 relations_of=relations_of,
             ).items()
         }
+        log.info(
+            "evidence due over %d head(s): %d advisory verdict(s) due%s",
+            len(asked),
+            sum(len(found) for found in due.values()),
+            " (an Investigate's order: degraded heads reopen)" if force else "",
+            extra={"operation": "impact.due", "outcome": "forced" if force else "gated"},
+        )
+        return due
 
     def _dues_of(
         self,
@@ -3247,6 +3289,13 @@ class ExposureService:
             settled = _degraded_runs(
                 (a, examined[a.id]) for a in impacts if examined.get(a.id) in named_ids
             )
+            if settled and not force:
+                log.info(
+                    "%d (head, advisory) pair(s) settle: their newest run degraded, until a new "
+                    "head or an Investigate",
+                    len(settled),
+                    extra={"operation": "impact.due", "outcome": "settled", "count": len(settled)},
+                )
             verdicts_at: defaultdict[UUID, dict[UUID, dict[_Member, _Recorded]]] = defaultdict(dict)
             for assessment, artifact in self._log.documents(
                 self._log.list_of(AssessmentKind.IMPACT, list(refs)),

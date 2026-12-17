@@ -4,6 +4,7 @@ never silently missing (plan: impact analysis in SCI, layer 2)."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -1231,6 +1232,36 @@ def test_a_replace_onto_another_module_files_the_forks_finding(
     with SqlTraustUnitOfWork(engine) as uow:
         finding = uow.findings.get(analysis.finding_id)
     assert finding.fork is fork
+
+
+def test_a_pass_leaves_its_decisions_in_the_log(
+    engine: Engine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Debugging a pass needs its decisions in the log, each with its operation: what an
+    analysis concluded, what a run recorded, and which verdicts are due."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:golang/golang.org/x/net@v0.29.0"}]}
+    ).encode()
+    service = exposure(engine, tool, objects, X_NET)
+    checkout = go_checkout(
+        tmp_path / "a",
+        "module github.com/example/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.29.0\n",
+    )
+    service.ingest_dependencies(head, checkout)
+    answer = service.impact(X_NET.identifier)
+    assert answer.advisory_id is not None
+    with caplog.at_level(logging.INFO, logger="traust_core.v1.services.exposure"):
+        [item] = service.prepare(answer.advisory_id, head, checkout)
+        service.record_scope(head, [item], [item.document("1")])
+        service.evidence_due([head])
+    by_operation = {getattr(r, "operation", None): r.getMessage() for r in caplog.records}
+    assert {"impact.analyze", "impact.record", "impact.due"} <= set(by_operation)
+    assert X_NET.identifier in by_operation["impact.analyze"]
+    assert "1 member(s)" in by_operation["impact.record"]
+    assert "evidence due over 1 head(s)" in by_operation["impact.due"]
 
 
 def test_an_uppercase_module_path_reads_on_its_declared_pin(engine: Engine, tmp_path: Path) -> None:
