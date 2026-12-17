@@ -168,3 +168,28 @@ def test_the_cap_is_half_the_scratch_the_pod_states_else_the_default() -> None:
     assert scratch_cap({SCRATCH_LIMIT_ENV: ten_gi}) == 5 << 30
     assert scratch_cap({}) == scratch_cap({SCRATCH_LIMIT_ENV: "not-bytes"}) == 8 << 30
     assert scratch_cap({SCRATCH_LIMIT_ENV: "0"}) == 8 << 30  # a stated zero is no limit
+
+
+def test_an_extracted_module_is_evicted_whole_never_in_part(tmp_path: Path) -> None:
+    """Go trusts an extracted module directory as complete: evicting some of its files would
+    break every later run against it, so the module goes whole (even when part would meet
+    the cap) and a module touched lately stays whole."""
+    mod = tmp_path / "go-mod" / "example.com" / "lib@v1.0.0"
+    old_a = _file(mod / "a.go", 300, atime=_OLD)
+    old_b = _file(mod / "sub" / "b.go", 300, atime=_OLD + 1)
+    live = tmp_path / "go-mod" / "example.com" / "live@v2.0.0"
+    live_a = _file(live / "a.go", 300, atime=_OLD)
+    _file(live / "b.go", 10, atime=time.time())  # read by a build running now
+    GoCache(root=tmp_path, max_bytes=700).evict()
+    assert not mod.exists() and not old_a.exists() and not old_b.exists()
+    assert live_a.is_file()  # one fresh file shields its whole module
+    assert not any(p.name.startswith(".evicting-") for p in tmp_path.rglob("*"))
+
+
+def test_an_interrupted_eviction_leaves_only_a_tombstone_the_next_trim_removes(
+    tmp_path: Path,
+) -> None:
+    tomb = tmp_path / "go-mod" / "example.com" / ".evicting-lib@v1.0.0"
+    _file(tomb / "a.go", 10, atime=time.time())  # however fresh: Go never reads it
+    GoCache(root=tmp_path, max_bytes=1 << 30).evict()
+    assert not tomb.exists()

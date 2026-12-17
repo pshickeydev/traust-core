@@ -166,3 +166,24 @@ def test_a_root_whose_lock_cannot_be_probed_is_kept_and_logged(tmp_path: Path, c
         ProcessScratch(tmp_path).root()
     assert root.is_dir()
     assert str(root) in caplog.text
+
+
+def test_a_refused_root_is_checked_again_never_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Qodo #588: a root the ownership check refused must not be kept for the next call."""
+    from traust_core.v1.providers import scratch as module
+
+    checked: list[Path] = []
+
+    def refuse_once(root: Path) -> None:
+        checked.append(root)
+        if len(checked) == 1:
+            raise ServiceError("refusing an unowned checkout scratch", operation="scratch.root")
+
+    monkeypatch.setattr(module, "_own", refuse_once)
+    scratch = ProcessScratch(tmp_path)
+    with pytest.raises(ServiceError, match="unowned"):
+        scratch.root()
+    assert scratch.root() == checked[1]  # checked again, not the refused path reused
+    assert len(checked) == 2

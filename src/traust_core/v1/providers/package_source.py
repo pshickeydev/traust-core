@@ -535,10 +535,16 @@ def _go_replacement(parts: list[str]) -> str | None:
 def _go_replaces(text: str) -> dict[str, str]:
     """module → its replacement as written, across every replace directive form (single
     line, versioned left side, parenthesized block); a local-path target builds the declared
-    module's own code, so it replaces nothing the scan would drop. Comments are cut before
-    the directive is matched, so a `)` inside one can't close a block."""
+    module's own code, so it replaces nothing the scan would drop."""
+    return {m: t for m, t in _go_replace_targets(text).items() if t is not None}
+
+
+def _go_replace_targets(text: str) -> dict[str, str | None]:
+    """`_go_replaces` keeping a local-path replacement as None: a workspace's local replace
+    still overrides a module's own. Comments are cut before the directive is matched, so a
+    `)` inside one can't close a block."""
     stripped = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
-    out: dict[str, str] = {}
+    out: dict[str, str | None] = {}
     for directive in _GO_REPLACE_DIRECTIVE.findall(stripped):
         for line in directive.replace("(", "\n").replace(")", "\n").splitlines():
             fields = line.split()
@@ -549,11 +555,14 @@ def _go_replaces(text: str) -> dict[str, str]:
             # only the left side names what is replaced; a versioned left side's version is
             # not compared to the require — a mismatch is rescued end-to-end by the
             # scanned-set check in _hold_replaced (the scan emits the unreplaced pin)
-            if not left or not right or _local_replace_target(right[0]):
+            if not left or not right:
                 continue
             module = _go_token(left[0], _GO_MODULE_PATH, _MAX_PATH)
-            target = _go_replacement(right)
-            if module is not None and target is not None:
+            if module is None:
+                continue
+            if _local_replace_target(right[0]):
+                out[module] = None
+            elif (target := _go_replacement(right)) is not None:
                 out[module] = target
     return out
 
@@ -567,13 +576,13 @@ def go_replaced_pins(root: Path) -> list[tuple[str, Version, str, bool]]:
     directories) builds the declared module and holds nothing. A go.work named only by the
     GOWORK env var, outside the checkout, is a residual gap: this reads the one in the tree."""
     pins: list[tuple[str, Version, str, bool]] = []
-    workspace: dict[str, str] = {}
+    workspace: dict[str, str | None] = {}
     if (text := _go_manifest_text(root / "go.work")) is not None:
-        workspace = _go_replaces(text)
+        workspace = _go_replace_targets(text)  # a local override still wins over the module's
     for _top, text in _go_mod_texts(root):
         requires = _go_requires(text)
         for module, target in {**_go_replaces(text), **workspace}.items():
-            if (found := requires.get(module)) is not None:
+            if target is not None and (found := requires.get(module)) is not None:
                 version, direct = found
                 pins.append((module, version, target, direct))
     return pins

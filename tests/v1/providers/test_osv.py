@@ -557,3 +557,13 @@ def test_a_record_is_fetched_once_per_window_and_keeps_its_fetch_time() -> None:
     clock.at = AT + RECORD_TTL
     osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g"))
     assert len(http.urls) == 2
+
+
+def test_a_record_the_source_lacks_is_asked_again_next_time() -> None:
+    """Qodo #588: a 404 is no record to keep for six hours - OSV publishing it must show."""
+    http = FakeHttp(ServiceError("HTTP 404", status=404))
+    osv = lookup(http)
+    assert osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g")).data is None
+    http.outcome = GRPC
+    assert osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g")).data is not None
+    assert len(http.urls) == 2

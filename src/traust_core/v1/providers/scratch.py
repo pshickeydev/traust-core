@@ -43,8 +43,9 @@ class ProcessScratch:
         if self._root is None:
             base = Path(tempfile.gettempdir()) if self._tmp is None else self._tmp
             self._sweep(base)
-            self._root = base / f"{_PREFIX}{os.getuid()}-{os.getpid()}"
-            _own(self._root)
+            root = base / f"{_PREFIX}{os.getuid()}-{os.getpid()}"
+            _own(root)  # a refused root is never kept: the next call checks it again
+            self._root = root
         return self._root
 
     def checkout(self) -> Path:

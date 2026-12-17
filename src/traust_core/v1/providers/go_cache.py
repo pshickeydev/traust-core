@@ -25,6 +25,8 @@ _SCRATCH_SHARE = 0.5
 _EVICT_EVERY_SECONDS = 600.0
 # never evict what a build running now is using (also papers over noatime mounts)
 _MIN_AGE_SECONDS = 30 * 60
+# the name a module directory takes while it is evicted: absent to Go, removed next time if cut
+_TOMB = ".evicting-"
 
 
 def scratch_cap(environ: Mapping[str, str] = os.environ) -> int:
@@ -99,9 +101,9 @@ class GoCache:
             return False
 
     def _trimmed(self) -> None:
-        files: list[tuple[float, int, Path]] = []
+        # one unit per extracted module (whole) or other cache file: (newest atime, bytes)
+        units: dict[Path, tuple[float, int]] = {}
         total = 0
-        now = time.time()
         for path in _real_entries(self._root):
             if path.name == ".lock" or not path.is_file():
                 continue
@@ -110,17 +112,24 @@ class GoCache:
             except OSError:
                 continue  # Go's own GC races on this root; the entry is already gone
             total += stat.st_size
-            if now - stat.st_atime < _MIN_AGE_SECONDS:
-                continue
-            files.append((stat.st_atime, stat.st_size, path))
+            unit = _unit(path, self._root)
+            seen, size = units.get(unit, (0.0, 0))
+            units[unit] = (max(seen, stat.st_atime), size + stat.st_size)
+        now = time.time()
+        # a tombstone (an interrupted eviction) goes first; nothing touched lately goes at all
+        candidates = sorted(
+            (unit.name.startswith(_TOMB) is False, atime, size, unit)
+            for unit, (atime, size) in units.items()
+            if unit.name.startswith(_TOMB) or now - atime >= _MIN_AGE_SECONDS
+        )
         removed = 0
-        for _, size, path in sorted(files):
-            if total - removed <= self._max_bytes:
+        for _, _, size, unit in candidates:
+            if total - removed <= self._max_bytes and not unit.name.startswith(_TOMB):
                 break
-            if _unlink(path, root=self._root):
+            if _evict(unit, root=self._root):
                 removed += size
             else:
-                log.warning("go cache eviction could not remove %s", path)
+                log.warning("go cache eviction could not remove %s", unit)
         if total - removed > self._max_bytes:
             log.warning(
                 "go cache over its cap: %d bytes remain (freshest entries shielded or unwritable)",
@@ -138,6 +147,47 @@ class GoCache:
                 self.evict()
             finally:
                 self._next_evict = time.monotonic() + _EVICT_EVERY_SECONDS
+
+
+def _unit(path: Path, root: Path) -> Path:
+    """What eviction removes as one: an extracted module directory (go-mod/<path>@<version>)
+    whole - Go trusts an existing one as complete, so losing some of its files breaks every
+    later run against it - and any other cache file (the build cache, the download cache)
+    alone."""
+    try:
+        parts = path.relative_to(root / "go-mod").parts
+    except ValueError:
+        return path
+    if parts[0] == "cache":
+        return path
+    for depth, part in enumerate(parts[:-1]):
+        if "@" in part or part.startswith(_TOMB):
+            return root.joinpath("go-mod", *parts[: depth + 1])
+    return path
+
+
+def _evict(unit: Path, *, root: Path) -> bool:
+    """One unit gone. A module directory is first renamed aside, so Go sees it absent at once
+    and re-extracts it; an interruption leaves only the tombstone, removed next time."""
+    if unit.is_file() and not unit.name.startswith(_TOMB):
+        return _unlink(unit, root=root)
+    tomb = unit if unit.name.startswith(_TOMB) else unit.with_name(f"{_TOMB}{unit.name}")
+    if tomb != unit:
+        try:
+            unit.rename(tomb)
+        except OSError:
+            with suppress(OSError):
+                unit.parent.chmod(unit.parent.stat().st_mode | stat.S_IWUSR)
+                unit.rename(tomb)
+        if not tomb.exists():
+            return False
+    entries = [tomb, *_real_entries(tomb)] if tomb.is_dir() else [tomb]
+    gone = all(_unlink(e, root=root) for e in entries if e.is_file())
+    for directory in sorted((e for e in entries if e.is_dir()), key=lambda e: -len(e.parts)):
+        with suppress(OSError):
+            directory.chmod(directory.stat().st_mode | stat.S_IWUSR)
+            directory.rmdir()
+    return gone
 
 
 def _real_entries(root: Path) -> Iterator[Path]:

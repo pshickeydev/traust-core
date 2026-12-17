@@ -67,7 +67,12 @@ from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher, PublishSpec, PublishSpecs
-from traust_core.v1.services.exposure import ExposureService, StoredPackages, _degraded_runs
+from traust_core.v1.services.exposure import (
+    ExposureService,
+    StoredPackages,
+    _degraded_runs,
+    _log_safe,
+)
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.operations import OpsService
 from traust_core.v1.services.portfolio import Inventory, PortfolioPolicy, PortfolioService
@@ -1260,8 +1265,40 @@ def test_a_pass_leaves_its_decisions_in_the_log(
     by_operation = {getattr(r, "operation", None): r.getMessage() for r in caplog.records}
     assert {"impact.analyze", "impact.record", "impact.due"} <= set(by_operation)
     assert X_NET.identifier in by_operation["impact.analyze"]
-    assert "1 member(s)" in by_operation["impact.record"]
+    assert "1 new member(s)" in by_operation["impact.record"]
     assert "evidence due over 1 head(s)" in by_operation["impact.due"]
+
+
+def test_a_scope_whose_documents_analyse_other_packages_is_refused(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """Qodo #588: a document declaring the prepared scope but analysing another package never
+    lands a verdict for a package nobody prepared."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:golang/golang.org/x/net@v0.29.0"}]}
+    ).encode()
+    service = exposure(engine, tool, objects, X_NET)
+    service.ingest_dependencies(head, go_checkout(tmp_path / "a", "module w\n\ngo 1.22\n"))
+    answer = service.impact(X_NET.identifier)
+    assert answer.advisory_id is not None
+    [item] = service.prepare(answer.advisory_id, head)
+    doc = json.loads(item.document("1").payload)
+    doc["metadata"]["module"] = "golang.org/x/other"  # same declared scope, another package
+    with pytest.raises(ValidationError, match="other packages than were prepared"):
+        service.record_scope(head, [item], [ImpactAnalysisArtifact.from_document(doc)])
+
+
+def test_a_log_line_never_carries_a_secret_even_cut_short() -> None:
+    """Qodo #588: tool output reaches the log redacted (the published documents' policy, URL
+    credentials removed), redacted before it is cut so half a secret can't slip through."""
+    token = "ghp_" + "a" * 36
+    noisy = f"go list failed: fetching https://user:hunter2@example.com/m?token=abc {token}"
+    safe = _log_safe("x" * 280 + noisy, limit=10_000)
+    assert "hunter2" not in safe and "token=abc" not in safe and token not in safe
+    assert len(_log_safe("y" * 1000)) == 300
 
 
 def test_an_uppercase_module_path_reads_on_its_declared_pin(engine: Engine, tmp_path: Path) -> None:

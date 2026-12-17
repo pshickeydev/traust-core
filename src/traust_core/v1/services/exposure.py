@@ -229,6 +229,7 @@ from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import (
     AssessmentLog,
+    RedactionPolicy,
     record_artifact,
     stored_bytes,
 )
@@ -1194,7 +1195,7 @@ class ExposureService:
             (sha or "?")[:12],
             level,
             ", ".join(str(t) for t in outcome.tiers) or "no tier",
-            f" ({joined[:300]})" if joined else "",
+            f" ({_log_safe(joined)})" if joined else "",
             extra={"operation": "impact.analyze", "outcome": str(level), "duration_ms": elapsed_ms},
         )
         return merged.model_copy(update=update), list(outcome.tiers)
@@ -1218,12 +1219,7 @@ class ExposureService:
             if meta.ecosystem is None:
                 raise ValidationError("scoped impact analysis requires an ecosystem")
             scope = ImpactPreparationScope.model_validate(raw_scope, from_attributes=True)
-            version = member.doc.repos[0].version
-            scope_member = ImpactScopeMember(
-                ecosystem=member.ecosystem,
-                module=meta.module,
-                version=Version(version) if version is not None else None,
-            )
+            scope_member = _scope_member_of(member)
             if scope_member not in scope.members:
                 raise ValidationError(
                     f"impact analysis {scope_member}: not in its preparation scope"
@@ -1284,6 +1280,10 @@ class ExposureService:
             raise ValidationError("a scope records each member once")
         if set(declared) != set(scope.members):
             raise ValidationError("a scope records whole: every declared member, once")
+        # the documents must analyse the prepared members, not merely declare the same scope
+        documented = {_scope_member_of(m) for m in members}
+        if documented != set(declared):
+            raise ValidationError("a scope's documents analyse other packages than were prepared")
         identifiers = {m.doc.metadata.cve for m in members}
         if len(identifiers) != 1:
             raise ValidationError(f"a scope records one advisory, not {sorted(identifiers)}")
@@ -1292,24 +1292,32 @@ class ExposureService:
             identifier, repository_ref_id, run_order_id, worker, lease_generation
         )
         with guard, self._uow as uow:
-            analyses = [
+            recorded = [
                 self._record_impact_member(
                     uow, ref, repository, m, record, prepared_at, run_order_id
-                )[0]
+                )
                 for m in members
             ]
             uow.commit()
-        verdicts = dict(Counter(str(a.classification) for a in analyses))
-        filed = sum(a.finding_id is not None for a in analyses)
+        analyses = [analysis for analysis, _ in recorded]
+        new = [analysis for analysis, created in recorded if created]
+        replayed = len(analyses) - len(new)
+        verdicts = dict(Counter(str(a.classification) for a in new))
+        filed = sum(a.finding_id is not None for a in new)
         self._uow.after_commit(
             lambda: log.info(
-                "impact scope of %s on ref %s: %d member(s) %s, %d finding(s) filed",
+                "impact scope of %s on ref %s: %d new member(s) %s, %d finding(s) filed%s",
                 identifier,
                 repository_ref_id,
-                len(analyses),
+                len(new),
                 verdicts,
                 filed,
-                extra={"operation": "impact.record", "outcome": "recorded", "count": len(analyses)},
+                f", {replayed} already recorded" if replayed else "",
+                extra={
+                    "operation": "impact.record",
+                    "outcome": "recorded" if new else "replayed",
+                    "count": len(new),
+                },
             )
         )
         return analyses
@@ -4903,6 +4911,16 @@ def _impact_facts(
     )
 
 
+def _scope_member_of(member: _ImpactMember) -> ImpactScopeMember:
+    """The package and version a document analysed, as a preparation scope names them."""
+    version = member.doc.repos[0].version
+    return ImpactScopeMember(
+        ecosystem=member.ecosystem,
+        module=member.doc.metadata.module,
+        version=Version(version) if version is not None else None,
+    )
+
+
 def _package_id(uow: TraustUnitOfWork, ecosystem: Ecosystem, module: str) -> UUID:
     """The package row an impact pin names, kept when the advisory's packages weren't."""
     name = package_name(ecosystem, module)
@@ -5230,6 +5248,14 @@ def _documents_feed(source: str) -> str:
 
 def _document_object(source: str, digest: str) -> ObjectKey:
     return ObjectKey.parse(f"feeds/{source}/documents/{digest}.json")
+
+
+def _log_safe(text: str, limit: int = 300) -> str:
+    """Tool output fit for a log line: secrets redacted as a published document's are (the
+    secret-redaction owner, RedactionPolicy) and URL credentials removed, then cut to `limit`
+    - redacted first, so a cut never leaves half a secret unrecognized."""
+    scrubbed = RedactionPolicy().redact(text.encode("utf-8")).payload.decode("utf-8")
+    return _redacted(scrubbed)[:limit]
 
 
 def _redacted(text: str) -> str:

@@ -96,13 +96,16 @@ class OsvAdvisoryLookup:
 
     def record(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
         """The source's record, fetched at most once per RECORD_TTL; a cached result keeps the
-        acquisition time it was fetched at."""
+        acquisition time it was fetched at. An id the source doesn't hold yet is asked again
+        next time: OSV publishing it must not wait out the window."""
         now, key = self._clock.now(), identifier.upper()
         with self._records_lock:
             kept = self._records.get(key)
         if kept is not None and now - kept[0] < RECORD_TTL:
             return kept[1]
         result = self._fetch(identifier)
+        if result.data is None:
+            return result
         with self._records_lock:
             if len(self._records) >= _RECORDS_KEPT:
                 self._records.clear()

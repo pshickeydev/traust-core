@@ -741,6 +741,19 @@ def test_a_go_work_local_path_replace_holds_nothing(tmp_path: Path) -> None:
     assert go_replaced_pins(tmp_path) == []
 
 
+def test_a_go_work_local_replace_overrides_the_modules_own_fork_replace(tmp_path: Path) -> None:
+    """Qodo #588: the workspace's replace wins even when it points at a local path - the build
+    then uses the checkout's code, so the module's own fork replacement is not what ships."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\nrequire golang.org/x/net v0.29.0\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0\n"
+    )
+    (tmp_path / "go.work").write_text(
+        "go 1.22\n\nuse .\n\nreplace golang.org/x/net => ./staging/x/net\n"
+    )
+    assert go_replaced_pins(tmp_path) == []
+
+
 def test_an_uppercase_module_path_holds_its_declared_pin(tmp_path: Path) -> None:
     """go_escape exists because the module proxy case-encodes module paths: uppercase is
     legal (github.com/BurntSushi/toml, github.com/Azure/*). A grammar that drops it from
