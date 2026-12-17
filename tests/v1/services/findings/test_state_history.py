@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -320,3 +321,107 @@ def test_a_branch_scoped_resolution_never_closes_the_default_line(engine: Engine
         row = uow.findings.get(finding.id)
         fresh = state_history.fold(uow, RATING, finding.id, row.kind, [said])
         assert (said.folded_state, said.folded_severity) == (fresh.state, fresh.severity)
+
+
+def test_a_whole_store_fold_reads_each_batchs_packages_once(engine: Engine) -> None:
+    """The restamp (data channel 0006), the backfill and the drift check read the packages
+    their batch's findings are filed against in one read, never one per finding (Qodo
+    ad4ac1ae), and each fold still selects against its own finding's package."""
+    from types import SimpleNamespace
+
+    from traust_core.v1.models.cvss import (
+        CvssProductScope,
+        CvssPublisher,
+        CvssScore,
+        CvssSource,
+        FindingPackage,
+        cvss_computed_score,
+    )
+    from traust_core.v1.repositories.contract import TraustUnitOfWork
+    from traust_core.v1.services.exposure import StoredPackages
+
+    nist, own = (
+        "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N",
+    )
+    scope = CvssProductScope.model_validate(
+        {
+            "scored": ["P:lib"],
+            "products": {
+                "lib": {"purl": "pkg:npm/example-lib", "cpe": None, "relationship": None},
+                "P": {"purl": None, "cpe": "cpe:/o:example:platform:1", "relationship": None},
+                "P:lib": {
+                    "purl": None,
+                    "cpe": None,
+                    "relationship": {
+                        "category": "default_component_of",
+                        "product_reference": "lib",
+                        "relates_to_product_reference": "P",
+                    },
+                },
+            },
+        }
+    )
+    statements = (
+        CvssScore(
+            source=CvssSource.NIST,
+            version="3.1",
+            vector=nist,
+            score=cvss_computed_score(nist),
+            document="nvd:CVE-2099-0101",
+        ),
+        CvssScore(
+            source=CvssSource.VENDOR,
+            version="3.1",
+            vector=own,
+            score=cvss_computed_score(own),
+            document="csaf:CVE-2099-0101",
+            publisher=CvssPublisher(name="Example Vendor", namespace="https://vendor.example"),
+            product_scope=scope,
+        ),
+    )
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repository = seed.repository(url="https://github.com/example/batched-packages")
+        audit = seed.assessment(seed.repository_ref(repository))
+        advisory = seed.advisory()
+        lib, other = (
+            seed.package(ecosystem="npm", name="example-lib"),
+            seed.package(ecosystem="npm", name="example-other"),
+        )
+        filed = {}
+        for package in (lib, other, other):
+            made = seed.finding(
+                repository,
+                advisory_id=advisory.id,
+                advisory_match="confirmed",
+                package_id=package.id,
+            )
+            seed.occurrence(made, audit, severity="low")
+            uow.decisions.add(seed.new_decision(made, validity="confirmed"))
+            filed[made.id] = package
+        uow.commit()
+
+    reads: list[int] = []
+
+    class Counted(StoredPackages):
+        def filed(
+            self, uow: TraustUnitOfWork, filed: Mapping[UUID, tuple[UUID, str | None]]
+        ) -> dict[UUID, FindingPackage]:
+            reads.append(len(filed))
+            return super().filed(uow, filed)
+
+    cvss = SimpleNamespace(
+        packages=Counted(), read=lambda uow, ids: SimpleNamespace(scores={advisory.id: statements})
+    )
+    rating = RatingPolicy(RatingConfig())
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert state_history.restamp_all(uow, rating, [repository.id], cvss) == 3  # type: ignore[arg-type]
+        state_history.backfill(uow, rating, [repository.id], cvss)  # type: ignore[arg-type]
+        assert state_history.check(uow, rating, [repository.id], cvss=cvss).healthy()  # type: ignore[arg-type]
+        uow.commit()
+    assert reads == [3, 3, 3]
+    assert _current_cvss(engine) == {
+        finding_id: cvss_computed_score(own if package is lib else nist)
+        for finding_id, package in filed.items()
+    }

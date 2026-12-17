@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 from traust_core.v1.models.assessment import CensusAssessment
-from traust_core.v1.models.cvss import CvssPublisher, CvssScore, CvssSource
+from traust_core.v1.models.cvss import CvssPublisher, CvssScore, CvssSource, FindingPackage
 from traust_core.v1.models.findings import (
     CensusDecision,
+    CensusFinding,
     Disposition,
     Finding,
     FindingState,
@@ -38,7 +39,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings.claims import ApprovedClaim, approved_claims_for, claim_fold
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import decision_lines
+from traust_core.v1.services.findings.facts import census_packages, decision_lines
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.portfolio import Inventory
 
@@ -200,12 +201,21 @@ class FindingCensus:
         lines = self._lines_of(uow, decisions, batch)
         named = {row[5] for row in findings if row[5] is not None}
         authority = self._cvss.read(uow, named).scores if self._cvss is not None else {}
+        packages = census_packages(uow, self._cvss, findings)
         return [
             row
             for finding in findings
             if (
                 row := self._row(
-                    finding, as_of, latest, decisions, categories, claims, lines, authority
+                    finding,
+                    as_of,
+                    latest,
+                    decisions,
+                    categories,
+                    claims,
+                    lines,
+                    authority,
+                    packages,
                 )
             )
             is not None
@@ -214,7 +224,7 @@ class FindingCensus:
     def _claims_of(
         self,
         uow: TraustUnitOfWork,
-        findings: Sequence[tuple[UUID, UUID, str | None, str, datetime, UUID | None]],
+        findings: Sequence[CensusFinding],
         with_claims: set[UUID],
     ) -> Mapping[UUID, Sequence[ApprovedClaim]]:
         if self._objects is None:
@@ -227,7 +237,7 @@ class FindingCensus:
                 fingerprint="",
                 title=title,
             )
-            for finding_id, repository_id, _, title, _, _ in findings
+            for finding_id, repository_id, _, title, *_ in findings
             if finding_id in with_claims
         ]
         if not corrected:
@@ -266,7 +276,7 @@ class FindingCensus:
 
     def _row(
         self,
-        finding: tuple[UUID, UUID, str | None, str, datetime, UUID | None],
+        finding: CensusFinding,
         as_of: datetime | None,
         latest: Mapping[UUID, CensusOccurrence],
         decisions: Mapping[UUID, Sequence[CensusDecision]],
@@ -274,8 +284,9 @@ class FindingCensus:
         claims: Mapping[UUID, Sequence[ApprovedClaim]],
         lines: Mapping[UUID | None, bool],
         authority: Mapping[UUID, Sequence[CvssScore]],
+        packages: Mapping[UUID, FindingPackage],
     ) -> FindingCensusRow | None:
-        finding_id, repository_id, kind, title, _, advisory_id = finding
+        finding_id, repository_id, kind, title, _, advisory_id, *_ = finding
         occurrence = latest.get(finding_id)
         if as_of is not None and occurrence is None:
             return None  # never reported by then: the view a tally would count is absent
@@ -301,6 +312,7 @@ class FindingCensus:
             occurrence.cvss_score if occurrence is not None else None,
             reported=occurrence is not None,
             document="occurrence",
+            package=packages.get(finding_id),
         ).chosen
         advisory = advisory_id is not None
         severity = self._rating.effective_severity(

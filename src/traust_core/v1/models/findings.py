@@ -888,6 +888,11 @@ class Decision(AppendOnly):
     folded_policy_version: str | None = Field(default=None, exclude=True)
 
 
+# (id, repository_id, kind, title, created_at, advisory_id, package_id, distribution): a
+# finding's census columns, read without a model per row
+CensusFinding = tuple[UUID, UUID, str | None, str, datetime, UUID | None, UUID | None, str | None]
+
+
 class CensusDecision(NamedTuple):
     """One decision's census columns — what the disposition fold reads, without a model:
     the narrow row a census counts a scope by."""
@@ -1565,16 +1570,25 @@ class SeverityBasis(StrEnum):
     CORRECTED_BASE = "corrected_base"
 
 
+class ChallengeStatus(StrEnum):
+    """Whether an admitted challenged vector applies, awaits a countersign (D17) or awaits a
+    published Base (D2): contracts `cvss_challenge.status`."""
+
+    APPLIED = "applied"
+    AWAITING_SIGNOFF = "awaiting_signoff"
+    AWAITING_BASE = "awaiting_base"
+
+
 class CvssChallenge(Model):
     """An admitted challenged vector as consumers render it (contracts `cvss_challenge`): the
-    calculator's score and band, whether it applies or awaits a countersign (D17), and what a
-    re-application dropped (D18)."""
+    calculator's score and band, whether it applies, awaits a countersign (D17) or awaits a
+    published Base (D2), and what a re-application dropped (D18)."""
 
     vector: str
     score: Decimal | None
     severity: Severity
     basis: SeverityBasis
-    status: Literal["applied", "awaiting_signoff"]
+    status: ChallengeStatus
     decision_id: UUID | None
     dropped: tuple[DroppedMetric, ...] = ()
 
