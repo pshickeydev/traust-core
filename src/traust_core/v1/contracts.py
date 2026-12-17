@@ -57,7 +57,9 @@ def schema_path(name: str) -> Path:
     return schema_dir() / f"{name}.schema.json"
 
 
+@cache
 def schema(name: str) -> dict[str, Any]:
+    """The artifact schema, read once: every parsed document's view resolves through it."""
     return _read_json(schema_path(name))
 
 
