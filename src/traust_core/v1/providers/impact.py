@@ -301,6 +301,13 @@ def _build_guard(path: Path, toolchain: _Toolchain) -> str | None:
     return None
 
 
+# A record's audit clauses start so; `shown_note` keeps them off the page.
+_UNANALYZED = "unanalyzed: "
+_SCANNED_WITH = "scanned with "
+# the build configuration as records before the `scanned with` lead-in wrote it
+_LEGACY_CONFIG = re.compile(r"govulncheck (?:v\S+|unknown version), Go ")
+_GUARDS_NAMED = 3
+
 _PACKAGE_CLAUSE = re.compile(r"(?m)^\s*package\s+[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -337,17 +344,36 @@ def _unscanned_sources(root: Path, toolchain: _Toolchain) -> tuple[str, ...]:
 
 
 def _unscanned_note(guards: tuple[str, ...], skipped: tuple[str, ...]) -> str:
-    """The one sentence a record carries for the first-party code the scan never analyzed."""
-    reasons = []
+    """What a record carries for the first-party code the scan never analyzed: one short
+    sentence a reader sees, then every guard and directory for the audit (`shown_note`
+    drops that clause)."""
+    reasons, unanalyzed = [], []
     if guards:
-        reasons.append(f"the first-party files guarded by {', '.join(guards)}")
-    if skipped:
+        simplest = sorted(guards, key=lambda g: (len(g), g))
+        named = ", ".join(simplest[:_GUARDS_NAMED])
+        more = len(guards) - _GUARDS_NAMED
         reasons.append(
-            f"the first-party packages in {', '.join(skipped)} — a scan pattern like "
-            "./... never reaches directories beginning with '.' or '_', which a build "
-            "still can"
+            "files that build only for other platforms or build options "
+            f"({named}{f' and {more} more' if more > 0 else ''})"
         )
-    return "the scan never analyzed " + " and ".join(reasons) + "; reachability unobserved"
+        unanalyzed.append(f"the first-party files guarded by {', '.join(guards)}")
+    if skipped:
+        reasons.append(f"packages in {', '.join(skipped)}, which a ./... scan never reaches")
+        unanalyzed.append(f"the first-party packages in {', '.join(skipped)}")
+    return (
+        f"not every file was analyzed: {' and '.join(reasons)}; reachability unobserved; "
+        f"{_UNANALYZED}{' and '.join(unanalyzed)}"
+    )
+
+
+def shown_note(notes: str) -> str:
+    """A record's notes as a reader sees them: the audit clauses this module writes (every
+    unanalyzed guard, the build configuration) are dropped; the document keeps them."""
+    return "; ".join(
+        clause
+        for clause in notes.split("; ")
+        if not clause.startswith((_UNANALYZED, _SCANNED_WITH)) and not _LEGACY_CONFIG.match(clause)
+    )
 
 
 def _is_object_stream(records: list[Any]) -> bool:
@@ -500,7 +526,7 @@ def _build_config_note(
     snapshot = config.get("db_last_modified") or "no snapshot time"
     tags = f"set by GOFLAGS {goflags}" if goflags else "none set by the scan"
     return (
-        f"govulncheck {config.get('scanner_version') or 'unknown version'}"
+        f"{_SCANNED_WITH}govulncheck {config.get('scanner_version') or 'unknown version'}"
         f", Go {config.get('go_version') or 'unknown'} {goos}/{goarch}"
         f", build tags {tags}"
         f", db {_db_identity(config.get('db'))} (snapshot {snapshot})"

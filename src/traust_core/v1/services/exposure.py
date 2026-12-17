@@ -213,6 +213,7 @@ from traust_core.v1.providers.feeds import (
     validate_payload,
 )
 from traust_core.v1.providers.impact import STDLIB as GO_STDLIB
+from traust_core.v1.providers.impact import shown_note
 from traust_core.v1.providers.package_source import (
     cargo_requires,
     go_direct_requires,
@@ -4746,7 +4747,7 @@ def _degraded_note(found: _Recorded) -> str | None:
     observed = _observed(found)
     if observed is None or observed.notes is None:
         return None
-    return CONTROL_BYTES.sub(" ", observed.notes)
+    return CONTROL_BYTES.sub(" ", shown_note(observed.notes))
 
 
 def _impact_status(
