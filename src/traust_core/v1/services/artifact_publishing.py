@@ -293,6 +293,17 @@ class AssessmentLog:
         with self._uow as uow:
             return uow.assessments.get_for_update(assessment_id)
 
+    def lock_for_admission(self, assessment_id: UUID) -> None:
+        """Admit findings into this assessment, one admission at a time, inside the caller's
+        transaction; a reader holding admissions off is waited for."""
+        with self._uow as uow:
+            uow.assessments.lock_for_admission(assessment_id)
+
+    def hold_admissions(self, assessment_id: UUID) -> None:
+        """Hold off any admission into this assessment until the caller's transaction ends."""
+        with self._uow as uow:
+            uow.assessments.hold_admissions(assessment_id)
+
     def find_at(self, assessment_id: UUID, occurred_at: datetime) -> Assessment | None:
         with self._uow as uow:
             return uow.assessments.find_at(assessment_id, occurred_at)

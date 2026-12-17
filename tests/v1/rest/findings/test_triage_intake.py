@@ -194,6 +194,22 @@ def date_admissions(
         uow.commit()
 
 
+def waiting(world: triage.TriageWorld) -> int:
+    """How many sessions on the test's own database wait on a lock (PostgreSQL)."""
+    with world.context.database.connect() as connection:
+        count = connection.exec_driver_sql(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND datname = current_database()"
+        )
+        return int(count.scalar_one())
+
+
+def until_one_waits(world: triage.TriageWorld) -> None:
+    deadline = time.monotonic() + 5
+    while waiting(world) == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
 @pytest.mark.parametrize(
     "why",
     [
@@ -429,28 +445,18 @@ def test_a_row_admitted_while_a_triage_records_is_read_by_it_never_after_it(
         other = Seed(uow).finding(repository, fingerprint=first.fingerprint)
         uow.commit()
     admitting, committed = threading.Event(), threading.Event()
-    stack = ExitStack()
-
-    def waiting() -> int:
-        with world.context.database.connect() as connection:
-            count = connection.exec_driver_sql(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-                "AND datname = current_database()"
-            )
-            return int(count.scalar_one())
 
     def settle() -> None:
-        settler = stack.enter_context(SqlTraustUnitOfWork(world.context.database))
-        settler.assessments.lock_for_admission(world.assessment_id)  # as `accept` does
-        Seed(settler).occurrence(other, settler.assessments.get(world.assessment_id))
-        _move(settler, other, _key("settled"), audit=world.assessment_id, why="rebaseline")
-        admitting.set()
-        deadline = time.monotonic() + 5
-        while waiting() == 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        settler.commit()
-        stack.close()
-        committed.set()
+        with ExitStack() as stack:  # rolled back and closed however the settler ends
+            stack.callback(committed.set)
+            stack.callback(admitting.set)
+            settler = stack.enter_context(SqlTraustUnitOfWork(world.context.database))
+            settler.assessments.lock_for_admission(world.assessment_id)  # as `accept` does
+            Seed(settler).occurrence(other, settler.assessments.get(world.assessment_id))
+            _move(settler, other, _key("settled"), audit=world.assessment_id, why="rebaseline")
+            admitting.set()
+            until_one_waits(world)
+            settler.commit()
 
     linted = FindingDecisions._triage_lint_clean
 
@@ -480,28 +486,22 @@ def test_a_move_committed_while_a_triage_records_never_unbinds_it(
     first = world.findings[0]
     original = FindingDecisions._triage_assessment
     committed = threading.Event()
-    stack = ExitStack()
 
-    def waiting() -> int:
-        with world.context.database.connect() as connection:
-            count = connection.exec_driver_sql(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-                "AND datname = current_database()"
-            )
-            return int(count.scalar_one())
-
-    def commit_once_the_triage_waits(mover: SqlTraustUnitOfWork) -> None:
-        deadline = time.monotonic() + 5
-        while waiting() == 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        mover.commit()
-        stack.close()
-        committed.set()
+    def commit_once_the_triage_waits(stack: ExitStack, mover: SqlTraustUnitOfWork) -> None:
+        with stack:  # rolled back and closed however the mover ends
+            stack.callback(committed.set)
+            until_one_waits(world)
+            mover.commit()
 
     def moving_first(self: FindingDecisions, *args: Any) -> Any:
-        mover = stack.enter_context(SqlTraustUnitOfWork(world.context.database))
-        _move(mover, first, _key("moved"), audit=world.assessment_id, why="rebaseline")
-        threading.Thread(target=commit_once_the_triage_waits, args=(mover,)).start()
+        stack = ExitStack()
+        try:
+            mover = stack.enter_context(SqlTraustUnitOfWork(world.context.database))
+            _move(mover, first, _key("moved"), audit=world.assessment_id, why="rebaseline")
+        except BaseException:
+            stack.close()
+            raise
+        threading.Thread(target=commit_once_the_triage_waits, args=(stack, mover)).start()
         return original(self, *args)
 
     monkeypatch.setattr(FindingDecisions, "_triage_assessment", moving_first)

@@ -164,7 +164,7 @@ class FindingIntake:
         with self._uow as uow:
             # a triage reading what this assessment reported waits for this admission, or this
             # admission for it (`hold_admissions`)
-            uow.assessments.lock_for_admission(assessment_id)
+            self._log.lock_for_admission(assessment_id)
             _, repo = self._inventory.resolve(self._log.get(assessment_id).repository_ref_id)
             candidates = tuple(_with_package(self._validate(c)) for c in candidates)
             catalog: dict[str, UUID] = {}
@@ -434,7 +434,7 @@ class FindingIntake:
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
             moves = uow.decisions.list_moves(list(admitted_at))
-            held = identities_at(uow, admitted_at, moves, own_audit=assessment.id)
+            held = identities_at(uow, self._log, admitted_at, moves, own_audit=assessment.id)
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
             named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
@@ -1164,6 +1164,7 @@ class FindingIntake:
 
 def identities_at(
     uow: TraustUnitOfWork,
+    log: AssessmentLog,
     admitted_at: Mapping[UUID, datetime],
     moves: Sequence[Decision],
     *,
@@ -1179,9 +1180,7 @@ def identities_at(
         by_finding.setdefault(move.finding_id, []).append(move)
     audits = {
         a.id: a
-        for a in uow.assessments.list_by_ids(
-            {m.move_assessment_id for m in moves if m.move_assessment_id}
-        )
+        for a in log.list_by_ids({m.move_assessment_id for m in moves if m.move_assessment_id})
     }
 
     def order(move: Decision) -> tuple[datetime, datetime, UUID]:

@@ -825,7 +825,9 @@ class FindingDecisions:
                 f"triage of assessment {assessment_id}: the database clock is behind its newest "
                 "admission or recorded move; retry once it has passed it"
             )
-        held = identities_at(uow, dict.fromkeys(finding_ids, as_of), moves, own_audit=None)
+        held = identities_at(
+            uow, self._log, dict.fromkeys(finding_ids, as_of), moves, own_audit=None
+        )
         owners: dict[tuple[str | None, str | None], set[UUID]] = {
             identity: set(ids) for identity, ids in held.items()
         }
@@ -895,7 +897,7 @@ class FindingDecisions:
                 # nothing is admitted into the baseline until this triage commits, and every
                 # occurrence and move it reads is dated before the triage, never in its instant
                 # (which reads as after it); waited out before the triage's finding locks
-                uow.assessments.hold_admissions(assessment_id)
+                self._log.hold_admissions(assessment_id)
                 reported = uow.occurrences.list_for_assessment(assessment_id)
                 wait_past_moves(uow, {o.finding_id for o in reported})
                 wait_past(
