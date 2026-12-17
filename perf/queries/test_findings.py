@@ -628,6 +628,19 @@ def test_review_sources_batch_uses_the_finding_index(explained: Profile) -> None
     fast(refs, "idx_finding_external_ref_finding", 5)
 
 
+def test_a_triage_recordings_finding_lock_is_a_primary_key_lookup(explained: Profile) -> None:
+    """Recording a triage locks its baseline's findings (`FindingDecisions._triage_findings`)."""
+
+    def lock(uow: SqlTraustUnitOfWork) -> None:
+        finding = _finding(uow)
+        assert finding.id is not None
+        uow.findings.lock_for_update([finding.id, UUID(int=0)])
+
+    *_, locked = explained(lock)
+    assert any("LockRows" in line for line in locked.plan), locked.plan
+    fast(locked, "finding_pkey", 5)
+
+
 def test_retained_claim_candidate_query_at_volume(explained: Profile) -> None:
     def lookup(unit: SqlTraustUnitOfWork) -> None:
         assert unit.decisions.list_finding_ids_with_claims() == []

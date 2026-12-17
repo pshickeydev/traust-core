@@ -443,6 +443,29 @@ def test_findings_by_ids(seed: Seed) -> None:
     assert seed.uow.findings.list_by_ids([]) == []
 
 
+def test_locked_findings_hold_off_a_change_but_never_a_row_referencing_them(
+    engine: Engine,
+) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite's write intent keeps every other writer out")
+    with SqlTraustUnitOfWork(engine) as setup:
+        seed = Seed(setup)
+        finding, other = seed.finding(), seed.finding()
+        setup.commit()
+    with SqlTraustUnitOfWork(engine) as holder:
+        holder.findings.lock_for_update([other.id, finding.id, uuid4()])
+        with SqlTraustUnitOfWork(engine) as contender:
+            contender.connection.exec_driver_sql("SET lock_timeout = '200ms'")
+            contender.finding_labels.add(Seed(contender).new_finding_label(finding))
+            with pytest.raises(RepositoryError):
+                contender.findings.update(finding.model_copy(update={"title": "changed"}))
+
+
+def test_locking_no_findings_reads_nothing(seed: Seed) -> None:
+    seed.uow.findings.lock_for_update([])
+    seed.uow.findings.lock_for_update([uuid4()])
+
+
 def test_read_by_ids_stays_in_creation_order_across_batches(
     seed: Seed, monkeypatch: pytest.MonkeyPatch
 ) -> None:

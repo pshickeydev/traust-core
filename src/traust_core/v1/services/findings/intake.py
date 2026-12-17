@@ -411,7 +411,7 @@ class FindingIntake:
         identifies none, one for a bound row. Each identity a row is tried by (with
         `advisories`, each one recording may have given it: `recorded_identities`), under every
         URL the repository has had, is looked up exactly among the identities the findings this
-        assessment admitted held when it was admitted (`_identities_at`: a recorded move's
+        assessment admitted held when it was admitted (`identities_at`: a recorded move's
         `from` for a report admitted before it) and retained claims'. Two findings mean two
         identities bind two (an alias stored later names another row's exposure): which one
         recording bound can't be told. A distro row naming none falls back to its key with no
@@ -430,7 +430,8 @@ class FindingIntake:
             assert repository.id is not None
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
-            held = self._identities_at(uow, assessment, admitted_at)
+            moves = uow.decisions.list_moves(list(admitted_at))
+            held = identities_at(uow, admitted_at, moves, own_audit=assessment.id)
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
             named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
@@ -483,54 +484,6 @@ class FindingIntake:
         else:
             legacy = self._identity_key(url, older, undistributed=True)
         return (own,) if legacy == own else (own, legacy)
-
-    def _identities_at(
-        self, uow: TraustUnitOfWork, assessment: Assessment, admitted_at: Mapping[UUID, datetime]
-    ) -> dict[tuple[str, str], set[UUID]]:
-        # contracts 0013 (traust-contracts#221): a move applies to its own audit's report and
-        # to one admitted strictly after its settlement; any other report reads its `from`
-        assert assessment.id is not None
-        findings = uow.findings.list_by_ids(list(admitted_at))
-        moves: dict[UUID, list[Decision]] = {}
-        for move in uow.decisions.list_moves(list(admitted_at)):
-            moves.setdefault(move.finding_id, []).append(move)
-        audits = {
-            a.id: a
-            for a in self._log.list_by_ids(
-                {m.move_assessment_id for ms in moves.values() for m in ms if m.move_assessment_id}
-            )
-        }
-
-        def order(move: Decision) -> tuple[datetime, datetime, UUID]:
-            assert move.created_at is not None and move.move_assessment_id is not None
-            audit = audits[move.move_assessment_id]  # the store's foreign key keeps it
-            assert audit.created_at is not None and audit.id is not None
-            return move.created_at, audit.created_at, audit.id
-
-        def applies(move: Decision) -> bool:
-            assert move.created_at is not None
-            own = move.move_assessment_id == assessment.id
-            return own or admitted_at[move.finding_id] > move.created_at
-
-        held: dict[tuple[str, str], set[UUID]] = {}
-        for finding in findings:
-            assert finding.id is not None
-            # in the order they were settled; one settlement's steps in their audits' order
-            steps = sorted(moves.get(finding.id, ()), key=order)
-            applied = [m for m in steps if applies(m)]
-            if applied:
-                last = applied[-1]
-                assert last.to_fingerprint_algo is not None and last.to_fingerprint is not None
-                identity = (last.to_fingerprint_algo, last.to_fingerprint)
-            elif steps:
-                first = steps[0]
-                assert first.from_fingerprint_algo is not None
-                assert first.from_fingerprint is not None
-                identity = (first.from_fingerprint_algo, first.from_fingerprint)
-            else:
-                identity = (finding.fingerprint_algo, finding.fingerprint)
-            held.setdefault(identity, set()).add(finding.id)
-        return held
 
     def _admitted_at(self, assessment: Assessment) -> dict[UUID, datetime]:
         assert assessment.id is not None
@@ -1204,6 +1157,60 @@ class FindingIntake:
             raise ValidationError(
                 f"finding {finding.id}: a move's audit {audit} is another repository's assessment"
             )
+
+
+def identities_at(
+    uow: TraustUnitOfWork,
+    admitted_at: Mapping[UUID, datetime],
+    moves: Sequence[Decision],
+    *,
+    own_audit: UUID | None,
+) -> dict[tuple[str, str], set[UUID]]:
+    """The identity each finding held when it was admitted (`admitted_at`), from its recorded
+    `moves`: contracts 0013 (traust-contracts#221) applies a move to its own audit's report
+    (`own_audit`) and to one admitted strictly after its settlement; any other reads its
+    `from`."""
+    findings = uow.findings.list_by_ids(list(admitted_at))
+    by_finding: dict[UUID, list[Decision]] = {}
+    for move in moves:
+        by_finding.setdefault(move.finding_id, []).append(move)
+    audits = {
+        a.id: a
+        for a in uow.assessments.list_by_ids(
+            {m.move_assessment_id for m in moves if m.move_assessment_id}
+        )
+    }
+
+    def order(move: Decision) -> tuple[datetime, datetime, UUID]:
+        assert move.created_at is not None and move.move_assessment_id is not None
+        audit = audits[move.move_assessment_id]  # the store's foreign key keeps it
+        assert audit.created_at is not None and audit.id is not None
+        return move.created_at, audit.created_at, audit.id
+
+    def applies(move: Decision) -> bool:
+        assert move.created_at is not None
+        own = own_audit is not None and move.move_assessment_id == own_audit
+        return own or admitted_at[move.finding_id] > move.created_at
+
+    held: dict[tuple[str, str], set[UUID]] = {}
+    for finding in findings:
+        assert finding.id is not None
+        # in the order they were settled; one settlement's steps in their audits' order
+        steps = sorted(by_finding.get(finding.id, ()), key=order)
+        applied = [m for m in steps if applies(m)]
+        if applied:
+            last = applied[-1]
+            assert last.to_fingerprint_algo is not None and last.to_fingerprint is not None
+            identity = (last.to_fingerprint_algo, last.to_fingerprint)
+        elif steps:
+            first = steps[0]
+            assert first.from_fingerprint_algo is not None
+            assert first.from_fingerprint is not None
+            identity = (first.from_fingerprint_algo, first.from_fingerprint)
+        else:
+            identity = (finding.fingerprint_algo, finding.fingerprint)
+        held.setdefault(identity, set()).add(finding.id)
+    return held
 
 
 @dataclass(frozen=True, slots=True)

@@ -798,7 +798,9 @@ def test_an_audit_holding_two_moves_of_one_finding_settles_one_step_onto_its_las
     with SqlTraustUnitOfWork(context.database) as uow:
         intake = context.services().findings.intake
         admitted_at = intake._admitted_at(again)
-        assert intake._identities_at(uow, again, admitted_at) == {("v3", "0" * 64): {old}}
+        moves = uow.decisions.list_moves(list(admitted_at))
+        held = intake_service.identities_at(uow, admitted_at, moves, own_audit=again.id)
+        assert held == {("v3", "0" * 64): {old}}
 
 
 def _direct_move(finding_id: UUID, fingerprint: str) -> IdentityMove:
