@@ -58,8 +58,9 @@ SEVERITY_EVIDENCE_SINCE = "2026-12-21"
 # What Core's record door refuses on a new write is an error for audits dated from this day;
 # earlier ones keep validating (a repo-root location only warns, per the contract's staging).
 CANONICAL_WRITE_SINCE = "2026-12-15"
-# A new audit states the runtime's harness version, which Core's version-gated checks read.
-HARNESS_VERSION_SINCE = "2026-12-17"
+# A new audit states the runtime's harness version, which Core's version-gated checks read;
+# required from the score check's date.
+HARNESS_VERSION_SINCE = SEVERITY_EVIDENCE_SINCE
 _HARNESS_VERSION = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?")
 _EFFORT = "report#/$defs/effort"
 _ELIMINATING = frozenset(

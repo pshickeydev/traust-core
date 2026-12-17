@@ -10,7 +10,11 @@ import pytest
 
 from tests.v1.services.reporting.documents import Doc, valid_report, write
 from traust_core.v1.services.reporting import ReportingService, ReportValidation
-from traust_core.v1.services.reporting.checks import HARNESS_VERSION_SINCE, cross_validate
+from traust_core.v1.services.reporting.checks import (
+    HARNESS_VERSION_SINCE,
+    SEVERITY_EVIDENCE_SINCE,
+    cross_validate,
+)
 
 EARLIER = (date.fromisoformat(HARNESS_VERSION_SINCE) - timedelta(days=1)).isoformat()
 MISSING = (
@@ -68,3 +72,20 @@ def test_reporting_validate_flags_it_on_a_report_file(
 ) -> None:
     (result,) = reporting.validate_reports(write(tmp_path, "x-security-audit.json", _report()))
     assert MISSING.format(None) in result.errors
+
+
+def test_the_cutoff_is_the_score_checks_date() -> None:
+    assert HARNESS_VERSION_SINCE == SEVERITY_EVIDENCE_SINCE == "2026-12-21"
+
+
+@pytest.mark.parametrize(
+    ("day", "additional", "refused"),
+    [
+        ("2026-12-21", {}, True),
+        ("2026-12-21", {"harness_version": "0.61.2garbage"}, True),
+        ("2026-12-21", {"harness_version": "0.1.0-abc1234"}, False),
+        ("2026-12-20", {}, False),
+    ],
+)
+def test_the_cutoff_by_date(day: str, additional: dict[str, object], refused: bool) -> None:
+    assert bool(_errors(_report(day, **additional))) is refused
