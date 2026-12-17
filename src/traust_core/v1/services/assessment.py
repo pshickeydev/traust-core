@@ -93,7 +93,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
-from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, default_line
+from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, Repository, default_line
 from traust_core.v1.models.observation import (
     CHURN_FULL_LINES,
     MAX_CHANGED_FILE_RATIO,
@@ -103,6 +103,7 @@ from traust_core.v1.models.observation import (
     is_first_party,
 )
 from traust_core.v1.models.operations import RecordKind, WorkerId
+from traust_core.v1.models.values import names_other_repository
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.checkout import GitCheckout, NumstatRow
 from traust_core.v1.providers.clock import Clock, SystemClock
@@ -188,6 +189,15 @@ def _extract_component_target(doc: AssessmentArtifact) -> ComponentTarget | None
     normalized_path = normalize_module_path(parsed.module_path)
     normalized_purl = canonical_component_purl(parsed.purl)
     return parsed.model_copy(update={"purl": normalized_purl, "module_path": normalized_path})
+
+
+def _check_stated_repository(doc: AssessmentArtifact, repo: Repository) -> None:
+    # the bytes, never the parsed view; never echo the stated value (it may carry a credential)
+    stated = (json.loads(doc.payload).get("metadata") or {}).get("repository")
+    if names_other_repository(stated, repo.url):
+        raise ValidationError(
+            f"report metadata.repository does not name the recorded repository {repo.url}"
+        )
 
 
 def touches(location: str, paths: Collection[str]) -> bool:
@@ -927,7 +937,7 @@ class AssessmentService:
             contracts.validate_json("threat-model#/$defs/canonical_write", written.payload)
         elif schema == ReportArtifact.schema:
             if kind in _CHECKED_REPORTS:
-                self._check_report(written, kind)
+                self._check_report(written, kind, assessment.repository_ref_id)
             for source in (doc,) if written is doc else (doc, written):
                 document = contracts.validate_json(schema, source.payload)
                 for finding in document["findings"]:
@@ -947,9 +957,11 @@ class AssessmentService:
             raise ConfigError("recording needs assessment and publisher to share a unit of work")
         return written, self._publisher.stage(written)
 
-    def _check_report(self, doc: AssessmentArtifact, kind: AssessmentKind) -> None:
-        """Refuse, before anything is staged, a report of another kind's profile (the checks
-        read the profile) or failing the checks `reporting validate` runs; warnings don't."""
+    def _check_report(
+        self, doc: AssessmentArtifact, kind: AssessmentKind, repository_ref_id: UUID | None
+    ) -> None:
+        """Refuse, before anything is staged, a report of another kind's profile (the checks read
+        it), failing `reporting validate`'s checks (warnings don't) or naming another repository."""
         if self._reporting is None:
             raise ConfigError(f"recording {doc.name} needs Core's report checks (reporting)")
         profile, stated = REPORT_PROFILES[kind], doc.metadata.audit_profile
@@ -971,6 +983,8 @@ class AssessmentService:
                 doc.name,
                 len(checked.warnings),
             )
+        if kind == AssessmentKind.SECURE_CODE_CANONICAL and repository_ref_id is not None:
+            _check_stated_repository(doc, self._inventory.resolve(repository_ref_id)[1])
 
     def _recorded(
         self, assessment: Assessment, schema: str, digests: tuple[str, ...]

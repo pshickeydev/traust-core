@@ -35,6 +35,7 @@ from traust_core.v1.models.vocabulary import ActorKind
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectRef
+from traust_core.v1.services import assessment as assessment_service
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -683,7 +684,10 @@ def test_mismatched_original_report_binding_refuses_before_any_source_or_snapsho
 ) -> None:
     bench.audit(bound_report(bench), AssessmentKind.SECURE_CODE_CANONICAL)
     doc = bound_report(bench, metadata=metadata)
-    audit = bench.audit(doc, AssessmentKind.SECURE_CODE_CANONICAL)
+    with monkeypatch.context() as earlier_core:
+        # recorded before Core compared a report's stated repository: the stores still hold such
+        earlier_core.setattr(assessment_service, "names_other_repository", lambda *_: False)
+        audit = bench.audit(doc, AssessmentKind.SECURE_CODE_CANONICAL)
     before = bench.rows()
 
     def unexpected_io(*args: object, **kwargs: object) -> None:

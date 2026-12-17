@@ -622,6 +622,7 @@ def recorded_audit(context: Context) -> tuple[Any, tuple[UUID, ...]]:
         unbound = seed.finding(repo, fingerprint="a" * 64)
         uow.commit()
     raw = json.loads(json.dumps(AUDIT))
+    raw["metadata"]["repository"] = repo.url
     del raw["metadata"]["additional"]  # a legacy, unstamped report: identity is recomputed
     raw["remediation_roadmap"] = [  # recorded canonically, so priorities are the canonical enum
         {**item, "priority": item["priority"].lower()} for item in raw["remediation_roadmap"]
@@ -749,8 +750,10 @@ def test_a_later_report_less_occurrence_never_hides_the_prose(context: Context) 
     assert view.remediation == rows[0]["remediation"]
 
 
-def report_doc(rows: list[dict[str, Any]]) -> ReportArtifact:
+def report_doc(rows: list[dict[str, Any]], repository: str | None = None) -> ReportArtifact:
     raw = json.loads(json.dumps(AUDIT))
+    if repository is not None:
+        raw["metadata"]["repository"] = repository
     del raw["metadata"]["additional"]
     raw["remediation_roadmap"] = [
         {**item, "priority": item["priority"].lower()} for item in raw["remediation_roadmap"]
@@ -860,7 +863,7 @@ def test_rows_sharing_a_label_each_give_their_own_finding_its_prose(
         uow.commit()
     rows = [{k: v for k, v in f.items() if k != "fingerprint"} for f in AUDIT["findings"]]
     rows[1]["id"] = rows[0]["id"]
-    doc = report_doc(rows)
+    doc = report_doc(rows, repo.url)
     audit = services.assessment.record(
         doc, ref.id, AssessmentKind.SECURE_CODE_CANONICAL, "skill:audit", "1", provenance()
     )

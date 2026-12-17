@@ -158,7 +158,8 @@ class HttpsRepoUrl:
     @classmethod
     def _parse(cls, raw: str) -> HttpsRepoUrl:
         """Structural validation only (scheme, no credentials, owner/repo path); host-agnostic."""
-        if not raw.isascii() or raw != raw.strip() or raw.startswith("-"):
+        # urlsplit silently drops tab/CR/LF, so a control character must refuse before it
+        if not raw.isascii() or not raw.isprintable() or raw != raw.strip() or raw.startswith("-"):
             raise ValidationError(f"repo url has unsafe characters: {raw!r}")
         # urlsplit and its port access raise bare ValueError on malformed netlocs; the parse
         # contract is a typed ValidationError
@@ -169,7 +170,7 @@ class HttpsRepoUrl:
             raise ValidationError(f"repo url is malformed: {raw!r}") from e
         if parts.scheme != "https":
             raise ValidationError(f"repo url must be https: {raw!r}")
-        if parts.username or parts.password or port or parts.query or parts.fragment:
+        if parts.username or parts.password or port is not None or parts.query or parts.fragment:
             raise ValidationError(f"repo url must be host and path only: {raw!r}")
         segments = parts.path.strip("/").removesuffix(".git").split("/")
         if len(segments) < 2 or any(
@@ -210,6 +211,23 @@ class HttpsRepoUrl:
 
     def __str__(self) -> str:
         return f"https://{self.host}/{self.path}"
+
+
+def names_other_repository(stated: object, url: str) -> bool:
+    """Whether a stated https repository is not the https repository `url` (path case folds, as
+    on the forges); one that does not parse names another, any other statement names none."""
+    raw = stated.strip() if isinstance(stated, str) else ""
+    if not raw.lower().startswith("https://"):
+        return False
+    try:
+        recorded = HttpsRepoUrl.parse(url, (urlsplit(url).hostname or "",))
+    except (ValidationError, ValueError):
+        return False  # no https repository to bind a statement to
+    try:
+        named = HttpsRepoUrl.parse(raw, (recorded.host,))
+    except (ValidationError, ValueError):
+        return True
+    return named.path.lower() != recorded.path.lower()
 
 
 @dataclass(frozen=True, slots=True)

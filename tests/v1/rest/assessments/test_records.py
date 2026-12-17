@@ -22,7 +22,7 @@ from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer
 from tests.v1.rest.ops.conftest import runner
 from tests.v1.services import test_assessment_record_findings as reports
-from tests.v1.services.test_assessment_record import REPORT_CHECKS, WHEN
+from tests.v1.services.test_assessment_record import REPORT_CHECKS, REPOSITORIES, WHEN
 from tests.v1.services.test_assessment_record_findings import finding
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.config import RecordingConfig
@@ -93,7 +93,9 @@ def context(engine: Engine, tmp_path: Path) -> Context:
 @pytest.fixture
 def ref(context: Context) -> UUID:
     with SqlTraustUnitOfWork(context.database) as uow:
-        saved = Seed(uow).repository_ref(is_default=True)
+        seed = Seed(uow)
+        repository = seed.repository(url=REPOSITORIES[AssessmentKind.SECURE_CODE_CANONICAL])
+        saved = seed.repository_ref(repository, is_default=True)
         uow.commit()
     assert saved.id is not None
     return saved.id

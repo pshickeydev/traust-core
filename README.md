@@ -1149,7 +1149,15 @@ written, and warnings never refuse. Every secure-code recording runs them (`reco
 kind `secure_code` too), and so does every `container` and `rpm` recording through `record`, so
 Core is the one validator. A container audit's `metadata.repository` is its image pinned by
 digest (`ImageReference`, the container profile); every other audit's, an RPM audit's dist-git
-URL included, is its repository URL. The checks read the profile, so a checked kind's report
+URL included, is its repository URL; a new secure-code write whose https `metadata.repository`
+names a repository other than the one it records on (`names_other_repository`: `HttpsRepoUrl`
+identity with path case folded as on the forges, so `.git`, a trailing slash, host and path case
+fold; a value that does not parse, a port or a control character names another; a repository
+recorded under a URL that is not https has nothing to compare) is refused (422); a replay of a
+recorded report is never re-checked. A leased recording whose `metadata.target` differs from the order's
+server-resolved target (a component order without one, a whole-repository order with one) is the
+report's content, so it is refused as a payload (422, `ValidationError`); the wrong lease holder,
+asset or repository scope stays an authorization refusal (403). The checks read the profile, so a checked kind's report
 must state the one its skill writes (`REPORT_PROFILES`: `container` for a container assessment,
 `rpm` for an RPM one; `code` or none for secure-code). An RPM audit records no PEACH review:
 from harness 0.15.0 the checks require `peach_isolation_review` of code and container audits

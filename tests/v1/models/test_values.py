@@ -13,6 +13,7 @@ from traust_core.v1.models.values import (
     LocalRepoUrl,
     RepoPath,
     TimestampError,
+    names_other_repository,
     to_rfc3339,
 )
 
@@ -48,6 +49,12 @@ def test_repo_url_accepts(raw: str) -> None:
         "https://github.com:not-a-port/org/repo",
         "https://github.com:99999/org/repo",
         "https://[::1/org/repo",
+        "https://github.com:0/org/repo",
+        "https://github.com/org/re\tpo",
+        "https://github.com/org/re\npo",
+        "https://github.com/org/re\rpo",
+        "https://git\thub.com/org/repo",
+        "https://github.com/org/repo\x7f",
     ],
 )
 def test_repo_url_rejects(raw: str) -> None:
@@ -267,3 +274,40 @@ def test_to_rfc3339_keeps_conforming_timestamps_byte_for_byte_and_pads_bare_date
 def test_to_rfc3339_rejects_what_would_need_an_invented_offset_or_coercion(raw: object) -> None:
     with pytest.raises(TimestampError, match="expected RFC 3339"):
         to_rfc3339(raw)
+
+
+RECORDED = "https://github.com/acme/widget"
+
+
+@pytest.mark.parametrize(
+    ("stated", "other"),
+    [
+        (None, False),
+        ("", False),
+        (7, False),
+        (RECORDED, False),
+        (f"{RECORDED}.git", False),
+        (f"{RECORDED}/", False),
+        ("https://GitHub.com/acme/widget", False),
+        ("https://github.com/Acme/Widget", False),
+        ("  https://github.com/acme/widget  ", False),
+        ("file:///tmp/fixtures/widget", False),
+        ("https://github.com/acme/gadget", True),
+        ("https://gitlab.com/acme/widget", True),
+        ("https://token@github.com/acme/widget", True),
+        ("https://github.com", True),
+        ("https://[github.com/acme/widget", True),
+        ("HTTPS://github.com/acme/gadget", True),
+        ("https://github.com:0/acme/widget", True),
+        ("https://github.com/acme/wid\tget", True),
+        ("https://github.com/acme/wid\nget", True),
+    ],
+)
+def test_a_stated_repository_names_another_only_by_a_different_https_identity(
+    stated: object, other: bool
+) -> None:
+    assert names_other_repository(stated, RECORDED) is other
+
+
+def test_nothing_is_compared_against_a_recorded_url_that_is_not_an_https_repository() -> None:
+    assert not names_other_repository(RECORDED, "file:///tmp/widget")
