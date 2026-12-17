@@ -311,6 +311,15 @@ class Inventory:
         with self._uow as uow:
             return uow.repositories.find_private_mirror(repository_id)
 
+    def list_products_of(self, repository_id: UUID) -> list[Product]:
+        """Products with a release that includes any commit of this repository, by slug."""
+        with self._uow as uow:
+            uow.repositories.get(repository_id)
+            refs = [r.id for r in uow.repository_refs.list_for(repository_id) if r.id]
+            releases = {c.release_id for c in uow.components.list_for_refs(refs)}
+            products = {r.product_id for r in uow.releases.list_by_ids(releases)}
+            return sorted(uow.products.list_by_ids(products), key=lambda p: p.slug)
+
     def get_component(self, component_id: UUID) -> Component:
         with self._uow as uow:
             return uow.components.get(component_id)
@@ -1254,13 +1263,7 @@ class PortfolioService:
         return sorted(products.values(), key=lambda p: p.slug)
 
     def list_products_of(self, repository_id: UUID) -> list[Product]:
-        """Products with a release that includes any commit of this repository, by slug."""
-        with self._uow as uow:
-            uow.repositories.get(repository_id)
-            refs = [r.id for r in uow.repository_refs.list_for(repository_id) if r.id]
-            releases = {c.release_id for c in uow.components.list_for_refs(refs)}
-            products = {r.product_id for r in uow.releases.list_by_ids(releases)}
-            return sorted(uow.products.list_by_ids(products), key=lambda p: p.slug)
+        return self.inventory.list_products_of(repository_id)
 
     def list_products_of_all(self, repository_ids: Collection[UUID]) -> dict[UUID, list[Product]]:
         """Each repository's shipping products, by slug, keyed by repository id: the batched

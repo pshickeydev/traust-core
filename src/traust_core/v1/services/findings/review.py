@@ -3,11 +3,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
+
+import pydantic
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ConflictError, ForbiddenError, ValidationError
@@ -29,6 +32,7 @@ from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.vocabulary import (
     ReviewItemStatus,
     ReviewReason,
+    Severity,
 )
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.findings.claims import retained_claim_artifact
@@ -41,43 +45,130 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+class AutoAcceptBar(Model):
+    min_votes: int | None = pydantic.Field(default=None, ge=1)
+    min_confidence: float | None = pydantic.Field(default=None, ge=0, le=10)
+    claimed_severities: frozenset[Severity] | None = pydantic.Field(default=None, min_length=1)
+    require_clean_citations: bool | None = None
+    allow_dissent: bool | None = None
+
+
+class FalsePositiveCountersign(Model):
+    auto_accept: Literal[False] | AutoAcceptBar | None = None
+
+
+class CountersignPolicy(Model):
+    """One level's countersign conditions; an unset field inherits from the level below."""
+
+    false_positive: FalsePositiveCountersign = FalsePositiveCountersign()
+    audit_one_in: int | None = pydantic.Field(default=None, ge=1)
+
+
+class CountersignConfig(Model):
+    default: CountersignPolicy = CountersignPolicy()
+    products: dict[UUID, CountersignPolicy] = pydantic.Field(default_factory=dict)
+    repositories: dict[UUID, CountersignPolicy] = pydantic.Field(default_factory=dict)
+
+
 class ReviewConfig(Model):
     valve_salt_env: str | None = None  # env var holding the audit-valve salt (a secret)
+    countersign: CountersignConfig = CountersignConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CountersignTerms:
+    """A repository's resolved countersign conditions; the defaults are core's shipped rules."""
+
+    auto_accept: bool = True
+    min_votes: int = 2
+    min_confidence: float = 8
+    claimed_severities: frozenset[str] = frozenset({Severity.LOW, Severity.INFORMATIONAL})
+    require_clean_citations: bool = True
+    allow_dissent: bool = False
+    audit_one_in: int = 10
+
+
+SHIPPED_TERMS = CountersignTerms()
+
+_STRICTEST: dict[str, Callable[[list[Any]], Any]] = {
+    "auto_accept": all,
+    "min_votes": max,
+    "min_confidence": max,
+    "claimed_severities": lambda values: frozenset.intersection(*values),
+    "require_clean_citations": any,
+    "allow_dissent": all,
+    "audit_one_in": min,
+}
+
+
+def _conditions(policy: CountersignPolicy) -> dict[str, Any]:
+    """The `CountersignTerms` fields a policy sets explicitly."""
+    bar = policy.false_positive.auto_accept
+    fields: dict[str, Any] = {"audit_one_in": policy.audit_one_in}
+    if bar is False:
+        fields["auto_accept"] = False
+    elif bar is not None:
+        fields |= {"auto_accept": True, **dict(bar)}
+    return {name: value for name, value in fields.items() if value is not None}
 
 
 class ReviewPolicy:
     """Who must look before a machine verdict stands."""
 
-    AUDIT_ONE_IN = 10
-    _CLAIMED_LOW = frozenset({"low", "informational"})
-
-    def __init__(self, valve_salt: str | None = None) -> None:
+    def __init__(
+        self, valve_salt: str | None = None, countersign: CountersignConfig | None = None
+    ) -> None:
         self._salt = valve_salt
+        self._countersign = countersign or CountersignConfig()
+
+    @property
+    def reads_products(self) -> bool:
+        """Whether resolving a repository's terms needs the products that include it."""
+        return bool(self._countersign.products)
+
+    def terms(self, repository_id: UUID, product_ids: Collection[UUID]) -> CountersignTerms:
+        """Per condition: the repository's own policy, else the strictest among its products',
+        else `default`, else the shipped rules."""
+        countersign = self._countersign
+        resolved = _conditions(countersign.default)
+        products = [
+            _conditions(countersign.products[p]) for p in product_ids if p in countersign.products
+        ]
+        for name, strictest in _STRICTEST.items():
+            if values := [p[name] for p in products if name in p]:
+                resolved[name] = strictest(values)
+        if (own := countersign.repositories.get(repository_id)) is not None:
+            resolved |= _conditions(own)
+        return replace(SHIPPED_TERMS, **resolved)
 
     def auto_accepts(
         self,
+        terms: CountersignTerms,
         votes: Mapping[str, int],
         confidence: float | None,
         claimed: str | None,
         lint_clean: bool,
     ) -> bool:
-        """A machine FP may stand without countersign: at least two concurring FP votes and no
-        dissent (no confirming vote and none for not_affected, the other refutation), a clean
-        citation lint, confidence of 8 or more, a low / informational claim. A machine
-        not_affected has no such tier: it always waits for a person."""
+        """A machine FP may stand without countersign when it meets the terms' bar. Dissent is a
+        confirming, hardening or not_affected vote. A machine not_affected has no such tier: it
+        always waits for a person."""
         return (
-            lint_clean
-            and not votes.get("true_positive")
-            and not votes.get("hardening")
-            and not votes.get("not_affected")
-            and votes.get("false_positive", 0) >= 2
-            and (confidence or 0) >= 8
-            and (claimed or "").strip().lower() in self._CLAIMED_LOW
+            terms.auto_accept
+            and (lint_clean or not terms.require_clean_citations)
+            and (
+                terms.allow_dissent
+                or not any(votes.get(k) for k in ("true_positive", "hardening", "not_affected"))
+            )
+            and votes.get("false_positive", 0) >= terms.min_votes
+            and (confidence or 0) >= terms.min_confidence
+            and (claimed or "").strip().lower() in terms.claimed_severities
         )
 
-    def needs_signoff(self, decision: Decision) -> ReviewReason | None:
-        """A salted 1-in-10 sample of auto-accepted FPs goes to a person; with no salt, all of them
-        (an auto-accept tier without an audit valve isn't one)."""
+    def needs_signoff(
+        self, decision: Decision, terms: CountersignTerms = SHIPPED_TERMS
+    ) -> ReviewReason | None:
+        """A salted one-in-`audit_one_in` sample of auto-accepted FPs goes to a person; with no
+        salt, all of them (an auto-accept tier without an audit valve isn't one)."""
         decision = normalize_decision(decision)
         if decision.validity not in REFUTED_VALIDITY or (decision.actor or "").startswith("human:"):
             return None
@@ -88,7 +179,7 @@ class ReviewPolicy:
         digest = hmac.new(self._salt.encode(), decision.statement_key.encode(), hashlib.sha256)
         return (
             ReviewReason.FP_AUDIT_VALVE
-            if int(digest.hexdigest(), 16) % self.AUDIT_ONE_IN == 0
+            if int(digest.hexdigest(), 16) % terms.audit_one_in == 0
             else None
         )
 
@@ -231,9 +322,6 @@ class FindingReview:
         with self._uow as uow:
             uow.findings.get(finding_id)
             return [self._read(row) for row in uow.review_items.list_for_finding(finding_id)]
-
-    def needs_signoff(self, decision: Decision) -> ReviewReason | None:
-        return self._policy.needs_signoff(decision)
 
     def needs_review(self, finding_id: UUID) -> bool:
         with self._uow as uow:

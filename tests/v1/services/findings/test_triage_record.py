@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,11 +21,12 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
-from traust_core.v1.errors import DocumentError, ValidationError
+from traust_core.v1.errors import ConfigError, DocumentError, ValidationError
 from traust_core.v1.models.artifacts import TriageArtifact
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.findings import Finding
 from traust_core.v1.models.integrity import sha256_hex
+from traust_core.v1.models.inventory import Product
 from traust_core.v1.models.vocabulary import SourceType
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories import InMemoryObjectStore, ObjectKey, ObjectRef
@@ -36,12 +37,13 @@ from traust_core.v1.services.artifact_publishing import (
     PublishSpecs,
 )
 from traust_core.v1.services.findings.citations import VerdictCitations
-from traust_core.v1.services.findings.decisions import FindingDecisions
+from traust_core.v1.services.findings.decisions import FindingDecisions, RepositoryProducts
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
-from traust_core.v1.services.findings.review import ReviewPolicy
+from traust_core.v1.services.findings.review import CountersignConfig, ReviewPolicy
 from traust_core.v1.services.ledger import LedgerConfig, LedgerService
 from traust_core.v1.services.lint import Lint
+from traust_core.v1.services.portfolio import Inventory
 
 NOW = datetime(2026, 10, 23, 9, tzinfo=UTC)
 TRIAGE = Path(__file__).parents[3] / "fixtures" / "findings" / "triage"
@@ -101,7 +103,10 @@ def triage(*verdicts: tuple[Finding | None, dict[str, Any]]) -> TriageArtifact:
 
 
 def decisions(
-    engine: Engine, objects: InMemoryObjectStore | None = None, **kw: Any
+    engine: Engine,
+    objects: InMemoryObjectStore | None = None,
+    products: Callable[[SqlTraustUnitOfWork], RepositoryProducts] | None = None,
+    **kw: Any,
 ) -> FindingDecisions:
     uow = SqlTraustUnitOfWork(engine)
     return FindingDecisions(
@@ -113,6 +118,7 @@ def decisions(
         objects=objects or InMemoryObjectStore(),
         review=ReviewPolicy(**kw),
         rating=RatingPolicy(RatingConfig()),
+        products=products(uow) if products else None,
     )
 
 
@@ -771,3 +777,132 @@ def test_a_not_affected_vote_is_dissent_against_auto_accepting_a_false_positive(
     )
     assert (made.validity, made.auto_accept_tier) == ("false_positive", False)
     assert pending(engine, s.findings[0]) == [("analyst_review", True)]
+
+
+def countersign(**levels: Any) -> CountersignConfig:
+    return CountersignConfig.model_validate(levels)
+
+
+NO_AUTO_ACCEPT = {"false_positive": {"auto_accept": False}}
+
+
+def test_each_repository_stamps_the_tier_under_its_own_policy(engine: Engine) -> None:
+    s = scan(engine, 3)
+    strict, sampled_all, unset = s.findings
+    policies = countersign(
+        repositories={
+            str(strict.repository_id): NO_AUTO_ACCEPT,
+            str(sampled_all.repository_id): {"audit_one_in": 1},
+        }
+    )
+    doc = triage(*((f, CLEAN_FP) for f in s.findings))
+    made = {
+        d.finding_id: d
+        for d in decisions(engine, valve_salt="s3cret", countersign=policies).record(
+            s.assessment_id, doc, PROVENANCE, CHECKOUT
+        )
+    }
+    assert {f: made[f.id].auto_accept_tier for f in s.findings} == {
+        strict: False,
+        sampled_all: True,
+        unset: True,
+    }
+    assert pending(engine, strict) == [("analyst_review", True)]
+    assert pending(engine, sampled_all) == [("fp_audit_valve", True)]
+    expected = ReviewPolicy("s3cret").needs_signoff(made[unset.id])
+    assert pending(engine, unset) == ([(expected, True)] if expected else [])
+
+
+def test_a_permissive_policy_auto_accepts_what_the_shipped_bar_refuses(engine: Engine) -> None:
+    s = scan(engine, 2)
+    permissive, shipped = s.findings
+    policies = countersign(
+        repositories={
+            str(permissive.repository_id): {
+                "false_positive": {
+                    "auto_accept": {"allow_dissent": True, "require_clean_citations": False}
+                }
+            }
+        }
+    )
+    dissent_and_broken_citation = {
+        **CLEAN_FP,
+        "vote_breakdown": {**CLEAN_FP["vote_breakdown"], "true_positive": 1},
+        "first_links": ["lib/imaginary.c:12"],
+    }
+    doc = triage(*((f, dissent_and_broken_citation) for f in s.findings))
+    made = {
+        d.finding_id: d.auto_accept_tier
+        for d in decisions(engine, countersign=policies).record(
+            s.assessment_id, doc, PROVENANCE, CHECKOUT
+        )
+    }
+    assert made == {permissive.id: True, shipped.id: False}
+
+
+def test_no_policy_ever_auto_accepts_a_machine_not_affected(engine: Engine) -> None:
+    s = scan(engine, 1)
+    everything = {
+        "min_votes": 1,
+        "min_confidence": 0,
+        "claimed_severities": ["critical", "high", "medium", "low", "informational"],
+        "require_clean_citations": False,
+        "allow_dissent": True,
+    }
+    policies = countersign(default={"false_positive": {"auto_accept": everything}})
+    [made] = decisions(engine, countersign=policies).record(
+        s.assessment_id, triage((s.findings[0], CLEAN_NA)), PROVENANCE, CHECKOUT
+    )
+    assert (made.validity, made.auto_accept_tier) == ("not_affected", False)
+    assert pending(engine, s.findings[0]) == [("analyst_review", True)]
+
+
+class CountingProducts:
+    def __init__(self, uow: SqlTraustUnitOfWork) -> None:
+        self.inventory = Inventory(uow)
+        self.asked: list[Any] = []
+
+    def list_products_of(self, repository_id: Any) -> list[Product]:
+        self.asked.append(repository_id)
+        return self.inventory.list_products_of(repository_id)
+
+
+def test_a_product_policy_applies_to_the_repositories_its_releases_ship(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        shipped, other = seed.repository(), seed.repository()
+        ref = seed.repository_ref(shipped)
+        assessment = seed.assessment(ref)
+        product = seed.product()
+        seed.component(seed.release(product), ref)
+        findings = [
+            seed.finding(repo, fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest())
+            for repo in (shipped, shipped, other)
+        ]
+        for f in findings:
+            seed.occurrence(f, assessment)
+        uow.commit()
+    counting: list[CountingProducts] = []
+
+    def products(uow: SqlTraustUnitOfWork) -> CountingProducts:
+        counting.append(CountingProducts(uow))
+        return counting[-1]
+
+    service = decisions(
+        engine,
+        products=products,
+        countersign=countersign(products={str(product.id): NO_AUTO_ACCEPT}),
+    )
+    doc = triage(*((f, CLEAN_FP) for f in findings))
+    made = {
+        d.finding_id: d.auto_accept_tier
+        for d in service.record(assessment.id, doc, PROVENANCE, CHECKOUT)
+    }
+    assert made == {findings[0].id: False, findings[1].id: False, findings[2].id: True}
+    assert sorted(counting[0].asked, key=str) == sorted([shipped.id, other.id], key=str)
+
+
+def test_product_policies_without_a_product_lookup_refuse_to_start(engine: Engine) -> None:
+    policies = countersign(products={str(uuid4()): NO_AUTO_ACCEPT})
+    with pytest.raises(ConfigError, match="products of a repository"):
+        decisions(engine, countersign=policies)

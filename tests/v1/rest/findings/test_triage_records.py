@@ -219,10 +219,7 @@ def test_native_triage_records_kind_and_review_without_changing_evidence_bytes(
     assert world.context.services().ledger.verify(layer.id).passed
 
 
-@pytest.mark.parametrize("valid_citation", [False, True])
-def test_native_source_citations_control_autoaccept_not_a_client_filesystem_path(
-    world: TriageWorld, valid_citation: bool
-) -> None:
+def false_positive_body(world: TriageWorld, valid_citation: bool = True) -> dict:
     document = json.loads(world.body["payload"])
     document["findings"] = [
         {
@@ -247,13 +244,77 @@ def test_native_source_citations_control_autoaccept_not_a_client_filesystem_path
         input_count=1, true_positives=0, hardening=0, false_positives=1, undetermined=0
     )
     document["summary"]["by_severity"]["high"] = 0
-    body = {**world.body, "payload": json.dumps(document)}
+    return {**world.body, "payload": json.dumps(document)}
+
+
+@pytest.mark.parametrize("valid_citation", [False, True])
+def test_native_source_citations_control_autoaccept_not_a_client_filesystem_path(
+    world: TriageWorld, valid_citation: bool
+) -> None:
+    body = false_positive_body(world, valid_citation)
     response = world.client.post(world.path, json=body, headers=runner(world.context))
     assert response.status_code == 200, response.text
     [decision] = response.json()["decisions"]
     assert decision["validity"] == "false_positive"
     assert decision["actor"] is None
     assert decision["auto_accept_tier"] is valid_citation
+
+
+@pytest.mark.parametrize("transport", ["rest", "in-process"])
+@pytest.mark.parametrize(
+    ("level", "policy", "tier", "reason"),
+    [
+        ("repositories", {"false_positive": {"auto_accept": False}}, False, "analyst_review"),
+        ("products", {"false_positive": {"auto_accept": False}}, False, "analyst_review"),
+        ("repositories", {"audit_one_in": 1}, True, "fp_audit_valve"),
+        ("products", {"audit_one_in": 1}, True, "fp_audit_valve"),
+    ],
+)
+def test_traust_yaml_countersign_policy_decides_the_recorded_tier(
+    world: TriageWorld, transport: str, level: str, policy: dict, tier: bool, reason: str
+) -> None:
+    finding = world.findings[0]
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        seed = Seed(uow)
+        ref_id = uow.assessments.get(world.assessment_id).repository_ref_id
+        product = seed.product()
+        seed.component(seed.release(product), uow.repository_refs.get(ref_id))
+        uow.commit()
+    subject = finding.repository_id if level == "repositories" else product.id
+    world.context.config = world.context.config.model_copy(
+        update={
+            "review": ReviewConfig.model_validate(
+                {
+                    "valve_salt_env": "TRIAGE_TEST_SALT",
+                    "countersign": {level: {str(subject): policy}},
+                }
+            )
+        }
+    )
+    body = false_positive_body(world)
+    if transport == "rest":
+        with TestClient(create_app(world.context), raise_server_exceptions=False) as client:
+            response = client.post(world.path, json=body, headers=runner(world.context))
+        assert response.status_code == 200, response.text
+        [decision] = response.json()["decisions"]
+        assert decision["auto_accept_tier"] is tier
+    else:
+        [made] = (
+            world.context.services()
+            .findings.decisions.record_triage(
+                world.assessment_id,
+                TriageArtifact.parse(body["payload"].encode()),
+                Provenance.model_validate(body["provenance"]),
+                run_order_id=world.order_id,
+                principal=world.principal,
+                lease_generation=body["lease_generation"],
+            )
+            .decisions
+        )
+        assert made.auto_accept_tier is tier
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        [item] = uow.review_items.list_for_finding(finding.id)
+    assert (item.reason, item.status) == (reason, "pending")
 
 
 @pytest.mark.parametrize("fault", ["legacy", "unknown-kind", "wrong-fingerprint", "malformed"])

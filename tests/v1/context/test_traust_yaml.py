@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import boto3
 import pydantic
@@ -24,6 +26,13 @@ from traust_core.v1.errors import ConfigError
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
 from traust_core.v1.repositories.objects import InMemoryObjectStore, ObjectKey
 from traust_core.v1.repositories.objects.s3 import S3ObjectStore
+from traust_core.v1.services.findings.review import (
+    SHIPPED_TERMS,
+    AutoAcceptBar,
+    CountersignConfig,
+    CountersignPolicy,
+    ReviewPolicy,
+)
 
 LIVE_OSV = (
     "version: 1\nsources:\n  osv:\n    tier: live\n    url_template: https://osv.test/{ident}\n"
@@ -582,3 +591,84 @@ def test_the_longest_window_a_century_still_loads(tmp_path: Path) -> None:
         _home(tmp_path, "retention:\n  artifacts:\n    repo-liveness: 36500d\n")
     )
     assert config.retention.artifacts["repo-liveness"] == timedelta(days=36_500)
+
+
+PRODUCT = "6f1c2a8e-3b7d-4c55-9a10-2d4e8b7f0c31"
+REPOSITORY = "0b9e4d72-8a15-4f3c-b6e2-71c0d5a9e844"
+
+
+def test_countersign_policies_match_the_contract() -> None:
+    defs = contracts.config_schema("traust")["$defs"]
+    review = contracts.config_schema("traust")["properties"]["review"]["properties"]
+    assert set(CountersignConfig.model_fields) == _schema_keys(review["countersign"])
+    assert set(CountersignPolicy.model_fields) == _schema_keys(defs["countersign_policy"])
+    assert set(AutoAcceptBar.model_fields) == _schema_keys(defs["auto_accept_bar"])
+
+
+def test_a_traust_yaml_sets_countersign_policies_per_level(tmp_path: Path) -> None:
+    config = Config.from_home(
+        _home(
+            tmp_path,
+            "review:\n"
+            "  countersign:\n"
+            "    default: {audit_one_in: 5}\n"
+            "    products:\n"
+            f"      {PRODUCT}:\n"
+            "        false_positive:\n"
+            "          auto_accept: {min_votes: 3, claimed_severities: [informational]}\n"
+            "    repositories:\n"
+            f"      {REPOSITORY}: {{false_positive: {{auto_accept: false}}}}\n",
+        )
+    )
+    policy = ReviewPolicy(countersign=config.review.countersign)
+    assert policy.terms(UUID(REPOSITORY), [UUID(PRODUCT)]) == replace(
+        SHIPPED_TERMS,
+        auto_accept=False,
+        min_votes=3,
+        claimed_severities=frozenset({"informational"}),
+        audit_one_in=5,
+    )
+    assert policy.terms(uuid4(), [UUID(PRODUCT)]) == replace(
+        SHIPPED_TERMS, min_votes=3, claimed_severities=frozenset({"informational"}), audit_one_in=5
+    )
+
+
+def test_without_a_countersign_section_every_repository_gets_the_shipped_terms(
+    tmp_path: Path,
+) -> None:
+    config = Config.from_home(_home(tmp_path, "review: {valve_salt_env: SALT}\n"))
+    assert config.review.countersign == Config().review.countersign == CountersignConfig()
+    policy = ReviewPolicy(countersign=config.review.countersign)
+    assert policy.terms(uuid4(), [uuid4()]) == SHIPPED_TERMS
+    assert not policy.reads_products
+
+
+@pytest.mark.parametrize(
+    "countersign",
+    [
+        "{products: {my-product: {}}}",
+        "{default: {audit_one_in: 0}}",
+        "{default: {false_positive: {auto_accept: true}}}",
+        "{default: {false_positive: {auto_accept: {min_votes: 0}}}}",
+        "{default: {false_positive: {auto_accept: {min_confidence: 11}}}}",
+        "{default: {false_positive: {auto_accept: {claimed_severities: []}}}}",
+        "{default: {false_positive: {auto_accept: {claimed_severities: [minor]}}}}",
+        "{default: {not_affected: {auto_accept: {}}}}",
+    ],
+    ids=[
+        "product-not-a-uuid",
+        "audit-rate-zero",
+        "auto-accept-true",
+        "no-votes",
+        "confidence-off-scale",
+        "no-severities",
+        "unknown-severity",
+        "not-affected-has-no-tier",
+    ],
+)
+def test_an_invalid_countersign_policy_is_refused(tmp_path: Path, countersign: str) -> None:
+    home = _home(tmp_path, f"review:\n  countersign: {countersign}\n")
+    with pytest.raises(ConfigError, match=CONFIG_FILE):
+        Config.from_home(home)
+    with pytest.raises(pydantic.ValidationError):
+        CountersignConfig.model_validate(yaml.safe_load(countersign))

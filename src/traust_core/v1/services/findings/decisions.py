@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
 import pydantic
@@ -67,7 +67,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
-from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS
+from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, Product
 from traust_core.v1.models.operations import REMEDIATE_FINDING, RecordKind, RunOrder
 from traust_core.v1.models.validation import (
     ValidationAttempt,
@@ -106,7 +106,12 @@ from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.findings.restatement import RestatementPolicy
-from traust_core.v1.services.findings.review import ReviewPolicy, request
+from traust_core.v1.services.findings.review import (
+    SHIPPED_TERMS,
+    CountersignTerms,
+    ReviewPolicy,
+    request,
+)
 from traust_core.v1.services.ledger import LedgerService
 from traust_core.v1.services.lint import Lint, LintContext, LintReport
 from traust_core.v1.services.portfolio import Inventory
@@ -157,6 +162,10 @@ _VALIDITY = {
 PRECEDENTS_PER_FINDING = 3
 
 
+class RepositoryProducts(Protocol):
+    def list_products_of(self, repository_id: UUID) -> list[Product]: ...
+
+
 class FindingDecisions:
     """Decisions are the only writes to a finding's state; every read is a view over them."""
 
@@ -179,9 +188,13 @@ class FindingDecisions:
         cvss: AdvisoryCvssReader | None = None,
         intake: FindingIntake | None = None,
         advisories: StoredAdvisories | None = None,
+        products: RepositoryProducts | None = None,
     ) -> None:
+        if review.reads_products and products is None:
+            raise ConfigError("product countersign policies need the products of a repository")
         self._uow = uow
         self._cvss = cvss
+        self._products = products
         self._intake = intake  # binds a prepared item to its row (`_stated`)
         self._advisories = advisories
         self._inventory = Inventory(uow)
@@ -850,6 +863,10 @@ class FindingDecisions:
                             finding.model_copy(update={"kind": FindingKind(verdict.kind)})
                         )
             uow.commit()
+        terms = {
+            repository_id: self._countersign_terms(repository_id)
+            for repository_id in {finding.repository_id for _, finding in verdicts}
+        }
         recorded, repositories = [], set()
         for verdict, finding in verdicts:
             with self._uow.write() as uow:
@@ -860,6 +877,7 @@ class FindingDecisions:
                     finding,
                     verdict,
                     verdict.id in lint_clean,
+                    terms[finding.repository_id],
                     triage.repository_ref_id,
                 )
                 uow.commit()
@@ -879,6 +897,14 @@ class FindingDecisions:
         return TriageRecordResult(
             assessment_id=triage.id, artifact_id=artifact.id, decisions=recorded
         )
+
+    def _countersign_terms(self, repository_id: UUID) -> CountersignTerms:
+        products = (
+            self._products.list_products_of(repository_id)
+            if self._products is not None and self._review.reads_products
+            else []
+        )
+        return self._review.terms(repository_id, [p.id for p in products if p.id])
 
     def _triage_assessment(
         self,
@@ -1067,6 +1093,7 @@ class FindingDecisions:
         finding: Finding,
         verdict: Any,
         lint_clean: bool,
+        terms: CountersignTerms,
         ref_id: UUID | None = None,
     ) -> Decision | None:
         """A verdict as a decision, or a review item when nothing was proven (undetermined, or a
@@ -1110,6 +1137,7 @@ class FindingDecisions:
             # false_positive, so every machine not_affected waits for a person
             auto_accept_tier=validity == Validity.FALSE_POSITIVE
             and self._review.auto_accepts(
+                terms,
                 {
                     k: getattr(votes, k, 0) or 0
                     for k in ("true_positive", "hardening", "false_positive", "not_affected")
@@ -1122,7 +1150,7 @@ class FindingDecisions:
             ),
             occurred_at=self._clock.now(),
         )
-        return self._state(uow, draft, finding.repository_id)[0]
+        return self._state(uow, draft, finding.repository_id, terms)[0]
 
     def record_assessed(
         self,
@@ -1231,7 +1259,11 @@ class FindingDecisions:
         return recorded
 
     def _state(
-        self, uow: TraustUnitOfWork, draft: Decision, repository_id: UUID
+        self,
+        uow: TraustUnitOfWork,
+        draft: Decision,
+        repository_id: UUID,
+        terms: CountersignTerms = SHIPPED_TERMS,
     ) -> tuple[Decision, bool]:
         self._validate_classifiers(draft)
         draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
@@ -1239,7 +1271,7 @@ class FindingDecisions:
             return normalize_decision(same), False
         draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
         saved = uow.decisions.add_statement(draft)
-        if (reason := self._review.needs_signoff(saved)) is not None:
+        if (reason := self._review.needs_signoff(saved, terms)) is not None:
             request(uow, saved.finding_id, reason, saved.id)
         if self._ledger is not None:
             self._ledger.append_decision(saved, repository_id, sign=False)

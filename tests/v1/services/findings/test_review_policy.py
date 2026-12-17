@@ -1,12 +1,21 @@
-"""The audit valve: a salted, deterministic 1-in-10 sample of auto-accepted false positives."""
+"""The countersign terms, the auto-accept bar and the salted audit valve."""
 
 from __future__ import annotations
 
+from collections.abc import Collection
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
+import pytest
+
 from traust_core.v1.models.findings import Decision
-from traust_core.v1.services.findings.review import ReviewPolicy
+from traust_core.v1.services.findings.review import (
+    SHIPPED_TERMS,
+    CountersignConfig,
+    CountersignTerms,
+    ReviewPolicy,
+)
 
 KEYS = [f"statement-{i}" for i in range(1000)]
 
@@ -45,3 +54,252 @@ def test_unsampled_machine_refutations_still_need_an_analyst() -> None:
     assert policy.needs_signoff(auto_fp("k", auto_accept_tier=False)) == "analyst_review"
     assert policy.needs_signoff(auto_fp("k", validity="confirmed")) is None
     assert policy.needs_signoff(auto_fp("k", actor="human:reviewer")) is None
+
+
+PRODUCT_A, PRODUCT_B = UUID(int=0xA), UUID(int=0xB)
+REPOSITORY = UUID(int=0xC)
+VOTES = {"true_positive": 0, "hardening": 0, "false_positive": 2, "not_affected": 0}
+
+
+def bar(**kw: object) -> dict[str, object]:
+    return {"false_positive": {"auto_accept": kw}}
+
+
+def resolved(
+    countersign: dict[str, object] | None = None, products: Collection[UUID] = ()
+) -> CountersignTerms:
+    config = CountersignConfig.model_validate(countersign or {})
+    return ReviewPolicy(countersign=config).terms(REPOSITORY, products)
+
+
+def test_the_shipped_terms_are_todays_rules() -> None:
+    assert (
+        resolved()
+        == SHIPPED_TERMS
+        == CountersignTerms(
+            auto_accept=True,
+            min_votes=2,
+            min_confidence=8,
+            claimed_severities=frozenset({"low", "informational"}),
+            require_clean_citations=True,
+            allow_dissent=False,
+            audit_one_in=10,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("countersign", "products", "expected"),
+    [
+        ({"default": {"audit_one_in": 5}}, (), {"audit_one_in": 5}),
+        ({"default": bar(min_votes=3)}, (), {"min_votes": 3}),
+        ({"default": {"false_positive": {"auto_accept": False}}}, (), {"auto_accept": False}),
+        (
+            {"default": {"audit_one_in": 5}, "products": {str(PRODUCT_A): {"audit_one_in": 3}}},
+            (PRODUCT_A,),
+            {"audit_one_in": 3},
+        ),
+        (
+            {"default": {"audit_one_in": 5}, "products": {str(PRODUCT_A): {"audit_one_in": 3}}},
+            (PRODUCT_B,),
+            {"audit_one_in": 5},
+        ),
+        (
+            {"products": {str(PRODUCT_A): bar(min_confidence=9)}},
+            (PRODUCT_A,),
+            {"min_confidence": 9},
+        ),
+        (
+            {
+                "default": {"false_positive": {"auto_accept": False}},
+                "products": {str(PRODUCT_A): bar()},
+            },
+            (PRODUCT_A,),
+            {},
+        ),
+        (
+            {"repositories": {str(REPOSITORY): bar(claimed_severities=["informational"])}},
+            (),
+            {"claimed_severities": frozenset({"informational"})},
+        ),
+        (
+            {"repositories": {str(UUID(int=0xD)): {"audit_one_in": 1}}},
+            (),
+            {},
+        ),
+    ],
+    ids=[
+        "default-rate",
+        "default-partial-bar-inherits",
+        "default-no-auto-accept",
+        "product-overrides-default",
+        "unrelated-product-ignored",
+        "product-partial-bar-inherits",
+        "product-bar-re-enables-over-default-false",
+        "repository-partial-bar",
+        "other-repository-ignored",
+    ],
+)
+def test_terms_resolve_per_condition(
+    countersign: dict[str, object], products: tuple[UUID, ...], expected: dict[str, object]
+) -> None:
+    assert resolved(countersign, products) == replace(SHIPPED_TERMS, **expected)
+
+
+def test_the_strictest_value_among_a_repositorys_products_wins() -> None:
+    countersign = {
+        "default": {"audit_one_in": 50, **bar(min_votes=5)},
+        "products": {
+            str(PRODUCT_A): {
+                "audit_one_in": 4,
+                **bar(
+                    min_votes=3,
+                    min_confidence=9,
+                    claimed_severities=["low", "informational", "medium"],
+                    require_clean_citations=False,
+                    allow_dissent=True,
+                ),
+            },
+            str(PRODUCT_B): {
+                "audit_one_in": 7,
+                **bar(
+                    min_votes=2,
+                    min_confidence=8.5,
+                    claimed_severities=["informational", "medium"],
+                    require_clean_citations=True,
+                    allow_dissent=False,
+                ),
+            },
+        },
+    }
+    assert resolved(countersign, (PRODUCT_A, PRODUCT_B)) == CountersignTerms(
+        auto_accept=True,
+        min_votes=3,
+        min_confidence=9,
+        claimed_severities=frozenset({"informational", "medium"}),
+        require_clean_citations=True,
+        allow_dissent=False,
+        audit_one_in=4,
+    )
+
+
+def test_a_product_that_disables_auto_accept_beats_any_other_products_bar() -> None:
+    countersign = {
+        "products": {
+            str(PRODUCT_A): {"false_positive": {"auto_accept": False}},
+            str(PRODUCT_B): bar(min_votes=1),
+        }
+    }
+    terms = resolved(countersign, (PRODUCT_A, PRODUCT_B))
+    assert (terms.auto_accept, terms.min_votes) == (False, 1)
+
+
+def test_products_set_only_the_conditions_they_name() -> None:
+    countersign = {
+        "default": {"audit_one_in": 20},
+        "products": {str(PRODUCT_A): {"audit_one_in": 3}, str(PRODUCT_B): bar(min_votes=4)},
+    }
+    assert resolved(countersign, (PRODUCT_A, PRODUCT_B)) == replace(
+        SHIPPED_TERMS, audit_one_in=3, min_votes=4
+    )
+
+
+def test_the_repositorys_own_policy_overrides_its_products() -> None:
+    countersign = {
+        "products": {str(PRODUCT_A): {"false_positive": {"auto_accept": False}, "audit_one_in": 2}},
+        "repositories": {str(REPOSITORY): bar(min_votes=3)},
+    }
+    assert resolved(countersign, (PRODUCT_A,)) == replace(
+        SHIPPED_TERMS, min_votes=3, audit_one_in=2
+    )
+
+
+def test_only_product_policies_need_the_products_of_a_repository() -> None:
+    assert not ReviewPolicy().reads_products
+    config = CountersignConfig.model_validate({"repositories": {str(REPOSITORY): {}}})
+    assert not ReviewPolicy(countersign=config).reads_products
+    config = CountersignConfig.model_validate({"products": {str(PRODUCT_A): {}}})
+    assert ReviewPolicy(countersign=config).reads_products
+
+
+@pytest.mark.parametrize(
+    ("terms", "votes", "confidence", "claimed", "lint_clean", "auto"),
+    [
+        (SHIPPED_TERMS, VOTES, 8, "low", True, True),
+        (SHIPPED_TERMS, VOTES, 8, " Informational ", True, True),
+        (SHIPPED_TERMS, {**VOTES, "false_positive": 1}, 9, "low", True, False),
+        (SHIPPED_TERMS, {**VOTES, "true_positive": 1}, 9, "low", True, False),
+        (SHIPPED_TERMS, {**VOTES, "hardening": 1}, 9, "low", True, False),
+        (SHIPPED_TERMS, {**VOTES, "not_affected": 1}, 9, "low", True, False),
+        (SHIPPED_TERMS, VOTES, 7.9, "low", True, False),
+        (SHIPPED_TERMS, VOTES, None, "low", True, False),
+        (SHIPPED_TERMS, VOTES, 9, "medium", True, False),
+        (SHIPPED_TERMS, VOTES, 9, None, True, False),
+        (SHIPPED_TERMS, VOTES, 9, "low", False, False),
+        (SHIPPED_TERMS, {}, 9, "low", True, False),
+        (replace(SHIPPED_TERMS, auto_accept=False), VOTES, 10, "low", True, False),
+        (
+            replace(SHIPPED_TERMS, allow_dissent=True),
+            {**VOTES, "true_positive": 1},
+            9,
+            "low",
+            True,
+            True,
+        ),
+        (
+            replace(SHIPPED_TERMS, allow_dissent=True),
+            {**VOTES, "hardening": 2},
+            9,
+            "low",
+            True,
+            True,
+        ),
+        (
+            replace(SHIPPED_TERMS, allow_dissent=True),
+            {**VOTES, "not_affected": 1},
+            9,
+            "low",
+            True,
+            True,
+        ),
+        (replace(SHIPPED_TERMS, require_clean_citations=False), VOTES, 9, "low", False, True),
+        (replace(SHIPPED_TERMS, min_votes=3), VOTES, 9, "low", True, False),
+        (replace(SHIPPED_TERMS, min_confidence=9.5), VOTES, 9, "low", True, False),
+        (replace(SHIPPED_TERMS, min_confidence=0), VOTES, None, "low", True, True),
+        (
+            replace(SHIPPED_TERMS, claimed_severities=frozenset({"medium"})),
+            VOTES,
+            9,
+            "medium",
+            True,
+            True,
+        ),
+        (replace(SHIPPED_TERMS, claimed_severities=frozenset()), VOTES, 9, "low", True, False),
+    ],
+)
+def test_the_auto_accept_bar_follows_the_terms(
+    terms: CountersignTerms,
+    votes: dict[str, int],
+    confidence: float | None,
+    claimed: str | None,
+    lint_clean: bool,
+    auto: bool,
+) -> None:
+    assert ReviewPolicy().auto_accepts(terms, votes, confidence, claimed, lint_clean) is auto
+
+
+def test_audit_one_in_sets_the_sample_rate() -> None:
+    policy = ReviewPolicy("s3cret")
+
+    def sampled_at(one_in: int) -> set[str]:
+        terms = replace(SHIPPED_TERMS, audit_one_in=one_in)
+        return {k for k in KEYS if policy.needs_signoff(auto_fp(k), terms) is not None}
+
+    assert sampled_at(10) == sampled(policy)
+    assert sampled_at(1) == set(KEYS)
+    assert 0 < len(sampled_at(100)) < len(sampled_at(10))
+
+
+def test_without_a_salt_every_auto_accept_is_audited_whatever_the_rate() -> None:
+    terms = replace(SHIPPED_TERMS, audit_one_in=1000)
+    assert all(ReviewPolicy().needs_signoff(auto_fp(k), terms) for k in KEYS[:50])
