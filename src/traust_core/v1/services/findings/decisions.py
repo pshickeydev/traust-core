@@ -816,7 +816,8 @@ class FindingDecisions:
         finding_ids = sorted({o.finding_id for o in before}, key=str)
         if recording:  # a move changes its finding's row before recording it, so it waits here
             uow.findings.lock_for_update(finding_ids)
-        reported = {f.id: f for f in uow.findings.list_by_ids(finding_ids)}
+        findings = uow.findings.list_by_ids(finding_ids)
+        reported = {f.id: f for f in findings}
         moves = uow.decisions.list_moves(finding_ids)
         if recording and any(
             r.created_at is None or r.created_at >= as_of for r in (*occurrences, *moves)
@@ -826,7 +827,7 @@ class FindingDecisions:
                 "admission or recorded move; retry once it has passed it"
             )
         held = identities_at(
-            uow, self._log, dict.fromkeys(finding_ids, as_of), moves, own_audit=None
+            self._log, findings, dict.fromkeys(finding_ids, as_of), moves, own_audit=None
         )
         owners: dict[tuple[str | None, str | None], set[UUID]] = {
             identity: set(ids) for identity, ids in held.items()

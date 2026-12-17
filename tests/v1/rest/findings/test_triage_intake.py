@@ -23,6 +23,7 @@ from traust_core.v1.models.assessment import Assessment
 from traust_core.v1.models.findings import Finding, TriageRecordResult
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey
+from traust_core.v1.repositories.traust.findings.finding import SqlFindingRepository
 from traust_core.v1.services.findings import decisions as decisions_service
 from traust_core.v1.services.findings.decisions import FindingDecisions
 
@@ -204,10 +205,14 @@ def waiting(world: triage.TriageWorld) -> int:
         return int(count.scalar_one())
 
 
-def until_one_waits(world: triage.TriageWorld) -> None:
+def until_one_waits(world: triage.TriageWorld) -> bool:
+    """Whether a session came to wait on a lock within five seconds."""
     deadline = time.monotonic() + 5
-    while waiting(world) == 0 and time.monotonic() < deadline:
+    while waiting(world) == 0:
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.01)
+    return True
 
 
 @pytest.mark.parametrize(
@@ -445,6 +450,7 @@ def test_a_row_admitted_while_a_triage_records_is_read_by_it_never_after_it(
         other = Seed(uow).finding(repository, fingerprint=first.fingerprint)
         uow.commit()
     admitting, committed = threading.Event(), threading.Event()
+    waited: list[bool] = []
 
     def settle() -> None:
         with ExitStack() as stack:  # rolled back and closed however the settler ends
@@ -455,7 +461,7 @@ def test_a_row_admitted_while_a_triage_records_is_read_by_it_never_after_it(
             Seed(settler).occurrence(other, settler.assessments.get(world.assessment_id))
             _move(settler, other, _key("settled"), audit=world.assessment_id, why="rebaseline")
             admitting.set()
-            until_one_waits(world)
+            waited.append(until_one_waits(world))
             settler.commit()
 
     linted = FindingDecisions._triage_lint_clean
@@ -469,6 +475,7 @@ def test_a_row_admitted_while_a_triage_records_is_read_by_it_never_after_it(
     before = rows(world.context)
     response = world.client.post(world.path, json=world.body, headers=runner(world.context))
     assert committed.wait(10)
+    assert waited == [True]  # the triage waited for the admission, never ran beside it
     assert response.status_code == 422, response.text
     assert "didn't report: f001" in response.json()["detail"]
     after = rows(world.context)
@@ -486,11 +493,12 @@ def test_a_move_committed_while_a_triage_records_never_unbinds_it(
     first = world.findings[0]
     original = FindingDecisions._triage_assessment
     committed = threading.Event()
+    waited: list[bool] = []
 
     def commit_once_the_triage_waits(stack: ExitStack, mover: SqlTraustUnitOfWork) -> None:
         with stack:  # rolled back and closed however the mover ends
             stack.callback(committed.set)
-            until_one_waits(world)
+            waited.append(until_one_waits(world))
             mover.commit()
 
     def moving_first(self: FindingDecisions, *args: Any) -> Any:
@@ -507,9 +515,29 @@ def test_a_move_committed_while_a_triage_records_never_unbinds_it(
     monkeypatch.setattr(FindingDecisions, "_triage_assessment", moving_first)
     result = record(world)
     assert committed.wait(10)
+    assert waited == [True]  # the triage waited for the move, never read around it
     assert bound(world, result) == expected(world)
     with SqlTraustUnitOfWork(world.context.database) as uow:
         assert uow.findings.get(first.id).fingerprint == _key("moved")
+
+
+def test_reading_a_triage_reads_its_audits_findings_once(
+    world: triage.TriageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The as-of read takes the audit's findings once and resolves from them, never again per
+    step."""
+    result = record(world)
+    move(world, world.findings[0], _key("moved"))
+    reads: list[int] = []
+    listed = SqlFindingRepository.list_by_ids
+
+    def counted(self: SqlFindingRepository, finding_ids: Any, **kw: Any) -> Any:
+        reads.append(len(list(finding_ids)))
+        return listed(self, finding_ids, **kw)
+
+    monkeypatch.setattr(SqlFindingRepository, "list_by_ids", counted)
+    world.context.services().findings.decisions.intake_bindings(result.assessment_id)
+    assert reads == [len(world.findings)]
 
 
 @pytest.mark.parametrize(

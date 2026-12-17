@@ -799,8 +799,9 @@ def test_an_audit_holding_two_moves_of_one_finding_settles_one_step_onto_its_las
         intake = context.services().findings.intake
         admitted_at = intake._admitted_at(again)
         moves = uow.decisions.list_moves(list(admitted_at))
+        findings = uow.findings.list_by_ids(list(admitted_at))
         held = intake_service.identities_at(
-            uow, intake._log, admitted_at, moves, own_audit=again.id
+            intake._log, findings, admitted_at, moves, own_audit=again.id
         )
         assert held == {("v3", "0" * 64): {old}}
 

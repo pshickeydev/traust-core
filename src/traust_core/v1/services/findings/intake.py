@@ -434,7 +434,8 @@ class FindingIntake:
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
             moves = uow.decisions.list_moves(list(admitted_at))
-            held = identities_at(uow, self._log, admitted_at, moves, own_audit=assessment.id)
+            findings = uow.findings.list_by_ids(list(admitted_at))
+            held = identities_at(self._log, findings, admitted_at, moves, own_audit=assessment.id)
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
             named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
@@ -1163,8 +1164,8 @@ class FindingIntake:
 
 
 def identities_at(
-    uow: TraustUnitOfWork,
     log: AssessmentLog,
+    findings: Sequence[Finding],
     admitted_at: Mapping[UUID, datetime],
     moves: Sequence[Decision],
     *,
@@ -1174,7 +1175,6 @@ def identities_at(
     `moves`: contracts 0013 (traust-contracts#221) applies a move to its own audit's report
     (`own_audit`) and to one admitted strictly after its settlement; any other reads its
     `from`."""
-    findings = uow.findings.list_by_ids(list(admitted_at))
     by_finding: dict[UUID, list[Decision]] = {}
     for move in moves:
         by_finding.setdefault(move.finding_id, []).append(move)
