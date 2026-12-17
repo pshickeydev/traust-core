@@ -15,6 +15,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import IO
 
+from traust_core.v1.providers.clock import Clock, SystemClock
+
 log = logging.getLogger(__name__)
 
 _DEFAULT_MAX_BYTES = 8 << 30
@@ -46,11 +48,18 @@ class GoCache:
     """Go's build and module caches under one LRU size cap, trimmed before a run; a planted
     or unwritable root is refused loudly, never adopted."""
 
-    def __init__(self, root: Path | None = None, *, max_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        root: Path | None = None,
+        *,
+        max_bytes: int | None = None,
+        clock: Clock | None = None,
+    ) -> None:
         self._root = (
             Path(tempfile.gettempdir()) / f"traust-go-cache-{os.getuid()}" if root is None else root
         )
         self._max_bytes = scratch_cap() if max_bytes is None else max_bytes
+        self._clock = clock or SystemClock()
         self._lock = threading.Lock()
         self._next_evict = 0.0  # the first run of a process always trims
         self._usable = self._ensure_root()
@@ -115,7 +124,7 @@ class GoCache:
             unit = _unit(path, self._root)
             seen, size = units.get(unit, (0.0, 0))
             units[unit] = (max(seen, stat.st_atime), size + stat.st_size)
-        now = time.time()
+        now = self._clock.now().timestamp()
         # a tombstone (an interrupted eviction) goes first; nothing touched lately goes at all
         candidates = sorted(
             (unit.name.startswith(_TOMB) is False, atime, size, unit)
@@ -173,14 +182,16 @@ def _evict(unit: Path, *, root: Path) -> bool:
         return _unlink(unit, root=root)
     tomb = unit if unit.name.startswith(_TOMB) else unit.with_name(f"{_TOMB}{unit.name}")
     if tomb != unit:
+        if tomb.exists() and not _evict(tomb, root=root):
+            return False  # an earlier interrupted eviction's tombstone goes first, or nothing does
         try:
             unit.rename(tomb)
         except OSError:
             with suppress(OSError):
                 unit.parent.chmod(unit.parent.stat().st_mode | stat.S_IWUSR)
                 unit.rename(tomb)
-        if not tomb.exists():
-            return False
+        if unit.exists():
+            return False  # still live: none of its bytes count as removed
     entries = [tomb, *_real_entries(tomb)] if tomb.is_dir() else [tomb]
     gone = all(_unlink(e, root=root) for e in entries if e.is_file())
     for directory in sorted((e for e in entries if e.is_dir()), key=lambda e: -len(e.parts)):

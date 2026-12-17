@@ -193,3 +193,14 @@ def test_an_interrupted_eviction_leaves_only_a_tombstone_the_next_trim_removes(
     _file(tomb / "a.go", 10, atime=time.time())  # however fresh: Go never reads it
     GoCache(root=tmp_path, max_bytes=1 << 30).evict()
     assert not tomb.exists()
+
+
+def test_a_leftover_tombstone_never_passes_for_the_live_modules_eviction(tmp_path: Path) -> None:
+    """Qodo #588: a cut eviction's tombstone (empty dirs) and the module Go re-extracted under
+    the same name - the tombstone goes first, then the live module really goes."""
+    parent = tmp_path / "go-mod" / "example.com"
+    (parent / ".evicting-lib@v1.0.0" / "sub").mkdir(parents=True)
+    live = _file(parent / "lib@v1.0.0" / "a.go", 600, atime=_OLD)
+    GoCache(root=tmp_path, max_bytes=100).evict()
+    assert not live.exists() and not (parent / "lib@v1.0.0").exists()
+    assert not any(p.name.startswith(".evicting-") for p in tmp_path.rglob("*"))
