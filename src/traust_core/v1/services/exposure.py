@@ -295,6 +295,9 @@ _PROBE_UNCOVERED: dict[str, frozenset[Ecosystem]] = {
 }
 _LEGACY_UNCOVERED = frozenset({Ecosystem.DOCKER, Ecosystem.PYPI, Ecosystem.GO})
 IMPACT_ASSESSOR = "impact-analysis"
+# Bump when a rule changes what an impact analysis can decide: a degraded run recorded under an
+# older version is due again, as a manifest scan from an older probe is rescanned.
+IMPACT_ANALYSIS_VERSION = "4"
 SUPPLY_CHAIN = "supply-chain"
 DEEP_SCAN_CAP = 100  # more commits than this: SBOM evidence now, deep scans staged by an operator
 # Sweep order and the --min-severity floor; unrated (no declared severity) ranks below low.
@@ -353,7 +356,7 @@ _STATE_RANK = {
     ImpactState.STALE: 5,
     ImpactState.NO_SBOM: 5,
     ImpactState.COVERAGE_UNKNOWN: 5,
-    ImpactState.NOT_IN_ECOSYSTEM: 3,
+    ImpactState.NOT_A_DEPENDENCY: 3,
     ImpactState.NOT_OBSERVED: 2,
     ImpactState.VERSION_NOT_IN_RANGE: 1,
     ImpactState.NOT_IMPORTED: 0,
@@ -367,7 +370,7 @@ _JUDGED = frozenset(
         ImpactState.NOT_OBSERVED,
         ImpactState.VERSION_NOT_IN_RANGE,
         ImpactState.NOT_IMPORTED,
-        ImpactState.NOT_IN_ECOSYSTEM,
+        ImpactState.NOT_A_DEPENDENCY,
     }
 )
 # The safe answers: each holds only once every other advisory ecosystem's absence is covered.
@@ -1350,7 +1353,7 @@ class ExposureService:
             member.doc,
             AssessmentKind.IMPACT,
             IMPACT_ASSESSOR,
-            str(member.doc.metadata.harness_version),
+            IMPACT_ANALYSIS_VERSION,
             occurred_at,
             _impact_status(member.ecosystem, member.evidence, member.classification),
             run_order_id=run_order_id,
@@ -1756,6 +1759,10 @@ class ExposureService:
                 "affected": _joined_packages(record, named),
                 "package_sources": tuple(
                     dict.fromkeys(alias.source for alias in named if alias != record)
+                ),
+                # one vulnerability's git ranges: a record and its aliases' fix commits
+                "fixed_commits": tuple(
+                    dict.fromkeys(url for alias in records for url in alias.fixed_commits)
                 ),
             }
         )
@@ -3045,7 +3052,7 @@ class ExposureService:
                     )
                 )
             else:
-                answers.append(_Answer(ref_id, ImpactState.NOT_IN_ECOSYSTEM))
+                answers.append(_Answer(ref_id, ImpactState.NOT_A_DEPENDENCY))
 
         return answers, recorded
 
@@ -3218,6 +3225,7 @@ class ExposureService:
             else _degraded_runs(
                 (r.analysis.repository_ref_id, r.analysis.advisory_id, r.at[0], r.status)
                 for r in analyses
+                if r.version == IMPACT_ANALYSIS_VERSION  # an older version's run settles nothing
             )
         )
         if settled:
@@ -3297,9 +3305,14 @@ class ExposureService:
         found: Mapping[UUID, AffectedPackage],
         recorded: dict[_Member, _Recorded],
     ) -> bool:
-        """Whether an analysis at this head would deepen any held pin's answer."""
+        """Whether an analysis at this head would deepen any held pin's answer: the answer
+        rests on the manifest alone or on a run the read can't use, or the pin's run degraded
+        under an older analysis version, whose rules a rerun may now decide."""
         for dep in pins:
             package = packages[dep.package_id]
+            prior = _pin_record(Ecosystem(package.ecosystem), package.name, dep.version, recorded)
+            if _stale(prior):
+                return True
             state, _, evidence, gap = self._pin_outcome(
                 Ecosystem(package.ecosystem),
                 package.name,
@@ -3481,6 +3494,10 @@ class ExposureService:
         on the manifest."""
         if in_range is None:
             found = _pin_record(ecosystem, name, version, recorded)
+            if (ordered := _ordered_by_run(found)) is not None:
+                # the run placed this commit against the advisory's range (the repository is
+                # the package: its history against the fix commits): judged as an ordered pin
+                return ExposureService._pin_outcome(ecosystem, name, version, ordered, recorded)
             state = _RECORDED_STATE.get(found.analysis.classification) if found else None
             if found is not None and state is not None:
                 level = _recorded_evidence(found, state)
@@ -3897,6 +3914,7 @@ class ExposureService:
                         classification=ImpactClassification(doc.repos[0].classification),
                     ),
                     assessment.status,
+                    assessment.assessor_version,
                 )
             )
         if unkept:
@@ -4530,6 +4548,7 @@ class _Recorded:
     doc: ImpactAnalysisArtifact
     analysis: ImpactAnalysis
     status: str  # the assessment's: degraded names a run that observed nothing
+    version: str  # the assessment's analysis version (IMPACT_ANALYSIS_VERSION when current)
 
 
 def _provenance(
@@ -4723,6 +4742,23 @@ def _observed(found: _Recorded | None) -> ImpactEvidence | None:
     except (IndexError, AttributeError):
         return None
     return ImpactEvidence.model_validate(evidence, from_attributes=True)
+
+
+def _stale(found: _Recorded | None) -> bool:
+    """A degraded run recorded under an older analysis version than this core's."""
+    return (
+        found is not None
+        and found.status == ASSESSMENT_DEGRADED
+        and found.version != IMPACT_ANALYSIS_VERSION
+    )
+
+
+def _ordered_by_run(found: _Recorded | None) -> bool | None:
+    """The range order a recorded run established for a pin the manifest couldn't order: the
+    repository's own history against the advisory's fix commits. None when it established
+    none."""
+    observed = _observed(found)
+    return observed.l1_version_in_range if observed is not None else None
 
 
 def _owes_reachability(ecosystem: Ecosystem, found: _Recorded | None) -> bool:

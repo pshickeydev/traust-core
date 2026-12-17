@@ -70,6 +70,7 @@ from traust_core.v1.repositories.objects import (
 )
 from traust_core.v1.services.exposure import (
     FILING_RULE,
+    IMPACT_ANALYSIS_VERSION,
     REACHED_THROUGH,
     SHARED_FIX,
     UNKNOWN_COVERAGE,
@@ -257,10 +258,11 @@ def test_the_recorded_sample_against_the_real_grpc_advisory(engine: Engine) -> N
     assert exposure.record(app.id, doc, provenance()) == recorded
     with SqlTraustUnitOfWork(engine) as uow:
         assessment = uow.assessments.get(recorded.assessment_id)
+        # the analysis version core stamps; the harness's stays in the document's metadata
         assert (assessment.kind, assessment.assessor, assessment.assessor_version) == (
             "impact",
             "impact-analysis",
-            "1.0.0-abc1234",
+            IMPACT_ANALYSIS_VERSION,
         )
         artifact = uow.artifacts.get(recorded.artifact_id)
         assert (artifact.assessment_id, artifact.kind) == (assessment.id, "impact-analysis")
@@ -760,7 +762,7 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
     with SqlTraustUnitOfWork(engine) as uow:
         assessment = uow.assessments.get(recorded.assessment_id)
         assert (assessment.assessor_version, assessment.occurred_at) == (
-            "1.0.0-l4",
+            IMPACT_ANALYSIS_VERSION,
             reported.occurred_at,
         )
         artifact = uow.artifacts.get(recorded.artifact_id)

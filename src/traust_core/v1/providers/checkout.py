@@ -64,6 +64,21 @@ class GitCheckout:
             == 0
         )
 
+    def contains(self, checkout: Path, ancestor: str, commit: str) -> bool | None:
+        """Whether `ancestor` is in `commit`'s history; None when this checkout can't say (a
+        shallow clone, or git refused). A full history that lacks the commit doesn't hold it."""
+        if not (_SHA.fullmatch(ancestor) and _SHA.fullmatch(commit)):
+            raise ValidationError(f"not a commit sha: {ancestor!r} or {commit!r}")
+        if self._git(checkout, "rev-parse", "--is-shallow-repository", check=False).strip() != (
+            "false"
+        ):
+            return None
+        if not self.reachable(checkout, ancestor):
+            return False
+        ask = ["git", "-C", str(checkout), *HARDENED, "merge-base", "--is-ancestor"]
+        code = self._runner.run([*ask, ancestor, commit], check=False).returncode
+        return {0: True, 1: False}.get(code)
+
     def numstat(self, checkout: Path, anchor: str) -> list[NumstatRow]:
         """Lines added and deleted per file, `anchor..HEAD`; binary files count 0."""
         rows = []

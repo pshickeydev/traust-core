@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -1012,3 +1013,65 @@ def test_a_reader_sees_one_short_reason_and_the_record_keeps_every_guard() -> No
         "options (e2e, plan9, windows and 2 more)"
     )
     assert f"guarded by {', '.join(guards)}" in notes
+
+
+class GitRunner(Runner):
+    """`Runner`, with git run for real against the test's own repository."""
+
+    def run(
+        self,
+        argv: list[str],
+        *,
+        check: bool = True,
+        cwd: Path | None = None,
+        max_output_bytes: int | None = None,
+    ) -> ProcessResult:
+        if argv[0] != "git":
+            return super().run(argv, check=check, cwd=cwd, max_output_bytes=max_output_bytes)
+        done = subprocess.run(argv, capture_output=True, check=False)
+        return ProcessResult(tuple(argv), done.returncode, done.stdout, done.stderr, 0.01)
+
+
+def _commit(repo: Path, message: str) -> str:
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(
+        [*git, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", message],
+        check=True,
+    )
+    return subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, check=True, text=True
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize(
+    ("at_fix", "decided"), [(True, ImpactClassification.VERSION_NOT_IN_RANGE), (False, None)]
+)
+def test_the_repository_that_is_the_advisorys_package_is_judged_by_its_history(
+    tmp_path: Path, at_fix: bool, decided: ImpactClassification | None
+) -> None:
+    """etcd scanned for an etcd advisory: the module points at its own code, so govulncheck
+    can't speak; the advisory's fix commit in this commit's history decides instead."""
+    write(  # a multi-module repository: the advisory's module is declared below the root
+        tmp_path,
+        {"go.mod": "module example.test/root\n\ngo 1.21\n", "grpc/go.mod": f"module {GRPC}\n"},
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    before = _commit(tmp_path, "vulnerable")
+    fix = _commit(tmp_path, "the fix")
+    looked_for = query()
+    looked_for = looked_for.model_copy(
+        update={
+            "advisory": looked_for.advisory.model_copy(
+                update={"fixed_commits": (f"https://github.com/grpc/grpc-go/commit/{fix}",)}
+            )
+        }
+    )
+    runner = GitRunner(recorded("replaced"), module=GRPC)
+    request = AnalysisRequest(looked_for, tmp_path, fix if at_fix else before)
+    found = analyzer(runner).run(request, ()).evidence
+    assert found.l1_version_in_range is (not at_fix)
+    assert ("is in this history" if at_fix else "no fix commit of the advisory") in (
+        found.notes or ""
+    )
+    if decided is not None:
+        assert found.classification() is decided

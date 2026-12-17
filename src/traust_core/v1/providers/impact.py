@@ -4,6 +4,7 @@ tool — and the pipeline registry they register into."""
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -14,9 +15,11 @@ from urllib.parse import urlsplit
 from traust_core.v1.errors import ServiceError, ValidationError
 from traust_core.v1.models.candidate_formats import govulncheck_records
 from traust_core.v1.models.dependencies import (
+    AdvisoryRecord,
     ImpactEvidence,
     ImpactQuery,
 )
+from traust_core.v1.models.fix_commits import fix_commits
 from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
@@ -28,6 +31,7 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers import CONTROL_BYTES
 from traust_core.v1.providers.analysis import AnalysisRequest, Step, StepResult
 from traust_core.v1.providers.base import Readiness
+from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.process import (
     ProcessMemoryCap,
@@ -306,6 +310,7 @@ _UNANALYZED = "unanalyzed: "
 _SCANNED_WITH = "scanned with "
 _GUARDS_NAMED = 3
 
+_MODULE_LINE = re.compile(r"(?m)^\s*module\s+(\S+)")
 _PACKAGE_CLAUSE = re.compile(r"(?m)^\s*package\s+[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -440,6 +445,20 @@ def _replaces_module(text: str, module: str) -> bool:
             fields = line.split()
             # only the left side names what is replaced
             if fields and fields[0] == module and "=>" in fields:
+                return True
+    return False
+
+
+def _defines_module(workspace: Path, module: str) -> bool:
+    """Whether the checkout itself defines `module`: a go.mod anywhere in it (a multi-module
+    repository declares each module in its own directory) declares it. Symlinks, vendored
+    and test-fixture trees are never read."""
+    for directory, subdirs, files in os.walk(workspace):
+        subdirs[:] = [d for d in subdirs if d not in _SKIPPED_DIRS and d != "testdata"]
+        path = Path(directory) / "go.mod"
+        if "go.mod" in files and not path.is_symlink():
+            found = _MODULE_LINE.search(path.read_text(encoding="utf-8", errors="replace"))
+            if found is not None and found[1] == module:
                 return True
     return False
 
@@ -637,6 +656,32 @@ class GovulncheckAnalyzer:
     def ready(self) -> Readiness:
         return self._process.readiness(self.name)
 
+    def _fix_history(
+        self, workspace: Path, advisory: AdvisoryRecord, commit: str | None
+    ) -> StepResult | None:
+        """The repository's own history against the advisory's fix commits (its OSV git ranges
+        and commit references): any of them in this commit's history puts it outside the
+        advisory's range, none of them inside. None when nothing can say: no fix commit named,
+        no commit, a shallow checkout, git not allowed here."""
+        urls = (*advisory.fixed_commits, *advisory.references)
+        shas = sorted({c.sha for c in fix_commits(urls)[0]})
+        if not shas or commit is None:
+            return None
+        git = GitCheckout(self._process)
+        try:
+            held = {sha: git.contains(workspace, sha, commit) for sha in shas}
+        except (ServiceError, ValidationError):
+            return None
+        if fixed := [sha for sha, found in held.items() if found]:
+            in_range, note = False, f"the advisory's fix commit {fixed[0][:12]} is in this history"
+        elif None in held.values():
+            return None
+        else:
+            named = ", ".join(sha[:12] for sha in shas)
+            in_range, note = True, f"no fix commit of the advisory ({named}) is in this history"
+        found = ImpactEvidence(l1_version_in_range=in_range, notes=note)
+        return StepResult(evidence=found, level=found.observed_level(), decided=True, note=note)
+
     def _go_env(self) -> _Toolchain:
         """What the toolchain builds with here, from the toolchain itself; unknown where it
         cannot be asked (missing or not allowed in this runner) — an unknown target can
@@ -799,6 +844,12 @@ class GovulncheckAnalyzer:
             skipped = _unpacked_directories(workspace)
             if guards or skipped:
                 unanalyzed = _unscanned_note(guards, skipped)
+            if _defines_module(workspace, query.package.name) and (
+                history := self._fix_history(workspace, query.advisory, request.commit)
+            ):
+                # the repository is the advisory's package: its history against the advisory's
+                # fix commits decides, not whether it calls its own code
+                return history
             if _replaced_in(workspace, query.package.name, toolchain.gowork):
                 # the scan read other code than the advisory's module: its silence has no
                 # author, so it cannot clear the module

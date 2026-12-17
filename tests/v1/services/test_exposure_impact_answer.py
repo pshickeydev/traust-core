@@ -70,6 +70,7 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher, PublishSpec, PublishSpecs
 from traust_core.v1.services.exposure import (
+    IMPACT_ANALYSIS_VERSION,
     ExposureService,
     StoredPackages,
     _degraded_runs,
@@ -270,7 +271,7 @@ def test_every_state_over_the_tracked_fleet(engine: Engine, tmp_path: Path) -> N
         ImpactState.VERSION_NOT_IN_RANGE: 1,
         ImpactState.NOT_IMPORTED: 1,
         ImpactState.UNRESOLVED_MANIFEST: 1,
-        ImpactState.NOT_IN_ECOSYSTEM: 2,  # the go-scanned default head and the shipped commit
+        ImpactState.NOT_A_DEPENDENCY: 2,  # the go-scanned default head and the shipped commit
         ImpactState.NO_SBOM: 2,  # the unscanned default head and the never-scanned dev line
         ImpactState.STALE: 1,  # the moved default head: its line's SBOM is at the earlier commit
         ImpactState.COVERAGE_UNKNOWN: 1,  # the SBOM given as a document, no scan
@@ -295,7 +296,7 @@ def test_a_complete_answer_names_no_gaps(engine: Engine, tmp_path: Path) -> None
     assert answer.fixable == 0
     assert answer.counts == {
         ImpactState.LIKELY_AFFECTED: 1,
-        ImpactState.NOT_IN_ECOSYSTEM: 1,
+        ImpactState.NOT_A_DEPENDENCY: 1,
     }
 
 
@@ -713,7 +714,7 @@ def test_a_dependency_declared_only_in_setup_py_is_never_absent(
     exposure(engine, tool, objects).ingest_dependencies(head, root)
     answer = exposure(engine, tool, objects, PYPI).impact(CVE)
     assert ImpactState.NOT_IMPORTED not in answer.counts
-    assert ImpactState.NOT_IN_ECOSYSTEM not in answer.counts
+    assert ImpactState.NOT_A_DEPENDENCY not in answer.counts
     [row] = answer.branches
     assert (row.state, row.reason) == (ImpactState.UNRESOLVED_MANIFEST, "py/setup.py")
 
@@ -1146,7 +1147,7 @@ def test_go_absence_is_proven_by_a_complete_go_mod_or_none_at_all(
     )
     answer = exposure(engine, tool, objects, GRPC).impact(GRPC.identifier)
     rows = {b.repository_ref_id: b for g in answer.repositories for b in g.branches}
-    assert rows[no_go].state is ImpactState.NOT_IN_ECOSYSTEM  # no go.mod: go isn't used
+    assert rows[no_go].state is ImpactState.NOT_A_DEPENDENCY  # no go.mod: go isn't used
     assert rows[modern].state is ImpactState.NOT_IMPORTED  # go 1.17+: the graph is all listed
     # before go 1.17 go.mod lists direct requirements only: the repository's gap, not ours
     assert (rows[old].state, rows[old].gap) == (
@@ -2023,7 +2024,16 @@ def test_a_lease_lost_between_scopes_keeps_the_first_and_refuses_the_second_whol
     assert len(retried) == len(second)
 
 
-def test_a_degraded_analysis_at_a_head_is_not_due_again(engine: Engine, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("version", "due_again"),
+    [(IMPACT_ANALYSIS_VERSION, False), ("1", True)],
+    ids=["current", "older"],
+)
+def test_a_degraded_analysis_settles_a_head_until_the_analysis_rules_change(
+    engine: Engine, tmp_path: Path, version: str, due_again: bool
+) -> None:
+    """A degraded run isn't retried every pass; one recorded under an older analysis version is
+    due again, as a manifest scan from an older probe is rescanned."""
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
@@ -2045,6 +2055,7 @@ def test_a_degraded_analysis_at_a_head_is_not_due_again(engine: Engine, tmp_path
             kind="impact",
             status="degraded",
             assessor="impact-analysis",
+            assessor_version=version,
             occurred_at=AT,
         )
         assert degraded.id is not None
@@ -2062,8 +2073,8 @@ def test_a_degraded_analysis_at_a_head_is_not_due_again(engine: Engine, tmp_path
         service._attach_document(uow, degraded, ImpactAnalysisArtifact.from_document(payload))
         uow.commit()
 
-    # the run degraded: the pass doesn't retry this head; only an Investigate's order reopens it
-    assert service.evidence_due([head])[head] == ()
+    # degraded under the current rules: only a new head or an Investigate's order reopens it
+    assert service.evidence_due([head])[head] == ((CVE,) if due_again else ())
 
 
 def test_a_run_is_degraded_when_any_member_is_whatever_the_row_order() -> None:
