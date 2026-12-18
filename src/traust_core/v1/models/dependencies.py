@@ -202,6 +202,9 @@ class Dependency(AppendOnly):
     package_id: UUID
     version: str
     direct: bool
+    # the package a manifest's replace builds in this pin's place (a fork); never cleared on
+    # the declared version (contracts 0015)
+    replacement_package_id: UUID | None = None
 
 
 class RefDependency(Model):
@@ -296,6 +299,7 @@ class SbomEntry(Model):
     name: str
     version: Version
     direct: bool
+    replaced_by: str | None = None  # the module a manifest's replace builds instead (a fork)
 
 
 class SbomContents(Model):
@@ -308,7 +312,13 @@ class SbomContents(Model):
     @property
     def digest(self) -> str:
         """Of the normalized package list, not the document, whose bytes change every run."""
-        lines = sorted({f"{e.ecosystem}\t{e.name}\t{e.version}\t{e.direct}" for e in self.entries})
+        lines = sorted(
+            {
+                f"{e.ecosystem}\t{e.name}\t{e.version}\t{e.direct}"
+                + (f"\t{e.replaced_by}" if e.replaced_by else "")
+                for e in self.entries
+            }
+        )
         return sha256_hex("\n".join(lines).encode())
 
 

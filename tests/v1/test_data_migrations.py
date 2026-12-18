@@ -498,11 +498,12 @@ def test_a_replica_only_advisory_guard_never_proves_0012(tmp_path: Path) -> None
 
 
 def _without_0014(conn: sa.Connection, sqlite: bool) -> None:
-    """A store back to its shape before 0014 (assessment_impact), so the prefix walk
-    reports the 0012/0013 partial carriage these tests construct, not 0014."""
-    conn.exec_driver_sql(
-        "DROP TABLE assessment_impact" if sqlite else "DROP TABLE traust.assessment_impact"
-    )
+    """A store back to its shape before 0014 (assessment_impact) and 0015 (the dependency
+    replacement link), so the prefix walk reports the 0012/0013 partial carriage these tests
+    construct, not a later script."""
+    schema = "" if sqlite else "traust."
+    conn.exec_driver_sql(f"DROP TABLE {schema}assessment_impact")
+    conn.exec_driver_sql(f"ALTER TABLE {schema}dependency DROP COLUMN replacement_package_id")
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
@@ -658,6 +659,7 @@ def test_a_sqlite_store_with_part_of_0012_and_no_0013_replays_it(tmp_path: Path)
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
         "0014_assessment_impact",
+        "0015_dependency_replacement",
     ]
 
 

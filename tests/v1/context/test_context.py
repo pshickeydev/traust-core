@@ -606,13 +606,14 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
 
     applied = context.apply_db_upgrades(allow_destructive=True)
-    assert [upgrade.name for upgrade in applied][-6:] == [
+    assert [upgrade.name for upgrade in applied][-7:] == [
         "0009_artifact_role",
         "0010_artifact_role_report",
         "0011_finding_package",
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
         "0014_assessment_impact",
+        "0015_dependency_replacement",
     ]
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
@@ -637,6 +638,7 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
         "0014_assessment_impact",
+        "0015_dependency_replacement",
     ]
     assert pending[0].destructive  # the reason is visible before the apply refuses
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
@@ -687,6 +689,7 @@ def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_t
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
         "0014_assessment_impact",
+        "0015_dependency_replacement",
     ]
 
 
@@ -795,6 +798,7 @@ def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_00
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
         "0014_assessment_impact",
+        "0015_dependency_replacement",
     ]
     reopened = Context(Config(home=tmp_path)).database  # opening is the consent
     with reopened.connect() as connection:

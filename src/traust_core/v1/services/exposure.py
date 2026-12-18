@@ -670,9 +670,21 @@ class ExposureService:
         packages = uow.packages.get_or_add_many(
             [Package(ecosystem=e.ecosystem, name=e.name) for e in contents.entries]
         )
+        # a replaced pin links the package that builds in its place (contracts 0015)
+        targets = sorted({e.replaced_by for e in contents.entries if e.replaced_by})
+        stored = uow.packages.get_or_add_many(
+            [Package(ecosystem=Ecosystem.GO, name=package_name(Ecosystem.GO, n)) for n in targets]
+        )
+        replacements = {n: p.id for n, p in zip(targets, stored, strict=True)}
         uow.dependencies.add_many(
             [
-                Dependency(sbom_id=sbom.id, package_id=p.id, version=e.version, direct=e.direct)
+                Dependency(
+                    sbom_id=sbom.id,
+                    package_id=p.id,
+                    version=e.version,
+                    direct=e.direct,
+                    replacement_package_id=replacements.get(e.replaced_by or ""),
+                )
                 for e, p in zip(contents.entries, packages, strict=True)
                 if p.id is not None
             ]
@@ -3368,7 +3380,7 @@ class ExposureService:
                 Ecosystem(package.ecosystem),
                 package.name,
                 dep.version,
-                found[dep.package_id].affects(Version(dep.version)),
+                _pin_in_range(dep, found[dep.package_id]),
                 recorded,
             )
             if _deepens(state, evidence, gap):
@@ -3466,7 +3478,7 @@ class ExposureService:
             for d in carried
             if d.package_id in named and (d.package_id, d.version) not in direct_pins
         ]
-        verdicts = [named[d.package_id].affects(Version(d.version)) for d, _ in held]
+        verdicts = [_pin_in_range(d, named[d.package_id]) for d, _ in held]
         evidence: DependencyEvidenceLevel | None = None
         gap: ImpactGap | None = None
         if not held:
@@ -4919,31 +4931,46 @@ def _recorded_evidence(recorded: _Recorded, state: ImpactState) -> DependencyEvi
 def _hold_replaced(
     contents: SbomContents, pins: Sequence[tuple[str, Version, str, bool]]
 ) -> SbomContents:
-    """The declared pins a go.mod or go.work replace points at other code, held at the
-    version the manifest declares when the scan dropped them: the declared identity never
-    reads absent, so the in-range check runs on the declared pin."""
-    scanned = {(e.ecosystem, e.name, e.version) for e in contents.entries}
-    go_scanned = [e for e in contents.entries if e.ecosystem is Ecosystem.GO]
-    held: list[SbomEntry] = []
+    """The declared pins a go.mod or go.work replace points at other code, each naming the
+    module that builds in its place (`replaced_by`, stored as a link to that package): held at
+    the version the manifest declares when the scan dropped them, so the declared identity
+    never reads absent and the in-range check runs on the declared pin, which never clears
+    it (a fork is judged on its own code)."""
+    entries = list(contents.entries)
     for module, version, target, direct in pins:
-        if (Ecosystem.GO, module, version) in scanned:
-            continue
+        replacement = target.split()[0]
         # Go's v is optional: a scanned row at the same release is the same dependency
-        if any(
-            e.name == module and _same_version(e.version, version, Ecosystem.GO) for e in go_scanned
-        ):
+        at = next(
+            (
+                i
+                for i, e in enumerate(entries)
+                if e.ecosystem is Ecosystem.GO
+                and e.name == module
+                and _same_version(e.version, version, Ecosystem.GO)
+            ),
+            None,
+        )
+        if at is not None:
+            entries[at] = entries[at].model_copy(update={"replaced_by": replacement})
             continue
-        scanned.add((Ecosystem.GO, module, version))
-        held.append(SbomEntry(ecosystem=Ecosystem.GO, name=module, version=version, direct=direct))
+        entries.append(
+            SbomEntry(
+                ecosystem=Ecosystem.GO,
+                name=module,
+                version=version,
+                direct=direct,
+                replaced_by=replacement,
+            )
+        )
         log.info(
             "manifest scan holds %s@%s: go.mod or go.work replaces it with %s",
             module,
             version,
             target,
         )
-    if not held:
+    if entries == list(contents.entries):
         return contents
-    return contents.model_copy(update={"entries": (*contents.entries, *held)})
+    return contents.model_copy(update={"entries": tuple(entries)})
 
 
 def _coverage(unresolved: Sequence[UnresolvedManifest]) -> dict[str, dict[str, str]]:
@@ -4958,12 +4985,20 @@ def _coverage(unresolved: Sequence[UnresolvedManifest]) -> dict[str, dict[str, s
     return shaped
 
 
+def _pin_in_range(dependency: Dependency, statement: AffectedPackage) -> bool | None:
+    """Whether a held pin is in the advisory's range. A replaced pin (a fork) builds other
+    code than its declared version names, so that version never clears it: it reads in range
+    until an analysis of the copy decides (contracts' fork rules)."""
+    found = statement.affects(Version(dependency.version))
+    return True if found is False and dependency.replacement_package_id is not None else found
+
+
 def _in_range(
     dependencies: list[Dependency], named: Mapping[UUID, AffectedPackage | None]
 ) -> bool | None:
     """True when any listed version is affected; None when none is, but one can't be decided."""
     verdicts = {
-        package.affects(Version(d.version)) if (package := named.get(d.package_id)) else None
+        _pin_in_range(d, package) if (package := named.get(d.package_id)) else None
         for d in dependencies
     }
     return True if True in verdicts else None if None in verdicts or not verdicts else False

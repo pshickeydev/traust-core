@@ -1196,6 +1196,54 @@ def test_a_module_replaced_by_a_fork_reads_on_its_declared_pin(
 
 
 @pytest.mark.parametrize(
+    ("replace", "state"),
+    [
+        # the declared v0.31.0 is past the fix, but a fork builds instead: it never clears
+        (
+            "replace golang.org/x/net => example.test/forked-net v0.31.0\n",
+            ImpactState.LIKELY_AFFECTED,
+        ),
+        ("", ImpactState.VERSION_NOT_IN_RANGE),  # the same pin, imported: out of range is safe
+    ],
+)
+def test_a_replaced_pin_is_never_cleared_on_its_declared_version(
+    engine: Engine, tmp_path: Path, replace: str, state: ImpactState
+) -> None:
+    """Before any analysis, a fork pin out of the upstream's range reads in range (manifest
+    likely_affected, so its head is due for an analysis of the copy), linked to the package
+    that builds in its place (contracts 0015); the plain import stays safe."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    components = [{"purl": "pkg:golang/golang.org/x/net@v0.31.0"}]
+    if replace:
+        components = [{"purl": "pkg:golang/example.test/forked-net@v0.31.0"}]
+    tool.raw = json.dumps({"bomFormat": "CycloneDX", "components": components}).encode()
+    service = exposure(engine, tool, objects, X_NET)
+    service.ingest_dependencies(
+        head,
+        go_checkout(
+            tmp_path / "a",
+            "module example.test/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.31.0\n\n"
+            + replace,
+        ),
+    )
+    [group] = service.impact(X_NET.identifier).repositories
+    [row] = group.branches
+    assert row.state is state
+    with SqlTraustUnitOfWork(engine) as uow:
+        upstream = uow.packages.find(Ecosystem.GO, "golang.org/x/net")
+        assert upstream is not None and upstream.id is not None
+        [pin] = uow.dependencies.list_for_package(upstream.id)
+        replacement = (
+            uow.packages.get(pin.replacement_package_id).name
+            if pin.replacement_package_id
+            else None
+        )
+    assert replacement == ("example.test/forked-net" if replace else None)
+
+
+@pytest.mark.parametrize(
     ("target", "fork"),
     [
         ("github.com/example/forked-net v0.35.0-sec.4", True),  # another module: a fork

@@ -25,6 +25,7 @@ DEPENDENCY = TableSpec(
         uuid_column("package_id"),
         text_column("version"),
         sa.Column("direct", sa.Boolean, nullable=False),
+        uuid_column("replacement_package_id", nullable=True),
     ),
     append_only=True,
 )
