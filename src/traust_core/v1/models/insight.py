@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -29,7 +29,7 @@ from traust_core.v1.models.code_facts import LanguageCount
 from traust_core.v1.models.common import TimeBucket, TimeWindow
 from traust_core.v1.models.compliance import ComplianceRollup, DocVariance
 from traust_core.v1.models.cvss import CvssPublisher, StoredCvssSource, vendor_names_publisher
-from traust_core.v1.models.dependencies import ExposureRollup
+from traust_core.v1.models.dependencies import ExposureCounts, ExposureRollup
 from traust_core.v1.models.detection_quality import ComplianceCalibration, CriticalMiss, Scorecard
 from traust_core.v1.models.findings import (
     Decision,
@@ -532,14 +532,25 @@ class PqcVendorRoadmap(ViewModel):
     blocked_external: tuple[str, ...] = ()
 
 
+class ExposureRow(ExposureCounts):
+    """One exposure group as the published views carry it (the view contract's `rollup`)."""
+
+    key: str | None = None
+
+    @classmethod
+    def of_rollups(cls, rollups: Iterable[ExposureRollup]) -> tuple[Self, ...]:
+        fields = set(cls.model_fields)
+        return tuple(cls.model_validate(r.model_dump(include=fields)) for r in rollups)
+
+
 class ExposureDashboard(ViewModel):
     """Dependency exposure from the latest impact analyses as of `as_of`, by advisory, product
     and verdict."""
 
     as_of: datetime
-    by_advisory: tuple[ExposureRollup, ...] = ()
-    by_product: tuple[ExposureRollup, ...] = ()
-    by_classification: tuple[ExposureRollup, ...] = ()
+    by_advisory: tuple[ExposureRow, ...] = ()
+    by_product: tuple[ExposureRow, ...] = ()
+    by_classification: tuple[ExposureRow, ...] = ()
 
 
 class EcosystemReach(Model):
@@ -957,7 +968,7 @@ class ExecutiveSummary(ViewModel):
     hardening_themes: Mapping[str, int] = Field(default_factory=dict)
     languages: tuple[LanguageSeverity, ...] = ()
     privileges: LeastPrivilege
-    exposure: tuple[ExposureRollup, ...] | None = None
+    exposure: tuple[ExposureRow, ...] | None = None
     attack: AttackCoverage | None = None
     pqc: PqcPortfolio | None = None
     pqc_unavailable: str | None = None

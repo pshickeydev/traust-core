@@ -6,13 +6,15 @@ import json
 import logging
 import re
 import threading
-from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -35,8 +37,10 @@ from traust_core.v1.models.artifacts import (
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
+    ASSESSMENT_DEGRADED,
     Artifact,
     Assessment,
+    AssessmentImpact,
     AssessmentKind,
 )
 from traust_core.v1.models.base import Model
@@ -45,6 +49,7 @@ from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBuck
 from traust_core.v1.models.cvss import (
     LEGACY_VENDOR_SOURCE,
     AdvisoryCvss,
+    AuthorityCvss,
     CvssPublisher,
     CvssScore,
     CvssSource,
@@ -58,7 +63,10 @@ from traust_core.v1.models.cvss import (
     score_of,
 )
 from traust_core.v1.models.dependencies import (
+    FILING_RULE,
     Advisory,
+    AdvisoryDependency,
+    AdvisoryFacts,
     AdvisoryIdentifier,
     AdvisoryMatch,
     AdvisoryNames,
@@ -67,19 +75,22 @@ from traust_core.v1.models.dependencies import (
     AdvisorySweep,
     AffectedDependency,
     AffectedPackage,
+    AnalyzerStatus,
     ArtifactSignals,
     ConsumedVersion,
     Dependency,
     DependencyIngest,
+    DependencyVia,
     ExploitSignal,
     ExposureDimension,
     ExposureFilter,
+    ExposurePage,
     ExposureRollup,
     ExposureSeriesPoint,
+    ExposureWindow,
     FeedName,
     FixUptake,
     FixUptakeState,
-    HeldPackage,
     Image,
     ImpactAnalysis,
     ImpactAnswer,
@@ -87,11 +98,14 @@ from traust_core.v1.models.dependencies import (
     ImpactExport,
     ImpactExportRepo,
     ImpactFilter,
+    ImpactGap,
+    ImpactGroupBy,
     ImpactInput,
     ImpactPreparationScope,
     ImpactQuery,
     ImpactScopeMember,
     ImpactState,
+    ImpactVerdict,
     ItemSignals,
     MatchAdjudication,
     MatchAdjudications,
@@ -104,14 +118,20 @@ from traust_core.v1.models.dependencies import (
     Package,
     PackageAdvisories,
     PackageVersion,
+    PendingWork,
+    ProductImpactGroup,
+    ProductMembership,
     ProvenanceCheck,
     ProvenanceMatch,
     RangeStatement,
     RefDependency,
     RefImpact,
+    ReleaseImpactGroup,
+    RepositoryImpactGroup,
     RepositoryReach,
     Sbom,
     SbomContents,
+    SbomEntry,
     ScannerGap,
     ScannerMatch,
     SweepStatus,
@@ -120,13 +140,13 @@ from traust_core.v1.models.dependencies import (
     SymbolResolution,
     SymbolSource,
     SymbolStatus,
+    UnassignedImpact,
     UnresolvedManifest,
     Version,
     VexStatus,
     VulnerableSymbol,
     evidence_rank,
     is_advisory_identifier,
-    package_name,
     parse_advisory_identifier,
     repo_label,
     version_key,
@@ -146,19 +166,29 @@ from traust_core.v1.models.findings import (
     FindingCandidate,
     FindingContext,
     Label,
+    StatedPackage,
 )
 from traust_core.v1.models.fix_commits import changed_functions, fix_commits
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
-from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, RepositoryRef
+from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, Repository, RepositoryRef
 from traust_core.v1.models.operations import (
+    IMPACT_INVESTIGATE,
+    MAX_ORDER_QUERY_IDS,
     AssetName,
     FeedSnapshot,
+    InvestigateAction,
+    InvestigateReason,
+    InvestigationPlan,
     OrderRequest,
+    OrderState,
     PreflightRequest,
+    RepositoryPlan,
     RunBatch,
+    RunOrder,
     WorkerId,
 )
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.models.sbom_formats import parse_sbom
 from traust_core.v1.models.values import CveId, GitSha, HttpsRepoUrl
 from traust_core.v1.models.vocabulary import (
@@ -171,7 +201,8 @@ from traust_core.v1.models.vocabulary import (
     ImpactTier,
     ScannerSeverity,
 )
-from traust_core.v1.providers.analysis import ImpactAnalyzer
+from traust_core.v1.providers import CONTROL_BYTES
+from traust_core.v1.providers.analysis import AnalysisRequest, Step, analyze
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import Clock, SystemClock
 from traust_core.v1.providers.feeds import (
@@ -185,9 +216,12 @@ from traust_core.v1.providers.feeds import (
     rh_cve_records,
     validate_payload,
 )
+from traust_core.v1.providers.impact import STDLIB as GO_STDLIB
+from traust_core.v1.providers.impact import shown_note
 from traust_core.v1.providers.package_source import (
     cargo_requires,
     go_direct_requires,
+    go_replaced_pins,
     requirements_names,
 )
 from traust_core.v1.providers.sources import CheckoutRequest, SourceError, SourceProvider
@@ -201,16 +235,17 @@ from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import (
     AssessmentLog,
+    RedactionPolicy,
     record_artifact,
     stored_bytes,
 )
-from traust_core.v1.services.findings.cvss import effective
+from traust_core.v1.services.findings.cvss import authority_cvss, effective
 from traust_core.v1.services.findings.exposures import exposure_key, stored_name
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.operations import OpsService, PolicyDenied
 from traust_core.v1.services.order_binding import order_binding
-from traust_core.v1.services.portfolio import Inventory, PortfolioService
+from traust_core.v1.services.portfolio import Inventory, PortfolioService, release_key
 from traust_core.v1.services.repo_checkout import RepoCheckoutService
 
 if TYPE_CHECKING:
@@ -271,13 +306,26 @@ _TITLE_STOP = frozenset(
 )
 SBOM_ARTIFACT_KIND = "sbom"
 _MANIFEST_PROBE = "traust-manifest-coverage"
-_MANIFEST_PROBE_VERSION = "3"
+_MANIFEST_PROBE_VERSION = "5"
 # What an older probe's coverage can't speak for: the rules it lacked. Version 2 predates the
 # setup.py / setup.cfg rules, so its PyPI word is unknown (never clean); a pre-probe tool scan
 # also predates the containerfile rule. A rescan by the current probe restores them.
-_PROBE_UNCOVERED: dict[str, frozenset[Ecosystem]] = {"2": frozenset({Ecosystem.PYPI})}
-_LEGACY_UNCOVERED = frozenset({Ecosystem.DOCKER, Ecosystem.PYPI})
+# what each older probe never checked: "4" predates the Go replace link (contracts 0015: its
+# rows hold no replacement_package_id, which there means unknown, not "not replaced"), "3" the
+# Go rule, "2" the PyPI rules too. Their Go answers resting on an absence or a version read
+# coverage_unknown until the current probe rescans them, never safe.
+# TODO: version-aware reads buy little (the next rescan closes the gap) and grow with every
+# rule; prefer a version-free read, using the probe version only to trigger rescans.
+_PROBE_UNCOVERED: dict[str, frozenset[Ecosystem]] = {
+    "2": frozenset({Ecosystem.PYPI, Ecosystem.GO}),
+    "3": frozenset({Ecosystem.GO}),
+    "4": frozenset({Ecosystem.GO}),
+}
+_LEGACY_UNCOVERED = frozenset({Ecosystem.DOCKER, Ecosystem.PYPI, Ecosystem.GO})
 IMPACT_ASSESSOR = "impact-analysis"
+# Bump when a rule changes what an impact analysis can decide: a degraded run recorded under an
+# older version is due again, as a manifest scan from an older probe is rescanned.
+IMPACT_ANALYSIS_VERSION = "4"
 SUPPLY_CHAIN = "supply-chain"
 DEEP_SCAN_CAP = 100  # more commits than this: SBOM evidence now, deep scans staged by an operator
 # Sweep order and the --min-severity floor; unrated (no declared severity) ranks below low.
@@ -298,21 +346,25 @@ _IMPACT_RANK = {
     ImpactClassification.NOT_IMPORTED: 0,
 }
 MAX_FIX_COMMITS = 4  # backports repeat the same change; more commits only add API calls
-IMPACT_FILL = "impact_fill"
-# The security pack's priorities for the fill's assets (traust/packs/security/assets.yaml):
-# a person's ask keeps the pack's own ranking.
-FILL_ASSETS = ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25))
+# The security pack's priorities (traust/packs/security/assets.yaml); a person's ask keeps
+# them. impact_evidence orders carry no advisory: core says what each head needs.
+_INVESTIGATE_ASSETS = {
+    InvestigateAction.SCAN: ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25)),
+    InvestigateAction.ANALYSIS: ((AssetName("impact_evidence"), 30),),
+}
+_INVESTIGATE_ASSET_NAMES = frozenset(a for work in _INVESTIGATE_ASSETS.values() for a, _ in work)
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
 SHARED_FIX = "fix commits not mined: the advisory names several packages they can't tell apart"
 UNKNOWN_COVERAGE = "not in the SBOM, whose coverage is unknown for this ecosystem"
 _UNORDERABLE = "a held version can't be ordered against the advisory's spans"
+_ABSENCE_UNPROVEN = "absence unproven: no manifest coverage rule for "
 # The skill's ceiling contract: manifest evidence caps at likely_affected; only a reachability
 # tier (govulncheck, joern) recorded at this head says affected.
 _CAVEAT_SURFACES = (
-    "evidence is manifest SBOMs and recorded image SBOMs: vendored copies, shaded jars, "
-    "static binaries and images without a recorded SBOM are not covered"
+    "based on manifest and recorded image SBOMs; OS packages, vendored code, shaded JARs, "
+    "static binaries and unrecorded images are not checked"
 )
 _RECORDED_STATE = {
     ImpactClassification.AFFECTED: ImpactState.AFFECTED,
@@ -321,6 +373,24 @@ _RECORDED_STATE = {
     ImpactClassification.VERSION_NOT_IN_RANGE: ImpactState.VERSION_NOT_IN_RANGE,
 }
 # The judged states: an answer about the advisory. Every other state is a counted gap.
+# A repository group's worst state: the judged states keep _IMPACT_RANK's order; a gap
+# (anything unjudged) outranks every proven-safe state and ranks below likely_affected —
+# unknown is never read as safe, the answer's trust rule. Ties among gaps keep the first.
+_STATE_RANK = {
+    ImpactState.AFFECTED: 7,
+    ImpactState.LIKELY_AFFECTED: 6,
+    ImpactState.UNDETERMINED: 5,
+    ImpactState.UNRESOLVED_MANIFEST: 5,
+    ImpactState.STALE: 5,
+    ImpactState.NO_SBOM: 5,
+    ImpactState.COVERAGE_UNKNOWN: 5,
+    ImpactState.NOT_A_DEPENDENCY: 3,
+    ImpactState.NOT_OBSERVED: 2,
+    ImpactState.VERSION_NOT_IN_RANGE: 1,
+    ImpactState.NOT_IMPORTED: 0,
+}
+
+
 _JUDGED = frozenset(
     {
         ImpactState.AFFECTED,
@@ -328,11 +398,17 @@ _JUDGED = frozenset(
         ImpactState.NOT_OBSERVED,
         ImpactState.VERSION_NOT_IN_RANGE,
         ImpactState.NOT_IMPORTED,
-        ImpactState.NOT_IN_ECOSYSTEM,
+        ImpactState.NOT_A_DEPENDENCY,
     }
 )
-# The safe answers: each holds only once every other advisory ecosystem's absence is covered.
-_SAFE = frozenset(
+# The branch states that file a finding (FILING_RULE): the headline can't read not affected.
+_OPEN_FINDING = frozenset(
+    {ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED, ImpactState.NOT_OBSERVED}
+)
+# The answers that rest on an absence (out of range, no call seen, not imported): each holds only
+# once every other advisory ecosystem's absence is covered. not_observed still files a finding
+# (FILING_RULE): resting on an absence is not being safe.
+_ABSENCE_ANSWERS = frozenset(
     {ImpactState.VERSION_NOT_IN_RANGE, ImpactState.NOT_OBSERVED, ImpactState.NOT_IMPORTED}
 )
 # A row classification that would make the match not affected, were the evidence settled.
@@ -356,16 +432,10 @@ _COVERAGE_GAPS = frozenset(
         ImpactState.UNRESOLVED_MANIFEST,
     }
 )
+_EMPTY_SCOPE = "no repositories in scope: nothing here is judged"
 _UNCHECKED = "coverage unknown: the manifest scan predates a rule for this ecosystem"
+_DOCUMENT = "coverage unknown: the SBOM was given as a document, and no scan replaces one"
 _TICK = timedelta(microseconds=1)
-# The evidence ladder's order: symbol > symbol-usage > binary > manifest > none.
-_LEVEL_RANK = {
-    DependencyEvidenceLevel.NONE: 0,
-    DependencyEvidenceLevel.MANIFEST: 1,
-    DependencyEvidenceLevel.BINARY: 2,
-    DependencyEvidenceLevel.SYMBOL_USAGE: 3,
-    DependencyEvidenceLevel.SYMBOL: 4,
-}
 _SURFACES = frozenset({Ecosystem.ACTIONS, Ecosystem.DOCKER, Ecosystem.HELM})
 # Ecosystems whose evidence stops at the pin (no reachability tool): the SBOM is the manifest tier.
 _MANIFEST_TIER = _SURFACES | {
@@ -442,7 +512,7 @@ class ExposureService:
         advisories: AdvisoryLookup | None = None,
         portfolio: PortfolioService | None = None,
         clock: Clock | None = None,
-        analyzers: Sequence[ImpactAnalyzer] = (),
+        analyzers: Sequence[Step] = (),
         sources: SourceProvider | None = None,
         hosts: Mapping[str, str] = DEFAULT_FORGE_HOSTS,
         sbom_tool: ToolProvider[bytes] | None = None,
@@ -464,11 +534,17 @@ class ExposureService:
         self._portfolio = portfolio
         self._clock = clock or SystemClock()
         for analyzer in analyzers:
-            # its ceiling grades what it observes; one without it would fail mid-preparation
+            # its ceiling grades what it observes and its cost orders it; a step without
+            # either would fail mid-preparation
             if not isinstance(getattr(analyzer, "level", None), DependencyEvidenceLevel):
                 raise ConfigError(
                     f"impact analyzer {getattr(analyzer, 'name', analyzer)!r} declares no "
                     "evidence level"
+                )
+            cost = getattr(analyzer, "cost", None)
+            if isinstance(cost, bool) or not isinstance(cost, int):
+                raise ConfigError(
+                    f"impact analyzer {getattr(analyzer, 'name', analyzer)!r} declares no cost"
                 )
         self._analyzers = tuple(analyzers)
         self._sources = sources
@@ -600,9 +676,21 @@ class ExposureService:
         packages = uow.packages.get_or_add_many(
             [Package(ecosystem=e.ecosystem, name=e.name) for e in contents.entries]
         )
+        # a replaced pin links the package that builds in its place (contracts 0015)
+        targets = sorted({e.replaced_by for e in contents.entries if e.replaced_by})
+        stored = uow.packages.get_or_add_many(
+            [Package(ecosystem=Ecosystem.GO, name=package_name(Ecosystem.GO, n)) for n in targets]
+        )
+        replacements = {n: p.id for n, p in zip(targets, stored, strict=True)}
         uow.dependencies.add_many(
             [
-                Dependency(sbom_id=sbom.id, package_id=p.id, version=e.version, direct=e.direct)
+                Dependency(
+                    sbom_id=sbom.id,
+                    package_id=p.id,
+                    version=e.version,
+                    direct=e.direct,
+                    replacement_package_id=replacements.get(e.replaced_by or ""),
+                )
                 for e, p in zip(contents.entries, packages, strict=True)
                 if p.id is not None
             ]
@@ -700,6 +788,9 @@ class ExposureService:
             for name in requirements_names(checkout)
         }
         contents = parse_sbom(scanned.data, frozenset(declared))
+        # syft follows a go.mod replace, so a module replaced by other code reads absent from
+        # its scan: the declared pin is held — the declared identity never reads absent
+        contents = _hold_replaced(contents, go_replaced_pins(checkout))
         with guard, self._uow as uow:
             sbom = uow.sboms.find_by_digest(contents.digest) or self._add_sbom(
                 uow, scanned.data, contents
@@ -775,6 +866,22 @@ class ExposureService:
         """Scan-bound gaps and probe currency, including legacy non-Docker coverage."""
         return self._probe_coverages(refs)
 
+    def manifest_scan_due(self, refs: Collection[RepositoryRef]) -> set[UUID]:
+        """The refs a manifest scan would improve: no SBOM yet, or one an older probe recorded
+        (its coverage misses a rule since added). An SBOM given as a document is never replaced
+        by a scan, so it is never due."""
+        scanned = [r for r in refs if r.manifest_sbom_id and r.manifest_sbom_assessment_id]
+        coverage = self._probe_coverages(scanned) if scanned else {}
+        return {
+            r.id
+            for r in refs
+            if r.id is not None
+            and (
+                r.manifest_sbom_id is None
+                or (r.manifest_sbom_assessment_id is not None and not coverage[r.id].current_probe)
+            )
+        }
+
     def _probe_coverages(
         self, refs: Collection[RepositoryRef], *, requeue: bool = False
     ) -> dict[UUID, ManifestScanCoverage]:
@@ -849,6 +956,8 @@ class ExposureService:
             for path, why in paths.items()
         )
         identity = scan.assessor, scan.assessor_version
+        # TODO: this read branches on which probe version wrote the scan (see _PROBE_UNCOVERED);
+        # a rescan settles it anyway, so the branching adds complexity for little.
         if identity == (_MANIFEST_PROBE, _MANIFEST_PROBE_VERSION):
             return ManifestScanCoverage(gaps, True)
         if scan.assessor == _MANIFEST_PROBE and scan.assessor_version in _PROBE_UNCOVERED:
@@ -999,6 +1108,7 @@ class ExposureService:
                         judged,
                         prepared_at,
                         gaps[package.ecosystem],
+                        ref.sha,
                     )
                 )
         members = tuple(item.scope_member for item in prepared)
@@ -1025,6 +1135,7 @@ class ExposureService:
         judged: Sequence[str],
         prepared_at: datetime,
         gaps: tuple[UnresolvedManifest, ...] | None,
+        sha: str | None = None,
     ) -> ImpactInput:
         portfolio = self._require_portfolio()
         with self._uow as uow:
@@ -1093,7 +1204,7 @@ class ExposureService:
                 version=Version(installed[0].version) if installed else None,
                 symbols=tuple(s.symbol for s in symbols.symbols) if symbols else (),
             )
-            evidence, ran = self._analyze(query, checkout, evidence)
+            evidence, ran = self._analyze(query, checkout, evidence, sha)
             tiers += ran
         return ImpactInput(
             subject=subject,
@@ -1109,118 +1220,226 @@ class ExposureService:
         )
 
     def _analyze(
-        self, query: ImpactQuery, checkout: Path, evidence: ImpactEvidence
+        self,
+        query: ImpactQuery,
+        checkout: Path,
+        evidence: ImpactEvidence,
+        sha: str | None = None,
     ) -> tuple[ImpactEvidence, list[ImpactTier]]:
-        """Each analyzer for the ecosystem adds what it observed; one that can't run says so in
-        the notes, never as a finding of nothing."""
-        ran: list[ImpactTier] = []
-        levels: list[DependencyEvidenceLevel] = []
-        notes = [evidence.notes]
-        for analyzer in self._analyzers:
-            if query.package.ecosystem not in analyzer.ecosystems:
-                continue
-            ready = analyzer.check()
-            if not ready.ready:
-                notes.append(f"{analyzer.name} skipped: {ready.detail}")
-                continue
-            found = analyzer.evidence(query, ToolRequest(workspace=checkout)).data
-            observed = found.model_dump(exclude_none=True, exclude={"notes"})
-            evidence = evidence.model_copy(update=observed)
-            notes.append(found.notes)
-            ran.append(analyzer.tier)
-            # The ladder, not tool order: the highest level it actually observed (an explicit
-            # negative counts), capped at its declared one. Running and finding nothing to
-            # measure (no symbols to search, an empty document) grades nothing.
-            seen = found.observed_level()
-            if seen is not None:
-                levels.append(min(seen, analyzer.level, key=evidence_rank))
+        """The pipeline runs its cheapest ready steps for the ecosystem and reports what they
+        observed; one that can't run says so in the notes, never as a finding of nothing."""
+        started = monotonic()
+        outcome = analyze(AnalysisRequest(query, checkout, sha), self._analyzers)
+        elapsed_ms = round((monotonic() - started) * 1000)
+        observed = outcome.evidence.model_dump(exclude_none=True, exclude={"notes"})
+        merged = evidence.model_copy(update=observed)
+        levels = list(outcome.levels)
         # Evidence carried in (the L1 read's manifest fields) floors the grade.
-        if evidence.manifest_scan or evidence.source_import_scan == (
+        if merged.manifest_scan or merged.source_import_scan == (
             ImpactSourceImportScan.IMPORTS_FOUND
         ):
             levels.append(DependencyEvidenceLevel.MANIFEST)
         level = max(
             levels or [DependencyEvidenceLevel.NONE],
-            key=lambda grade: _LEVEL_RANK[grade],
+            key=evidence_rank,
         )
-        joined = "; ".join(n for n in notes if n) or None
-        return evidence.model_copy(update={"evidence_level": level, "notes": joined}), ran
+        joined = "; ".join(n for n in (evidence.notes, *outcome.notes) if n) or None
+        update: dict[str, object] = {"evidence_level": level, "notes": joined}
+        if query.package.ecosystem is Ecosystem.GO:
+            # a replace onto another module builds that fork: its finding is keyed as one
+            # a replace naming a version applies to that version only
+            update["replaced_by"] = next(
+                (
+                    target
+                    for module, version, target, _ in go_replaced_pins(checkout)
+                    if module == query.package.name
+                    and query.version is not None
+                    and _same_version(version, query.version, Ecosystem.GO)
+                ),
+                None,
+            )
+        log.info(
+            "impact analysis of %s for %s@%s at %s: %s via %s%s",
+            query.advisory.identifier,
+            query.package.name,
+            query.version,
+            (sha or "?")[:12],
+            level,
+            ", ".join(str(t) for t in outcome.tiers) or "no tier",
+            f" ({_log_safe(joined)})" if joined else "",
+            extra={"operation": "impact.analyze", "outcome": str(level), "duration_ms": elapsed_ms},
+        )
+        return merged.model_copy(update=update), list(outcome.tiers)
 
     def record(
-        self, repository_ref_id: UUID, doc: ImpactAnalysisArtifact, provenance: Provenance
+        self,
+        repository_ref_id: UUID,
+        doc: ImpactAnalysisArtifact,
+        provenance: Provenance,
+        *,
+        run_order_id: UUID | None = None,
+        worker: WorkerId | None = None,
+        lease_generation: int | None = None,
     ) -> ImpactAnalysis:
-        """One commit's impact analysis as an `impact` assessment with its document; an
-        `affected` commit also gets its dependency finding, owned and on the SLA clock from now.
-        Recording the same document again changes nothing."""
-        doc = ImpactAnalysisArtifact.parse(doc.payload)
-        if len(doc.repos) != 1:
-            raise ValidationError(f"impact analysis covers {len(doc.repos)} commits, not one")
-        [entry] = doc.repos
-        classification = ImpactClassification(entry.classification)
-        ecosystem = getattr(doc.metadata, "ecosystem", None)
-        raw_scope = getattr(doc.metadata, "preparation_scope", None)
+        """One commit's impact analysis as an `impact` assessment; a positive verdict also gets
+        its dependency finding. Order-bound records are refused once the lease is lost."""
+        member = _impact_member(doc)
+        meta = member.doc.metadata
+        raw_scope = getattr(meta, "preparation_scope", None)
         if raw_scope is not None:
-            if ecosystem is None:
+            if meta.ecosystem is None:
                 raise ValidationError("scoped impact analysis requires an ecosystem")
             scope = ImpactPreparationScope.model_validate(raw_scope, from_attributes=True)
-            member = ImpactScopeMember(
-                ecosystem=Ecosystem(ecosystem),
-                module=doc.metadata.module,
-                version=Version(entry.version) if entry.version is not None else None,
+            scope_member = _scope_member_of(member)
+            if scope_member not in scope.members:
+                raise ValidationError(
+                    f"impact analysis {scope_member}: not in its preparation scope"
+                )
+            if len(scope.members) > 1:
+                # one run, one stamp: a member of a larger scope lands only with the rest
+                raise ValidationError(
+                    f"impact analysis {scope_member}: its scope has {len(scope.members)} "
+                    "members; record_scope records them together"
+                )
+        record, ref, repository, guard = self._impact_target(
+            meta.cve, repository_ref_id, run_order_id, worker, lease_generation
+        )
+        with guard, self._uow as uow:
+            analysis, created = self._record_impact_member(
+                uow, ref, repository, member, record, provenance.occurred_at, run_order_id
             )
-            if member not in scope.members:
-                raise ValidationError(f"impact analysis {member}: not in its preparation scope")
-        expected = ImpactEvidence.model_validate(
-            entry.evidence, from_attributes=True
-        ).classification(Ecosystem(ecosystem) if ecosystem else Ecosystem.GO)
-        if classification != expected:
-            raise ValidationError(
-                f"impact analysis of {entry.repo}: classification {classification} "
-                f"contradicts evidence ({expected})"
-            )
-        record = self.find_advisory(AdvisoryIdentifier(doc.metadata.cve))
-        if record is None or record.advisory_id is None:
-            raise NotFoundError(f"advisory {doc.metadata.cve}: unknown to its source")
-        with self._uow as uow:
-            ref, repository = self._inventory.resolve(repository_ref_id)
-            if entry.repo != repo_label(repository.url):
-                raise ValidationError(f"impact analysis of {entry.repo}, not {repository.url}")
-            assessment, artifact, created = self._record_document(
-                uow,
-                ref,
-                doc,
-                AssessmentKind.IMPACT,
-                IMPACT_ASSESSOR,
-                str(doc.metadata.harness_version),
-                provenance.occurred_at,
-            )
-            canonical = uow.advisories.get(record.advisory_id)
-            assert (
-                assessment.id is not None and artifact.id is not None and canonical.id is not None
-            )
-            finding_id = None
-            if classification == ImpactClassification.AFFECTED:
-                candidate = _exposure_candidate(repository.id, doc, record, canonical)
-                finding_id = self._intake.accept(assessment.id, [candidate]).findings[
-                    candidate.label
-                ]
             uow.commit()
         if created:
             self._uow.after_commit(
                 lambda: log.info(
                     "impact of advisory %s on ref %s: %s",
-                    canonical.id,
+                    analysis.advisory_id,
                     repository_ref_id,
-                    classification,
+                    analysis.classification,
                 )
             )
-        return ImpactAnalysis(
-            assessment_id=assessment.id,
-            artifact_id=artifact.id,
-            repository_ref_id=repository_ref_id,
-            advisory_id=canonical.id,
-            classification=classification,
-            finding_id=finding_id,
+        return analysis
+
+    def record_scope(
+        self,
+        repository_ref_id: UUID,
+        prepared: Sequence[ImpactInput],
+        docs: Sequence[ImpactAnalysisArtifact],
+        *,
+        run_order_id: UUID | None = None,
+        worker: WorkerId | None = None,
+        lease_generation: int | None = None,
+    ) -> list[ImpactAnalysis]:
+        """A preparation scope's documents in one transaction, every member stamped with the
+        scope's preparation time: a run lands whole or not at all."""
+        if not prepared and not docs:
+            return []
+        members, prepared_at, identifier = _scope_of(prepared, docs)
+        record, ref, repository, guard = self._impact_target(
+            identifier, repository_ref_id, run_order_id, worker, lease_generation
+        )
+        with guard, self._uow as uow:
+            recorded = [
+                self._record_impact_member(
+                    uow, ref, repository, m, record, prepared_at, run_order_id
+                )
+                for m in members
+            ]
+            uow.commit()
+        analyses = [analysis for analysis, _ in recorded]
+        new = [analysis for analysis, created in recorded if created]
+        replayed = len(analyses) - len(new)
+        verdicts = dict(Counter(str(a.classification) for a in new))
+        filed = sum(a.finding_id is not None for a in new)
+        self._uow.after_commit(
+            lambda: log.info(
+                "impact scope of %s on ref %s: %d new member(s) %s, %d finding(s) filed%s",
+                identifier,
+                repository_ref_id,
+                len(new),
+                verdicts,
+                filed,
+                f", {replayed} already recorded" if replayed else "",
+                extra={
+                    "operation": "impact.record",
+                    "outcome": "recorded" if new else "replayed",
+                    "count": len(new),
+                },
+            )
+        )
+        return analyses
+
+    def _impact_target(
+        self,
+        identifier: str,
+        repository_ref_id: UUID,
+        run_order_id: UUID | None,
+        worker: WorkerId | None,
+        lease_generation: int | None,
+    ) -> tuple[AdvisoryRecord, RepositoryRef, Repository, AbstractContextManager[object]]:
+        record = self.find_advisory(AdvisoryIdentifier(identifier))
+        if record is None or record.advisory_id is None:
+            raise NotFoundError(f"advisory {identifier}: unknown to its source")
+        ref, repository = self._inventory.resolve(repository_ref_id)
+        guard = order_binding(
+            self._ops,
+            self._uow,
+            run_order_id,
+            ref.repository_id,
+            worker,
+            lease_generation,
+            lock_at_commit=True,
+        )
+        if run_order_id is not None and self._intake._uow is not self._uow:
+            raise ConfigError("order-bound impact records need a shared findings transaction")
+        return record, ref, repository, guard
+
+    def _record_impact_member(
+        self,
+        uow: TraustUnitOfWork,
+        ref: RepositoryRef,
+        repository: Repository,
+        member: _ImpactMember,
+        record: AdvisoryRecord,
+        occurred_at: datetime,
+        run_order_id: UUID | None,
+    ) -> tuple[ImpactAnalysis, bool]:
+        """`occurred_at` is the run's stamp, never the moment the member happened to be saved."""
+        if member.repo != repo_label(repository.url):
+            raise ValidationError(f"impact analysis of {member.repo}, not {repository.url}")
+        canonical = uow.advisories.get(record.advisory_id)
+        assert canonical.id is not None
+        assessment, artifact, created = self._record_document(
+            uow,
+            ref,
+            member.doc,
+            AssessmentKind.IMPACT,
+            IMPACT_ASSESSOR,
+            IMPACT_ANALYSIS_VERSION,
+            occurred_at,
+            _impact_status(member.ecosystem, member.evidence, member.classification),
+            run_order_id=run_order_id,
+        )
+        assert assessment.id is not None and artifact.id is not None
+        if created:
+            # the kind's facts, in the assessment's transaction: every impact assessment has its row
+            self._log.add_impact(_impact_facts(uow, assessment.id, canonical.id, member))
+        finding_id = None
+        if (match := FILING_RULE[member.classification]) is not None:
+            candidate = _exposure_candidate(
+                repository.id, member.doc, member.ecosystem, record, canonical, match
+            )
+            finding_id = self._intake.accept(assessment.id, [candidate]).findings[candidate.label]
+        return (
+            ImpactAnalysis(
+                assessment_id=assessment.id,
+                artifact_id=artifact.id,
+                repository_ref_id=ref.id,
+                advisory_id=canonical.id,
+                classification=member.classification,
+                finding_id=finding_id,
+            ),
+            created,
         )
 
     def _record_document(
@@ -1232,6 +1451,9 @@ class ExposureService:
         assessor: str,
         assessor_version: str,
         occurred_at: datetime,
+        status: str = ASSESSMENT_COMPLETED,
+        *,
+        run_order_id: UUID | None = None,
     ) -> tuple[Assessment, Artifact, bool]:
         """`doc` as the artifact of a `kind` assessment on the commit; the same bytes again are
         the assessment already recorded."""
@@ -1244,10 +1466,11 @@ class ExposureService:
             Assessment(
                 repository_ref_id=ref.id,
                 kind=kind,
-                status=ASSESSMENT_COMPLETED,
+                status=status,
                 assessor=assessor,
                 assessor_version=assessor_version,
                 occurred_at=occurred_at,
+                run_order_id=run_order_id,
             )
         )
         return assessment, self._attach_document(uow, assessment, doc), True
@@ -1567,7 +1790,9 @@ class ExposureService:
                     *uow.advisories.list_aliases(advisory_id),
                 )
             }
-        seen = {r.identifier: r for r in records}
+        seen: dict[AdvisoryIdentifier, AdvisoryRecord] = {}
+        for candidate in records:
+            _merge_record(seen, candidate)
         queried = {name for r in records for name in (r.identifier, *r.aliases)}
         for identifier in sorted(identifiers - queried):
             if not is_advisory_identifier(identifier):
@@ -1576,33 +1801,13 @@ class ExposureService:
             if found is None:
                 continue
             for candidate in (found, *lookup.related(found).data):
-                prior = seen.get(candidate.identifier)
-                if prior is not None:
-                    excluded = {"source", "advisory_id"}
-                    if prior.model_dump(exclude=excluded) != candidate.model_dump(exclude=excluded):
-                        raise ValidationError(
-                            f"{prior.source} and {candidate.source}: conflicting advisory records"
-                        )
-                    continue
-                records.append(candidate)
-                seen[candidate.identifier] = candidate
+                if _merge_record(seen, candidate):
+                    records.append(candidate)
         return records
 
     def _with_alias_packages(self, record: AdvisoryRecord) -> AdvisoryRecord:
         records = self._source_records(record)
         named = [r for r in records if r.affected and not r.withdrawn]
-        packages: dict[tuple[Ecosystem, str], AffectedPackage] = {}
-        for alias in named:
-            for p in alias.affected:
-                cited = (
-                    p
-                    if alias == record
-                    else p.model_copy(
-                        update={"symbol_sources": dict.fromkeys(p.symbols, alias.source)}
-                    )
-                )
-                kept = packages.get((p.ecosystem, p.name))
-                packages[(p.ecosystem, p.name)] = cited if kept is None else _joined(kept, cited)
         return record.model_copy(
             update={
                 "aliases": tuple(
@@ -1613,10 +1818,23 @@ class ExposureService:
                         if name != record.identifier
                     )
                 ),
-                "affected": tuple(packages.values()),
+                "affected": _joined_packages(record, named),
                 "package_sources": tuple(
                     dict.fromkeys(alias.source for alias in named if alias != record)
                 ),
+                # one vulnerability's git history: a record and its live aliases' fix references
+                # and git range commits (a withdrawn record states nothing)
+                **{
+                    field: tuple(
+                        dict.fromkeys(
+                            url
+                            for alias in records
+                            if not alias.withdrawn
+                            for url in getattr(alias, field)
+                        )
+                    )
+                    for field in ("fix_references", "fixed_commits", "introduced_commits")
+                },
             }
         )
 
@@ -1928,21 +2146,81 @@ class ExposureService:
             for d, ref_id, image_id in self._reach(vulnerable)
         ]
 
-    def impact(self, advisory: AdvisoryIdentifier | UUID) -> ImpactAnswer:
+    def impact(
+        self,
+        advisory: AdvisoryIdentifier | UUID,
+        group_by: ImpactGroupBy = ImpactGroupBy.REPOSITORY,
+        repository_ids: Collection[UUID] | None = None,
+    ) -> ImpactAnswer:
         """Every tracked ref's outcome for one advisory, with what makes the answer incomplete.
-        Rows carry the refs whose SBOM uses the advisory's ecosystems; the proven rest and
-        every gap are counts by state, never silently missing. An advisory its source doesn't
-        know raises; one naming nothing modelled answers empty (its ecosystems say so)."""
+        Branch rows carry the refs whose SBOMs use the advisory's ecosystems; the proven rest
+        and every gap are counts by state, never silently missing. Every rollup of the same
+        branches is always present — repositories (canonical), products, unassigned — so the
+        client derives its views; `group_by` is reserved. `repository_ids` limits the read to
+        those repositories (the caller's scope, served by the authority). Branches sort by
+        branch name, repositories by URL, releases newest first."""
         record = self._impact_record(advisory)
+        answer = self._answer(record, repository_ids)
+        # the count is fleet-wide: a scoped caller learns nothing beyond its repositories
+        manual = None
+        if self._ops is not None and repository_ids is None:
+            manual = self._ops.batches_by_people(IMPACT_INVESTIGATE, str(record.advisory_id))
+        return answer.model_copy(
+            update={
+                "repositories": self._with_pending(answer.repositories),
+                "manual_investigations": manual,
+                "advisory": AdvisoryFacts.of(
+                    record,
+                    self._shown_cvss([record.advisory_id]).get(record.advisory_id),
+                    self._exploit_signal(record.display_id),
+                ),
+            }
+        )
+
+    def _shown_cvss(self, advisory_ids: Collection[UUID | None]) -> dict[UUID, AuthorityCvss]:
+        """Each advisory's authority CVSS from the stored build, selected as a finding's is."""
+        wanted = {a for a in advisory_ids if a is not None}
+        scores = self.advisory_cvss(wanted).scores if wanted else {}
+        return {a: authority_cvss(effective(s)) for a, s in scores.items()}
+
+    def _exploit_signal(self, identifier: AdvisoryIdentifier) -> ExploitSignal | None:
+        """EPSS and KEV for one advisory from whichever feeds were fetched; None for neither."""
+        epss_raw, kev_raw = self.feed_payload(EPSS), self.feed_payload(KEV)
+        if epss_raw is None and kev_raw is None:
+            return None
+        none: tuple[None, None] = (None, None)
+        score, percentile = _epss(epss_raw).get(identifier, none) if epss_raw else none
+        added, ransomware = _kev(kev_raw).get(identifier, none) if kev_raw else none
+        return ExploitSignal(
+            identifier=identifier,
+            epss=score,
+            epss_percentile=percentile,
+            kev_added=added,
+            kev_ransomware=ransomware,
+        )
+
+    def _answer(
+        self, record: AdvisoryRecord, repository_ids: Collection[UUID] | None
+    ) -> ImpactAnswer:
+        """The answer without the order reads (open work, manual investigations) a planner has
+        no use for."""
         portfolio = self._require_portfolio()
         ecosystems = tuple(dict.fromkeys(p.ecosystem for p in record.affected))
         tracked = portfolio.tracked_refs()
+        if repository_ids is not None:
+            wanted = set(repository_ids)
+            tracked = tuple(t for t in tracked if t.repository_id in wanted)
         if not ecosystems or not tracked:
+            # a scope holding no tracked repository judges nothing: never "complete"
+            empty_scope = repository_ids is not None and not tracked
             return ImpactAnswer(
                 advisory_id=record.advisory_id,
                 identifier=record.identifier,
+                aliases=record.aliases,
                 ecosystems=ecosystems,
                 unmodeled_ecosystems=record.unmodeled_ecosystems,
+                complete=not empty_scope,
+                caveats=(_EMPTY_SCOPE,) if empty_scope else (),
             )
 
         answers, _ = self._answers(record, ecosystems, tracked)
@@ -1952,10 +2230,24 @@ class ExposureService:
             counted[answer.state] += 1
             if answer.row is not None:
                 rows.append(answer.row)
-        unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
-        products = portfolio.product_slugs_by_ref({r.repository_ref_id for r in rows})
+        unprotected = _unprotected(record, ecosystems)
+        # membership and urls cover every tracked ref, not only the detail rows: a gap
+        # branch ships where its repository ships, and a gap-only repository still has a URL
+        ref_ids = {r.id for r in tracked if r.id is not None}
+        membership = portfolio.product_membership_by_ref(ref_ids)
+        repository_ids = {r.repository_id for r in tracked}
+        repositories = [r for r in self._inventory.list_repositories(repository_ids) if r.id]
+        urls = {r.id: r.url for r in repositories}
+        upstream_of = {r.id: r.upstream_id for r in repositories if r.upstream_id}
         rows = [
-            r.model_copy(update={"product_slugs": products.get(r.repository_ref_id, ())})
+            r.model_copy(
+                update={
+                    "product_slugs": tuple(
+                        sorted({m.slug for m in membership.get(r.repository_ref_id, ())})
+                    ),
+                    "repository_url": urls.get(r.repository_id),
+                }
+            )
             for r in rows
         ]
         rows.sort(key=lambda r: (r.product_slugs, r.repository_id, r.branch or "", r.sha))
@@ -1967,21 +2259,267 @@ class ExposureService:
                 "(a ref using the ecosystem shows undetermined, never not_imported)"
             )
         gaps = [s for s in counted if s not in _JUDGED]
+        gap_counts: defaultdict[ImpactGap, int] = defaultdict(int)
+        for answer in answers:
+            if (gap := answer.gap) is not None:
+                gap_counts[gap] += 1
+        analyzers = self._analyzer_statuses(ecosystems)
+        claimed = {e for a in analyzers for e in a.ecosystems}
+        if unclaimed := sorted(str(e) for e in ecosystems if e not in claimed):
+            caveats.append(
+                f"no analysis tool covers {', '.join(unclaimed)}: rows there rest on manifest "
+                "evidence (a held version in range reads likely_affected, never affected)"
+            )
+        tracked_by_id = {r.id: r for r in tracked if r.id is not None}
+        groups = self._fold_repositories(answers, tracked_by_id, membership, urls, upstream_of)
+        products, unassigned = self._fold_products(answers, tracked_by_id, membership, urls)
+        unassigned = self._split_upstreams(unassigned)
+        groups = self._with_suggestions(groups, unassigned.repository_ids, urls)
         return ImpactAnswer(
             advisory_id=record.advisory_id,
             identifier=record.identifier,
+            aliases=record.aliases,
             ecosystems=ecosystems,
             unmodeled_ecosystems=record.unmodeled_ecosystems,
-            rows=tuple(rows),
+            branches=tuple(rows),
             counts=dict(counted),
+            gaps=dict(gap_counts),
+            verdict=_verdict(answers, record.unmodeled_ecosystems),
             caveats=tuple(caveats),
-            complete=not gaps,
-            fixable=sum(ref.manifest_sbom_id is None for ref in tracked),
+            analyzers=analyzers,
+            complete=not gaps and not record.unmodeled_ecosystems,
+            fixable=len(self.manifest_scan_due(tracked)),
             as_of=min(
                 (r.default_named_at or r.created_at for r in tracked),
                 default=None,
             ),
+            repositories=groups,
+            products=products,
+            unassigned=unassigned,
         )
+
+    def _with_pending(
+        self, groups: tuple[RepositoryImpactGroup, ...]
+    ) -> tuple[RepositoryImpactGroup, ...]:
+        """Each group with the open orders that may change it, whoever queued them."""
+        if self._ops is None:
+            return groups
+        pending: defaultdict[UUID | None, list[PendingWork]] = defaultdict(list)
+        repository_ids = [g.repository_id for g in groups]
+        for o in self._ops.open_work(repository_ids, _INVESTIGATE_ASSET_NAMES):
+            pending[o.repository_id].append(
+                PendingWork(asset=AssetName(o.asset), state=o.state, queued_at=o.created_at)
+            )
+        return tuple(
+            g.model_copy(update={"pending": tuple(pending[g.repository_id])}) for g in groups
+        )
+
+    @classmethod
+    def _fold_repositories(
+        cls,
+        answers: Sequence[_Answer],
+        tracked: Mapping[UUID, RepositoryRef],
+        membership: Mapping[UUID, tuple[ProductMembership, ...]],
+        urls: Mapping[UUID, str],
+        upstream_of: Mapping[UUID, UUID] | None = None,
+    ) -> tuple[RepositoryImpactGroup, ...]:
+        """The engineer's rollup: one group per repository, every tracked line of it — gaps
+        included, a branch with no detail row yet carrying its state alone (the answer's rows
+        never silently drop what its counts say). The group's worst state ranks a gap above
+        every proven-safe branch: unknown is never read as safe, the trust rule.
+
+        An empty answer set folds to no groups; the answers are the refs in scope (the whole
+        fleet, or one product release's slice of it)."""
+        by_repo: defaultdict[UUID, list[_Answer]] = defaultdict(list)
+        for answer in answers:
+            by_repo[tracked[answer.ref_id].repository_id].append(answer)
+        groups = []
+        for repository_id, repo_answers in sorted(
+            by_repo.items(), key=lambda kv: urls.get(kv[0]) or str(kv[0])
+        ):
+            branches = []
+            for answer in sorted(
+                repo_answers,
+                key=lambda a: (tracked[a.ref_id].name or "", tracked[a.ref_id].sha),
+            ):
+                if answer.row is not None:
+                    update: dict[str, object] = {}
+                    if answer.row.repository_url is None and repository_id in urls:
+                        update["repository_url"] = urls[repository_id]
+                    if not answer.row.product_slugs:
+                        update["product_slugs"] = tuple(
+                            sorted({m.slug for m in membership.get(answer.ref_id, ())})
+                        )
+                    branches.append(answer.row.model_copy(update=update) if update else answer.row)
+                else:  # a gap: no detail row, but never a missing branch
+                    branches.append(
+                        RefImpact(
+                            repository_ref_id=answer.ref_id,
+                            repository_id=repository_id,
+                            branch=tracked[answer.ref_id].name,
+                            sha=tracked[answer.ref_id].sha,
+                            state=answer.state,
+                            reason=answer.reason,
+                            gap=answer.gap,
+                            repository_url=urls.get(repository_id),
+                            product_slugs=tuple(
+                                sorted({m.slug for m in membership.get(answer.ref_id, ())})
+                            ),
+                        )
+                    )
+            url = urls.get(repository_id)
+            groups.append(
+                RepositoryImpactGroup(
+                    repository_id=repository_id,
+                    url=url,
+                    upstream_id=(upstream_of or {}).get(repository_id),
+                    status=max((b.state for b in branches), key=lambda s: _STATE_RANK[s]),
+                    branch_count=len(branches),
+                    affected_count=sum(
+                        b.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED)
+                        for b in branches
+                    ),
+                    products=cls._merge_membership(branches, membership),
+                    branches=branches,
+                )
+            )
+        return tuple(groups)
+
+    @classmethod
+    def _fold_products(
+        cls,
+        answers: Sequence[_Answer],
+        tracked: Mapping[UUID, RepositoryRef],
+        membership: Mapping[UUID, tuple[ProductMembership, ...]],
+        urls: Mapping[UUID, str],
+    ) -> tuple[tuple[ProductImpactGroup, ...], UnassignedImpact]:
+        """Prod-sec's rollup: products by release, repositories referenced by id (no nested
+        copies). Product counts roll up distinct lines once; release counts their own. A
+        repository no release ships any commit of lands in `unassigned` by id; one whose tip
+        has moved past what its releases ship is still shipped, never unassigned."""
+        seen_repos: set[UUID] = set()
+        shipping_repos: set[UUID] = set()
+        products: defaultdict[tuple[str, str], defaultdict[tuple[UUID, str], list[_Answer]]] = (
+            defaultdict(lambda: defaultdict(list))
+        )
+        for answer in answers:
+            repository_id = tracked[answer.ref_id].repository_id
+            seen_repos.add(repository_id)
+            members = membership.get(answer.ref_id, ())
+            if members:
+                shipping_repos.add(repository_id)
+            for m in members:
+                products[(m.slug, m.name)][(m.release_id, m.version)].append(answer)
+        unassigned_ids = seen_repos - shipping_repos
+        folded: list[ProductImpactGroup] = []
+        for (slug, name), releases in sorted(products.items()):
+            release_groups = [
+                cls._release_group(rid, version, release_answers, tracked, urls)
+                for (rid, version), release_answers in releases.items()
+            ]
+            release_groups.sort(key=lambda r: (release_key(r.version), r.release_id), reverse=True)
+            seen: set[UUID] = set()
+            affected = 0
+            for version_answers in releases.values():
+                for answer in version_answers:
+                    if answer.ref_id in seen:
+                        continue
+                    seen.add(answer.ref_id)
+                    affected += answer.state in (
+                        ImpactState.AFFECTED,
+                        ImpactState.LIKELY_AFFECTED,
+                    )
+            worst = max((r.status for r in release_groups), key=lambda s: _STATE_RANK[s])
+            folded.append(
+                ProductImpactGroup(
+                    slug=slug,
+                    name=name,
+                    status=worst,
+                    branch_count=len(seen),
+                    affected_count=affected,
+                    releases=tuple(release_groups),
+                )
+            )
+        unassigned_order = sorted(unassigned_ids, key=lambda rid: urls.get(rid) or str(rid))
+        return tuple(folded), UnassignedImpact(repository_ids=tuple(unassigned_order))
+
+    @classmethod
+    def _release_group(
+        cls,
+        release_id: UUID,
+        version: str,
+        answers: Sequence[_Answer],
+        tracked: Mapping[UUID, RepositoryRef],
+        urls: Mapping[UUID, str],
+    ) -> ReleaseImpactGroup:
+        ids = sorted(
+            {tracked[a.ref_id].repository_id for a in answers},
+            key=lambda rid: urls.get(rid) or str(rid),
+        )
+        return ReleaseImpactGroup(
+            release_id=release_id,
+            version=version,
+            status=max((a.state for a in answers), key=lambda s: _STATE_RANK[s]),
+            branch_count=len(answers),
+            answered_count=sum(a.state in _JUDGED for a in answers),
+            affected_count=sum(
+                a.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED) for a in answers
+            ),
+            repository_ids=tuple(ids),
+            repository_ref_ids=tuple(sorted({a.ref_id for a in answers}, key=str)),
+            pins_default_branch=any(tracked[a.ref_id].is_default for a in answers),
+        )
+
+    def _with_suggestions(
+        self,
+        groups: tuple[RepositoryImpactGroup, ...],
+        unassigned: Collection[UUID],
+        urls: Mapping[UUID, str],
+    ) -> tuple[RepositoryImpactGroup, ...]:
+        """Each repository in the assignment gap carries the product the registry's repo-url
+        tier names for it, as a read-only hint."""
+        wanted = {
+            g.repository_id: urls[g.repository_id] for g in groups if g.repository_id in unassigned
+        }
+        suggested = self._require_portfolio().suggested_products(wanted) if wanted else {}
+        return tuple(
+            g.model_copy(update={"suggested_products": suggested.get(g.repository_id, ())})
+            for g in groups
+        )
+
+    def _split_upstreams(self, unassigned: UnassignedImpact) -> UnassignedImpact:
+        """An unassigned repository some inventory repository forks is an upstream: it needs
+        no product (its fork ships), so it leaves the assignment gap for the upstream lane."""
+        forks = self._inventory.list_forks_of(set(unassigned.repository_ids))
+        upstreams = {row.upstream_id for row in forks} - {None}
+        return UnassignedImpact(
+            repository_ids=tuple(r for r in unassigned.repository_ids if r not in upstreams),
+            upstream_ids=tuple(r for r in unassigned.repository_ids if r in upstreams),
+        )
+
+    def _analyzer_statuses(self, ecosystems: Sequence[Ecosystem]) -> tuple[AnalyzerStatus, ...]:
+        """The analysis tools claiming any of the advisory's ecosystems: what `impact_evidence`
+        runs for them. Readiness is the workers' (where the tools run), so it is not asked
+        here; a branch's evidence grade says what actually ran for it."""
+        wanted = set(ecosystems)
+        statuses = []
+        for analyzer in self._analyzers:
+            claimed = sorted(set(analyzer.ecosystems) & wanted, key=str)
+            if claimed:
+                statuses.append(AnalyzerStatus(name=analyzer.name, ecosystems=tuple(claimed)))
+        return tuple(statuses)
+
+    @staticmethod
+    def _merge_membership(
+        branches: Sequence[RefImpact], membership: Mapping[UUID, tuple[ProductMembership, ...]]
+    ) -> tuple[ProductMembership, ...]:
+        """The product releases shipping any of the group's branches, (slug, version) once
+        each, sorted."""
+        merged: dict[tuple[str, str], ProductMembership] = {}
+        for branch in branches:
+            for m in membership.get(branch.repository_ref_id, ()):
+                merged[(m.slug, m.version)] = m
+        return tuple(sorted(merged.values(), key=lambda m: (m.slug, m.version)))
 
     @staticmethod
     def scanner_matches(
@@ -2227,7 +2765,7 @@ class ExposureService:
         )
         held = [
             h
-            for h in (answer.row.held if answer.row is not None else ())
+            for h in (answer.row.dependencies if answer.row is not None else ())
             if (h.ecosystem, h.name) == (eco, name)
         ]
         # The commit's answer is its worst pin (the fleet read's rule). A coverage gap speaks
@@ -2244,8 +2782,8 @@ class ExposureService:
         pin = next((h for h in held if _same_version(h.version, version, eco)), None)
         # Another of the advisory's ecosystems without a coverage rule, and not held here: its
         # absence is unproven, so the commit's answer isn't safe and nothing here eliminates.
-        held_ecosystems = {h.ecosystem for h in (answer.row.held if answer.row else ())}
-        unproven = _unproven(set(ecosystems) - PROTECTED_ECOSYSTEMS, held_ecosystems | {eco})
+        held_ecosystems = {d.ecosystem for d in (answer.row.dependencies if answer.row else ())}
+        unproven = _unproven(_unprotected(record, ecosystems), held_ecosystems | {eco})
         if pin is None:
             if held:
                 versions = ", ".join(sorted(str(h.version) for h in held))
@@ -2282,9 +2820,9 @@ class ExposureService:
         conflict = statements if {True, False} <= {s.in_range for s in statements} else ()
         disagreeing[0] = conflict
         # the pin's own answer, by the fleet read's rule; D8's gates are added on top of it
-        state, _, evidence = self._pin_outcome(eco, name, pin.version, pin.in_range, recorded)
+        state, _, evidence, _ = self._pin_outcome(eco, name, pin.version, pin.vulnerable, recorded)
         found = _pin_record(eco, name, pin.version, recorded)
-        if pin.in_range is None:
+        if pin.vulnerable is None:
             return finding(
                 f"{version} can't be ordered against {record.identifier}'s ranges: undecided, "
                 "never safe",
@@ -2345,7 +2883,7 @@ class ExposureService:
                 found=found,
                 classification=classification,
                 evidence=evidence,
-                unverified=False,
+                unverified=FILING_RULE[classification] is not AdvisoryMatch.CONFIRMED,
             )
         if classification == ImpactClassification.INCONCLUSIVE:
             return finding(
@@ -2355,7 +2893,9 @@ class ExposureService:
                 evidence=_recorded_evidence(found, ImpactState.LIKELY_AFFECTED),
             )
         # a recorded safe verdict on an in-range pin is undecided (the fleet read accepts it)
-        if state == ImpactState.UNDETERMINED or state in _SAFE - {ImpactState.NOT_OBSERVED}:
+        if state == ImpactState.UNDETERMINED or state in _ABSENCE_ANSWERS - {
+            ImpactState.NOT_OBSERVED
+        }:
             return finding(
                 f"the recorded impact analysis says {classification.value}, but the "
                 f"manifest holds {version} in range: undecided",
@@ -2384,6 +2924,7 @@ class ExposureService:
         classification: ImpactClassification,
         rationale: str,
     ) -> MatchAdjudication:
+        assert FILING_RULE[classification] is None, classification  # only an eliminating verdict
         return MatchAdjudication(
             dependency=dependency.model_copy(
                 update={
@@ -2468,20 +3009,16 @@ class ExposureService:
         # Each verdict speaks for the one package and version it analysed at this exact ref;
         # keyed so, it is applied only to that held pin (never to another package's, nor to a
         # version a rescan has since replaced).
-        recorded: defaultdict[UUID, dict[_Member, _Recorded]] = defaultdict(dict)
         # one commit's answer reads only that commit's recorded analyses, not the fleet's
         only = refs[0].id if len(refs) == 1 else None
         # an advisory Core doesn't keep has no recorded analysis (a None filter reads every one)
         wanted = ImpactFilter(advisory_id=record.advisory_id, repository_ref_id=only)
         analysed = [] if record.advisory_id is None else self._recorded(wanted)
-        for row in _latest(_scoped(analysed), None):
-            by_member = recorded[row.analysis.repository_ref_id]
-            member = _verdict_member(row)
-            if member not in by_member or row.at > by_member[member].at:
-                by_member[member] = row
-        unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
+        recorded = {ref_id: found for (ref_id, _), found in _standing(analysed).items()}
+        unprotected = _unprotected(record, ecosystems)
         gap_repos = {r.repository_id for r in refs if r.manifest_sbom_id is None}
         scanned = set(portfolio.scanned_lines(gap_repos))
+        heads = portfolio.line_heads(gap_repos)
 
         answers: list[_Answer] = []
         unclassified: dict[UUID, RepositoryRef] = {}
@@ -2489,12 +3026,19 @@ class ExposureService:
         for ref in refs:
             assert ref.id is not None
             if ref.manifest_sbom_id is None:
+                # stale: a head its line's earlier scan no longer describes; a shipped commit
+                # the line has moved past was never scanned, so it is a gap to fill
                 line = (ref.repository_id, ref.name or "")
-                answers.append(
-                    _Answer(ref.id, ImpactState.STALE if line in scanned else ImpactState.NO_SBOM)
-                )
+                stale = line in scanned and ref.id in heads
+                state = ImpactState.STALE if stale else ImpactState.NO_SBOM
+                answers.append(_Answer(ref.id, state, gap=ImpactGap.SCAN))
             elif ref.manifest_sbom_assessment_id is None:
-                answers.append(_Answer(ref.id, ImpactState.COVERAGE_UNKNOWN))
+                # an SBOM given as a document is never replaced by a scan: no order closes it
+                answers.append(
+                    _Answer(
+                        ref.id, ImpactState.COVERAGE_UNKNOWN, reason=_DOCUMENT, gap=ImpactGap.TOOL
+                    )
+                )
             elif ref.manifest_sbom_id in eco_sboms or ref.id in carried:
                 row = self._classified_row(
                     ref,
@@ -2505,10 +3049,10 @@ class ExposureService:
                     recorded.get(ref.id, {}),
                     unprotected,
                 )
-                if row.state in _SAFE:
+                if row.state in _ABSENCE_ANSWERS:
                     unproven[ref.id] = row  # proven only once its coverage resolves
                 else:
-                    answers.append(_Answer(ref.id, row.state, row))
+                    answers.append(_Answer.of(row))
             else:
                 unclassified[ref.id] = ref
         by_id = {r.id: r for r in refs if r.id is not None}
@@ -2520,7 +3064,14 @@ class ExposureService:
                 # the rest of a safe answer) proves nothing until a current probe rescans it
                 base = unproven.get(ref_id)
                 if base is None:
-                    answers.append(_Answer(ref_id, ImpactState.COVERAGE_UNKNOWN))
+                    answers.append(
+                        _Answer(
+                            ref_id,
+                            ImpactState.COVERAGE_UNKNOWN,
+                            reason=_UNCHECKED,
+                            gap=ImpactGap.SCAN,
+                        )
+                    )
                 else:
                     answers.append(
                         _Answer.of(
@@ -2529,6 +3080,7 @@ class ExposureService:
                                     "state": ImpactState.COVERAGE_UNKNOWN,
                                     "reason": _UNCHECKED,
                                     "evidence": None,
+                                    "gap": ImpactGap.SCAN,
                                 }
                             )
                         )
@@ -2539,7 +3091,11 @@ class ExposureService:
                 answers.append(
                     _Answer.of(
                         base.model_copy(
-                            update={"state": ImpactState.UNRESOLVED_MANIFEST, "reason": reason}
+                            update={
+                                "state": ImpactState.UNRESOLVED_MANIFEST,
+                                "reason": reason,
+                                "gap": ImpactGap.REPOSITORY,
+                            }
                         )
                         if base is not None
                         else RefImpact(
@@ -2549,6 +3105,7 @@ class ExposureService:
                             sha=ref.sha,
                             state=ImpactState.UNRESOLVED_MANIFEST,
                             reason=reason,
+                            gap=ImpactGap.REPOSITORY,
                         )
                     )
                 )
@@ -2556,9 +3113,17 @@ class ExposureService:
                 answers.append(_Answer.of(unproven[ref_id]))
             elif unprotected:
                 # syft's silence proves nothing where no coverage rule protects the ecosystem.
-                answers.append(_Answer(ref_id, ImpactState.UNDETERMINED))
+                named = ", ".join(sorted(str(e) for e in unprotected))
+                answers.append(
+                    _Answer(
+                        ref_id,
+                        ImpactState.UNDETERMINED,
+                        reason=_ABSENCE_UNPROVEN + named,
+                        gap=ImpactGap.TOOL,
+                    )
+                )
             else:
-                answers.append(_Answer(ref_id, ImpactState.NOT_IN_ECOSYSTEM))
+                answers.append(_Answer(ref_id, ImpactState.NOT_A_DEPENDENCY))
 
         return answers, recorded
 
@@ -2571,63 +3136,325 @@ class ExposureService:
             raise NotFoundError(f"advisory {advisory}: its source doesn't know it")
         return record
 
-    def fill(self, advisory: AdvisoryIdentifier | UUID, principal: Principal) -> RunBatch | None:
-        """Queue what completes this advisory's answer: `repo_state` then `manifest_sbom`, one
-        order pair per repository with a tracked line lacking an SBOM, in one batch a poll can
-        watch (an order's work walks every tracked line of its repository). A fill already
-        running returns its batch, queueing only what it lacks; nothing to fill — or nothing
-        this caller may fill — returns None, learning no batch."""
+    def investigate(
+        self,
+        advisory: AdvisoryIdentifier | UUID,
+        principal: Principal,
+        repository_ids: Collection[UUID] | None = None,
+    ) -> InvestigationPlan:
+        """Queue what closes this advisory's gaps, core picking per repository: a scan when one
+        is due, else the analysis when evidence is due, else nothing (the plan says why).
+        Without `repository_ids`, every repository in the answer with a gap or evidence due;
+        ids outside the answer are ignored. Orders join the advisory's running batch, else a
+        new one, started on the first order to submit; work already open anywhere is not
+        queued again."""
         record = self._impact_record(advisory)
         assert record.advisory_id is not None
-        if not record.affected:  # nothing modelled: no answer to complete
-            return None
         ops = self._require_ops()
-        gap_repos = {
-            r.repository_id
-            for r in self._require_portfolio().tracked_refs()
-            if r.manifest_sbom_id is None
-        }
-        if not gap_repos:
-            return None
-        # Who may ask, per repository, before anything is written: a repository this caller
-        # may not take is dropped (a machine's grant is repository-scoped), and a caller
-        # denied everywhere learns no batch and leaves none behind.
-        allowed = {
-            repository_id
-            for repository_id in gap_repos
-            if all(
-                ops.preflight(
-                    PreflightRequest(asset=asset, repository_id=repository_id), principal
-                ).allowed
-                for asset, _ in FILL_ASSETS
-            )
-        }
-        if not allowed:
-            return None
-        batch = ops.find_batch(IMPACT_FILL, str(record.advisory_id)) or ops.add_batch(
-            IMPACT_FILL, str(record.advisory_id)
+        answer = self._answer(record, repository_ids)
+        groups = [
+            g
+            for g in answer.repositories
+            if repository_ids is not None
+            or any(b.gap or _deepens(b.state, b.evidence, b.gap) for b in g.branches)
+        ]
+        # a repository the caller may not ask about is absent from the plan, learning nothing
+        plans = tuple(p for p in self._plans(groups) if _may_ask(ops, principal, p))
+        batch = self._queue(record, plans, principal, ops)
+        log.info(
+            "investigate %s: %d repositor(y/ies) %s, batch %s",
+            record.identifier,
+            len(plans),
+            dict(Counter(f"{p.action}:{p.reason}" if p.reason else str(p.action) for p in plans)),
+            batch.id if batch is not None else None,
+            extra={"operation": "impact.investigate", "count": len(plans)},
         )
-        assert batch.id is not None
-        open_pairs = {(o.asset, o.repository_id) for o in ops.open_orders(batch.id)}
-        for repository_id in sorted(allowed, key=str):
-            for asset, priority in FILL_ASSETS:
-                if (asset, repository_id) in open_pairs:
+        return InvestigationPlan(batch=batch, repositories=plans)
+
+    def chain(self, order: RunOrder, batch: RunBatch) -> None:
+        """The `impact_investigate` completion hook: a finished scan queues the analysis into
+        its batch when the repository's SBOMs hold a package the stored advisory names. It
+        reads only what core keeps (no source fetch, no write): any version qualifies, and
+        the analysis' own evidence_due gate decides whether a head is checked out."""
+        if (
+            order.asset != "manifest_sbom"
+            or order.repository_id is None
+            or order.state not in (OrderState.SUCCEEDED, OrderState.DEGRADED)
+        ):
+            return
+        refs = self._inventory.list_refs(order.repository_id)
+        sboms = {r.manifest_sbom_id for r in refs if r.manifest_sbom_id is not None}
+        # the series is the canonical advisory id resolve kept
+        advisory_id = UUID(batch.period.partition("/")[0])
+        with self._uow as uow:
+            links = uow.advisory_packages.list_for_advisory(advisory_id)
+            named = {link.package_id for link in links}
+            held = {package_id for _, package_id in uow.dependencies.package_ids_for_sboms(sboms)}
+        if named & held:
+            [(asset, priority)] = _INVESTIGATE_ASSETS[InvestigateAction.ANALYSIS]
+            self._require_ops().follow_up(order, asset, priority)
+
+    def _plans(self, groups: Sequence[RepositoryImpactGroup]) -> tuple[RepositoryPlan, ...]:
+        wanted = {g.repository_id for g in groups}
+        tracked = [r for r in self._require_portfolio().tracked_refs() if r.repository_id in wanted]
+        due = self.manifest_scan_due(tracked)
+        scan_due = {r.repository_id for r in tracked if r.id in due}
+        plans = []
+        for group in groups:
+            gaps = {b.gap for b in group.branches}
+            if group.repository_id in scan_due:
+                action, reason = InvestigateAction.SCAN, InvestigateReason.SCAN_DUE
+            elif any(_deepens(b.state, b.evidence, b.gap) for b in group.branches):
+                action, reason = InvestigateAction.ANALYSIS, InvestigateReason.EVIDENCE_DUE
+            elif ImpactGap.TOOL in gaps:
+                action, reason = InvestigateAction.NONE, InvestigateReason.TOOL_GAP
+            elif ImpactGap.REPOSITORY in gaps:
+                action, reason = InvestigateAction.NONE, InvestigateReason.REPOSITORY_GAP
+            else:
+                action, reason = InvestigateAction.NONE, InvestigateReason.UP_TO_DATE
+            plans.append(
+                RepositoryPlan(repository_id=group.repository_id, action=action, reason=reason)
+            )
+        return tuple(plans)
+
+    def evidence_due(
+        self,
+        repository_ref_ids: Collection[UUID],
+        *,
+        run_order_id: UUID | None = None,
+    ) -> dict[UUID, tuple[AdvisoryIdentifier, ...]]:
+        """Per commit, the advisories it still needs a verdict for — what the `impact_evidence`
+        asset deepens: a degraded or inconclusive verdict is never due again until the
+        Investigate running the given order reopens it. However many commits the pass holds,
+        the source is read once per advisory and the rows in chunks of MAX_ORDER_QUERY_IDS."""
+        asked = list(dict.fromkeys(repository_ref_ids))
+        force = False
+        if run_order_id is not None:
+            batch = self._require_ops().batch_of(run_order_id)
+            force = batch is not None and batch.kind == IMPACT_INVESTIGATE
+        lookup = self._require_lookup()
+        records: dict[AdvisoryIdentifier, AdvisoryRecord | None] = {}
+        relations: dict[AdvisoryIdentifier, tuple[AdvisoryRecord, ...]] = {}
+
+        def source_record(identifier: AdvisoryIdentifier) -> AdvisoryRecord | None:
+            if identifier not in records:
+                records[identifier] = lookup.record(identifier).data
+            return records[identifier]
+
+        def relations_of(record: AdvisoryRecord) -> tuple[AdvisoryRecord, ...]:
+            if record.identifier not in relations:
+                relations[record.identifier] = lookup.related(record).data
+            return relations[record.identifier]
+
+        due = {
+            ref_id: found
+            for start in range(0, len(asked), MAX_ORDER_QUERY_IDS)
+            for ref_id, found in self._dues_of(
+                asked[start : start + MAX_ORDER_QUERY_IDS],
+                force=force,
+                source_record=source_record,
+                relations_of=relations_of,
+            ).items()
+        }
+        log.info(
+            "evidence due over %d head(s): %d advisory verdict(s) due%s",
+            len(asked),
+            sum(len(found) for found in due.values()),
+            " (an Investigate's order: degraded heads reopen)" if force else "",
+            extra={"operation": "impact.due", "outcome": "forced" if force else "gated"},
+        )
+        return due
+
+    def _dues_of(
+        self,
+        repository_ref_ids: Sequence[UUID],
+        *,
+        force: bool,
+        source_record: Callable[[AdvisoryIdentifier], AdvisoryRecord | None],
+        relations_of: Callable[[AdvisoryRecord], tuple[AdvisoryRecord, ...]],
+    ) -> dict[UUID, tuple[AdvisoryIdentifier, ...]]:
+        """One bounded chunk of the gate's pass, read in one batch whatever it holds."""
+        refs = {
+            ref.id: ref
+            for ref in self._inventory.list_refs_by_ids(repository_ref_ids)
+            if ref.id is not None
+        }
+        due: dict[UUID, tuple[AdvisoryIdentifier, ...]] = {ref_id: () for ref_id in refs}
+        sboms = {ref.manifest_sbom_id for ref in refs.values() if ref.manifest_sbom_id is not None}
+        if not sboms:
+            return due  # a commit with no SBOM has nothing due (a scan comes first)
+        with self._uow as uow:  # one batched read, so the pass pays once whatever it holds
+            held = _HeldAdvisories.read(uow, sboms)
+        stated = self._due_statements(held, source_record, relations_of)
+        if not stated:
+            return due
+        analyses = self._analyses(set(stated), list(refs))
+        # a degraded newest run settles the head until a new head or an Investigate
+        settled = (
+            set()
+            if force
+            else _degraded_runs(
+                (r.analysis.repository_ref_id, r.analysis.advisory_id, r.at[0], r.status)
+                for r in analyses
+                if r.version == IMPACT_ANALYSIS_VERSION  # an older version's run settles nothing
+            )
+        )
+        if settled:
+            log.info(
+                "%d (head, advisory) pair(s) settle: their newest run degraded, until a new "
+                "head or an Investigate",
+                len(settled),
+                extra={"operation": "impact.due", "outcome": "settled", "count": len(settled)},
+            )
+        standing = _standing(analyses)
+        carriers: defaultdict[UUID, list[Dependency]] = defaultdict(list)
+        for dep, ref_id, _ in self._reach({pid for wanted in stated.values() for pid in wanted}):
+            if ref_id is not None:
+                carriers[ref_id].append(dep)
+        for ref_id, ref in refs.items():
+            if ref.manifest_sbom_id is None:
+                continue
+            pins = held.pins.get(ref.manifest_sbom_id, [])
+            due[ref_id] = tuple(
+                held.identifiers[advisory_id]
+                for advisory_id, found in stated.items()
+                # the tools left a settled head undecidable: a retry changes nothing
+                if (ref_id, advisory_id) not in settled
+                and self._analysis_deepens(
+                    held.packages,
+                    _held_pins(found, pins, carriers.get(ref_id, [])),
+                    found,
+                    standing.get((ref_id, advisory_id), {}),
+                )
+            )
+        return due
+
+    def _due_statements(
+        self,
+        held: _HeldAdvisories,
+        source_record: Callable[[AdvisoryIdentifier], AdvisoryRecord | None],
+        relations_of: Callable[[AdvisoryRecord], tuple[AdvisoryRecord, ...]],
+    ) -> dict[UUID, dict[UUID, AffectedPackage]]:
+        """Per canonical advisory the held packages name, what its source states of each of
+        them, by package id; an alias rides its canonical advisory, a withdrawn one states
+        nothing."""
+        statements: dict[UUID, dict[tuple[Ecosystem, str], AffectedPackage]] = {}
+        for advisory in sorted(held.advisories, key=lambda a: a.identifier):
+            assert advisory.id is not None
+            if advisory.alias_of_id is not None:
+                continue
+            record = source_record(parse_advisory_identifier(advisory.identifier))
+            if record is None:
+                raise NotFoundError(f"advisory {advisory.identifier}: its source doesn't know it")
+            if record.withdrawn:
+                continue
+            named = [
+                r
+                for r in self._gate_records(
+                    record, held.aliases[advisory.id], source_record, relations_of
+                )
+                if r.affected
+            ]
+            wanted = _statements(
+                record.model_copy(update={"affected": _joined_packages(record, named)})
+            )
+            if wanted:
+                statements[advisory.id] = wanted
+        return {
+            advisory_id: {
+                pid: wanted[(package.ecosystem, package.name)]
+                for pid, package in held.packages.items()
+                if (package.ecosystem, package.name) in wanted
+            }
+            for advisory_id, wanted in statements.items()
+        }
+
+    def _analysis_deepens(
+        self,
+        packages: Mapping[UUID, Package],
+        pins: Iterable[Dependency],
+        found: Mapping[UUID, AffectedPackage],
+        recorded: dict[_Member, _Recorded],
+    ) -> bool:
+        """Whether an analysis at this head would deepen any held pin's answer: the answer
+        rests on the manifest alone or on a run the read can't use, or the pin's run degraded
+        under an older analysis version, whose rules a rerun may now decide."""
+        for dep in pins:
+            package = packages[dep.package_id]
+            prior = _pin_record(Ecosystem(package.ecosystem), package.name, dep.version, recorded)
+            if _stale(prior):
+                return True
+            state, _, evidence, gap = self._pin_outcome(
+                Ecosystem(package.ecosystem),
+                package.name,
+                dep.version,
+                _pin_in_range(dep, found[dep.package_id]),
+                recorded,
+            )
+            if _deepens(state, evidence, gap):
+                return True
+        return False
+
+    def _gate_records(
+        self,
+        record: AdvisoryRecord,
+        aliases: Sequence[Advisory],
+        source_record: Callable[[AdvisoryIdentifier], AdvisoryRecord | None],
+        relations_of: Callable[[AdvisoryRecord], tuple[AdvisoryRecord, ...]],
+    ) -> list[AdvisoryRecord]:
+        """`_source_records` for the due gate: the record and every alias record its group
+        names, each as its source states it, every read coming through the pass's memos —
+        and two differing copies of one record still raise."""
+        seen: dict[AdvisoryIdentifier, AdvisoryRecord] = {}
+        for candidate in (record, *relations_of(record)):
+            _merge_record(seen, candidate)
+        for row in aliases:
+            if not is_advisory_identifier(row.identifier):
+                continue
+            found = source_record(parse_advisory_identifier(row.identifier))
+            if found is None:
+                continue
+            for candidate in (found, *relations_of(found)):
+                _merge_record(seen, candidate)
+        return list(seen.values())
+
+    def _queue(
+        self,
+        record: AdvisoryRecord,
+        plans: Sequence[RepositoryPlan],
+        principal: Principal,
+        ops: OpsService,
+    ) -> RunBatch | None:
+        work = {
+            p.repository_id: _INVESTIGATE_ASSETS[p.action]
+            for p in plans
+            if p.action in _INVESTIGATE_ASSETS
+        }
+        if not work:
+            return None
+        series = str(record.advisory_id)
+        batch = ops.running_batch(IMPACT_INVESTIGATE, series)
+        for repository_id in sorted(work, key=str):
+            for asset, priority in work[repository_id]:
+                # an open order anywhere (another batch, the scheduler) already does this work
+                if ops.find_open(asset, repository_id) is not None:
                     continue
+                # started on the first order to submit
+                batch = batch or ops.start_batch(IMPACT_INVESTIGATE, series)
                 try:
                     ops.submit(
                         OrderRequest(
                             asset=asset,
                             priority=priority,
                             repository_id=repository_id,
-                            run_batch_id=batch.id,
                         ),
                         principal,
+                        batch=batch,
                     )
                 except PolicyDenied as e:
-                    # A repository the policy won't take (never onboarded, outside a machine's
-                    # grant) is skipped: its gap stays in the answer, never blocking the rest.
+                    # a gate can move between preflight and submit; the rest still queue
                     log.warning(
-                        "fill of %s skips repository %s: %s",
+                        "investigate of %s skips repository %s: %s",
                         record.identifier,
                         repository_id,
                         e,
@@ -2637,7 +3464,7 @@ class ExposureService:
 
     def _require_ops(self) -> OpsService:
         if self._ops is None:
-            raise ConfigError("fill needs the ops service (Context wires one)")
+            raise ConfigError("investigate needs the ops service (Context wires one)")
         return self._ops
 
     def _classified_row(
@@ -2659,14 +3486,15 @@ class ExposureService:
             for d in carried
             if d.package_id in named and (d.package_id, d.version) not in direct_pins
         ]
-        verdicts = [named[d.package_id].affects(Version(d.version)) for d, _ in held]
+        verdicts = [_pin_in_range(d, named[d.package_id]) for d, _ in held]
         evidence: DependencyEvidenceLevel | None = None
+        gap: ImpactGap | None = None
         if not held:
             if unprotected:
-                state, reason = (
+                state, reason, gap = (
                     ImpactState.UNDETERMINED,
-                    "absence unproven: no manifest coverage rule for "
-                    + ", ".join(sorted(str(e) for e in unprotected)),
+                    _ABSENCE_UNPROVEN + ", ".join(sorted(str(e) for e in unprotected)),
+                    ImpactGap.TOOL,
                 )
             else:
                 state, reason = ImpactState.NOT_IMPORTED, None
@@ -2683,17 +3511,21 @@ class ExposureService:
                 )
                 for (d, _), in_range in zip(held, verdicts, strict=True)
             ]
-            state, reason, evidence = max(outcomes, key=lambda o: _ROW_RANK[o[0]])
+            state, reason, evidence, pin_gap = max(outcomes, key=lambda o: _ROW_RANK[o[0]])
+            # a pin the read can't judge (an unusable verdict, an unorderable version) is
+            # decided by reading the code — or by the tooling itself when its run degraded
+            gap = pin_gap if state is ImpactState.UNDETERMINED else None
             unheld = _unproven(
                 unprotected, {Ecosystem(packages[d.package_id].ecosystem) for d, _ in held}
             )
-            if state in _SAFE and unheld:
+            if state in _ABSENCE_ANSWERS and unheld:
                 # the held pins are safe, but another of the advisory's ecosystems has no
                 # coverage rule: its absence is unproven, so the answer isn't safe either
-                state, reason, evidence = (
+                state, reason, evidence, gap = (
                     ImpactState.UNDETERMINED,
-                    "absence unproven: no manifest coverage rule for " + ", ".join(unheld),
+                    _ABSENCE_UNPROVEN + ", ".join(unheld),
                     None,
+                    ImpactGap.TOOL,
                 )
         return RefImpact(
             repository_ref_id=ref.id,
@@ -2702,14 +3534,15 @@ class ExposureService:
             sha=ref.sha,
             state=state,
             reason=reason,
+            gap=gap,
             evidence=evidence,
-            held=tuple(
-                HeldPackage(
+            dependencies=tuple(
+                AdvisoryDependency(
                     ecosystem=Ecosystem(packages[d.package_id].ecosystem),
                     name=packages[d.package_id].name,
                     version=Version(d.version),
-                    in_range=v,
-                    carried=via,
+                    vulnerable=v,
+                    via=DependencyVia.TRANSITIVE if via else DependencyVia.DIRECT,
                 )
                 for (d, via), v in zip(held, verdicts, strict=True)
             ),
@@ -2722,25 +3555,61 @@ class ExposureService:
         version: str,
         in_range: bool | None,
         recorded: Mapping[_Member, _Recorded],
-    ) -> tuple[ImpactState, str | None, DependencyEvidenceLevel | None]:
-        """One held pin's answer: an in-range pin takes the verdict recorded for exactly this
-        package and version at this ref (else the manifest's likely_affected ceiling); an
-        unorderable version is undetermined; an out-of-range one rests on the manifest."""
+    ) -> tuple[ImpactState, str | None, DependencyEvidenceLevel | None, ImpactGap | None]:
+        """One held pin's answer, and what closes the gap when it can't be judged: an
+        in-range pin takes the verdict recorded for exactly this package and version at
+        this ref (else the manifest's likely_affected ceiling) — a degraded verdict judged
+        nothing, so the ceiling stands and its note names what the run could not observe;
+        an unorderable version takes only a reachability verdict recorded for it (the tool
+        read the code, not the version), else it is undetermined; an out-of-range one rests
+        on the manifest."""
         if in_range is None:
-            return ImpactState.UNDETERMINED, _UNORDERABLE, None
+            found = _pin_record(ecosystem, name, version, recorded)
+            if (ordered := _ordered_by_run(found)) is not None:
+                # the run placed this commit against the advisory's range (the repository is
+                # the package: its history against the fix commits): judged as an ordered pin
+                return ExposureService._pin_outcome(ecosystem, name, version, ordered, recorded)
+            state = _RECORDED_STATE.get(found.analysis.classification) if found else None
+            if found is not None and state is not None:
+                level = _recorded_evidence(found, state)
+                if level is DependencyEvidenceLevel.SYMBOL:
+                    return state, None, level, None
+            if (
+                found is not None
+                and found.status == ASSESSMENT_DEGRADED
+                and _owes_reachability(ecosystem, found)
+            ):
+                # the reachability tier the pin waited on failed: the tooling's gap to close
+                return (
+                    ImpactState.UNDETERMINED,
+                    _degraded_note(found) or _UNORDERABLE,
+                    None,
+                    ImpactGap.TOOL,
+                )
+            return ImpactState.UNDETERMINED, _UNORDERABLE, None, ImpactGap.ANALYSIS
         if in_range is False:
-            return ImpactState.VERSION_NOT_IN_RANGE, None, DependencyEvidenceLevel.MANIFEST
+            return ImpactState.VERSION_NOT_IN_RANGE, None, DependencyEvidenceLevel.MANIFEST, None
         found = _pin_record(ecosystem, name, version, recorded)
-        if found is None:
-            return ImpactState.LIKELY_AFFECTED, None, DependencyEvidenceLevel.MANIFEST
+        if found is None or (
+            found.status == ASSESSMENT_DEGRADED and _owes_reachability(ecosystem, found)
+        ):
+            # a run that observed nothing never overrides the manifest's ceiling; the note
+            # names the tier the answer rests without
+            return (
+                ImpactState.LIKELY_AFFECTED,
+                _degraded_note(found) if found is not None else None,
+                DependencyEvidenceLevel.MANIFEST,
+                None,
+            )
         state = _RECORDED_STATE.get(found.analysis.classification)
         if state is None:
             return (
                 ImpactState.UNDETERMINED,
                 f"recorded {found.analysis.classification.value}",
                 None,
+                _gap(found.status, owed=_owes_reachability(ecosystem, found)),
             )
-        return state, None, _recorded_evidence(found, state)
+        return state, None, _recorded_evidence(found, state), None
 
     def _unresolved_in_ecosystems(
         self, refs: Mapping[UUID, RepositoryRef], ecosystems: Sequence[Ecosystem]
@@ -2933,21 +3802,63 @@ class ExposureService:
 
     def summary(self, filter: ExposureFilter, group_by: ExposureDimension) -> list[ExposureRollup]:
         """The latest complete preparation of each commit for each advisory (as of `as_of`),
-        counted per group at its worst verdict, largest first. A commit counts in each product
-        that ships it."""
-        every = _scoped(self._advisory_rows(filter))
-        latest = [r for r in _latest(every, filter.as_of) if _of(r, filter)]
+        counted per group by verdict, largest first."""
+        if group_by == ExposureDimension.ADVISORY:
+            return self._summary_by_advisory(filter)
+        latest = self._standing(filter)
+        bucketed = group_by == ExposureDimension.CLASSIFICATION
         groups: defaultdict[str | None, list[_Recorded]] = defaultdict(list)
-        for row in _worst(latest) if group_by == ExposureDimension.CLASSIFICATION else latest:
+        for row in _worst(latest) if bucketed else latest:
             for key in self._exposure_keys(row, group_by):
                 groups[key].append(row)
-        return sorted(
-            (
-                ExposureRollup.of([r.analysis.classification for r in _worst(found)], key=key)
-                for key, found in groups.items()
-            ),
-            key=lambda r: (-r.commits, r.key is None, r.key or ""),
+        return _largest_first(
+            ExposureRollup.of([r.analysis.classification for r in _worst(found)], key=key)
+            for key, found in groups.items()
         )
+
+    def summary_page(
+        self, filter: ExposureFilter, group_by: ExposureDimension, window: ExposureWindow
+    ) -> ExposurePage:
+        return window.page(self.summary(filter, group_by))
+
+    def _summary_by_advisory(self, filter: ExposureFilter) -> list[ExposureRollup]:
+        """Rows alone answer it (`assessment_impact`), each tracked branch at its head."""
+        tallies = self._recorded_tallies(filter)
+        names = self._names_of(tallies) if tallies else {}
+        cvss = self._shown_cvss(tallies)
+        return _largest_first(
+            ExposureRollup.tallied(
+                tally,
+                **ExposureRollup.scored(
+                    cvss.get(advisory),
+                    key=names[advisory].display,
+                    names=names[advisory].display_first,
+                ),
+            )
+            for advisory, tally in tallies.items()
+            if advisory in names  # an analysis of an advisory the registry never kept
+        )
+
+    def _recorded_tallies(
+        self, filter: ExposureFilter
+    ) -> dict[UUID, Counter[ImpactClassification]]:
+        heads = [r.id for r in self._require_portfolio().tracked_refs() if r.id is not None]
+        with self._uow as uow:
+            advisory_id = None
+            if filter.advisory_id is not None:
+                named = uow.advisories.get(filter.advisory_id)
+                advisory_id = named.alias_of_id or named.id
+            return uow.impact_reads.advisory_tallies(
+                heads,
+                advisory_id=advisory_id,
+                repository_ids=filter.repository_ids,
+                ecosystem=filter.ecosystem,
+                as_of=filter.as_of,
+            )
+
+    def _standing(self, filter: ExposureFilter) -> list[_Recorded]:
+        standing = _latest(_scoped(self._advisory_rows(filter)), filter.as_of)
+        return [r for r in standing if _of(r, filter)]
 
     def timeline(self, filter: ExposureFilter, bucket: TimeBucket) -> list[ExposureSeriesPoint]:
         """`summary`'s counts standing at each bucket's end, from the first analysis to `as_of`
@@ -2976,7 +3887,13 @@ class ExposureService:
 
     def _advisory_rows(self, filter: ExposureFilter) -> list[_Recorded]:
         # every ecosystem: a preparation scope is complete only with all its members
-        return self._recorded(ImpactFilter(advisory_id=filter.advisory_id))
+        rows = self._recorded(ImpactFilter(advisory_id=filter.advisory_id))
+        if filter.repository_ids is None:
+            return rows
+        wanted = set(filter.repository_ids)
+        distinct = {r.analysis.repository_ref_id for r in rows}
+        owners = {r.id: r.repository_id for r in self._inventory.list_refs_by_ids(distinct)}
+        return [r for r in rows if owners.get(r.analysis.repository_ref_id) in wanted]
 
     def _exposure_keys(self, row: _Recorded, group_by: ExposureDimension) -> list[str | None]:
         meta = row.doc.metadata
@@ -2997,69 +3914,78 @@ class ExposureService:
         ]
 
     def _recorded(self, filter: ImpactFilter) -> list[_Recorded]:
+        """The impact analyses the filter names, each with the finding it filed; one advisory
+        reads only its own analyses, never the fleet's."""
         refs = None if filter.repository_ref_id is None else [filter.repository_ref_id]
-        held = [
-            (
-                assessment,
-                artifact,
-                ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact)),
-            )
-            for assessment, artifact in self._log.documents(
-                self._log.list_of(AssessmentKind.IMPACT, refs), [ImpactAnalysisArtifact.schema]
-            )
+        advisories = None
+        if filter.advisory_id is not None:
+            with self._uow as uow:
+                named = uow.advisories.get(filter.advisory_id)
+            advisories = {named.alias_of_id or filter.advisory_id}
+        return [
+            replace(row, analysis=row.analysis.model_copy(update={"finding_id": filed}))
+            if (filed := self._filed(row.analysis)) is not None
+            else row
+            for row in self._analyses(advisories, refs)
+            if filter.classification in (None, row.analysis.classification)
         ]
+
+    def _filed(self, analysis: ImpactAnalysis) -> UUID | None:
+        if FILING_RULE[analysis.classification] is None:
+            return None
+        filed = self._require_findings().occurrences(assessment_id=analysis.assessment_id)
+        return filed[0].finding_id if filed else None
+
+    def _analyses(
+        self, advisory_ids: Collection[UUID] | None, refs: Sequence[UUID] | None = None
+    ) -> list[_Recorded]:
+        """The impact analyses as parsed documents, each under the canonical advisory its
+        `assessment_impact` row names; `advisory_ids` (canonical) and `refs` narrow the read,
+        None reads every one. Only the documents kept are fetched and parsed."""
+        if refs is None and advisory_ids is not None:
+            facts = self._log.impacts_for(advisory_ids)
+            assessments = self._log.list_by_ids([f.assessment_id for f in facts])
+        else:
+            assessments = self._log.list_of(AssessmentKind.IMPACT, refs)
+            facts = self._log.impacts_of([a.id for a in assessments if a.id is not None])
+        examined = {
+            f.assessment_id: f.advisory_id
+            for f in facts
+            if advisory_ids is None or f.advisory_id in advisory_ids
+        }
         with self._uow as uow:
-            named = None if filter.advisory_id is None else uow.advisories.get(filter.advisory_id)
-            wanted = None if named is None else named.alias_of_id or named.id
-            canonical = {}
-            unkept = set()
-            for cve in {doc.metadata.cve for _, _, doc in held}:
-                known = uow.advisories.find_by_identifier(cve)
-                if known is None:
-                    # The partial-seed state: analyses name CVEs the registry has not
-                    # kept yet. Skipping them (with the warning) keeps every other
-                    # analysis readable instead of failing the whole section.
-                    unkept.add(cve)
-                    continue
-                canonical[cve] = (
-                    uow.advisories.get(known.alias_of_id) if known.alias_of_id else known
+            names = {a.id: a.identifier for a in uow.advisories.list_by_ids(set(examined.values()))}
+        rows, unkept = [], set()
+        for assessment, artifact in self._log.documents(
+            [a for a in assessments if a.id in examined], [ImpactAnalysisArtifact.schema]
+        ):
+            assert assessment.id is not None and artifact.id is not None
+            doc = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
+            advisory_id = examined[assessment.id]
+            if advisory_id not in names:
+                unkept.add(doc.metadata.cve)  # only a store whose registry was emptied by hand
+                continue
+            rows.append(
+                _Recorded(
+                    (assessment.occurred_at, assessment.id),
+                    names[advisory_id],
+                    doc,
+                    ImpactAnalysis(
+                        assessment_id=assessment.id,
+                        artifact_id=artifact.id,
+                        repository_ref_id=assessment.repository_ref_id,
+                        advisory_id=advisory_id,
+                        classification=ImpactClassification(doc.repos[0].classification),
+                    ),
+                    assessment.status,
+                    assessment.assessor_version,
                 )
+            )
         if unkept:
             log.warning(
                 "impact analyses name %d advisories the registry never kept, skipped: %s",
                 len(unkept),
                 ", ".join(sorted(unkept)),
-            )
-        rows = []
-        for assessment, artifact, doc in held:
-            advisory = canonical.get(doc.metadata.cve)
-            if advisory is None:
-                continue
-            classification = ImpactClassification(doc.repos[0].classification)
-            if wanted not in (None, advisory.id) or filter.classification not in (
-                None,
-                classification,
-            ):
-                continue
-            assert assessment.id is not None and artifact.id is not None
-            assert assessment.repository_ref_id is not None and advisory.id is not None
-            filed = (
-                self._require_findings().occurrences(assessment_id=assessment.id)
-                if classification == ImpactClassification.AFFECTED
-                else []
-            )
-            analysis = ImpactAnalysis(
-                assessment_id=assessment.id,
-                artifact_id=artifact.id,
-                repository_ref_id=assessment.repository_ref_id,
-                advisory_id=advisory.id,
-                classification=classification,
-                finding_id=filed[0].finding_id if filed else None,
-            )
-            rows.append(
-                _Recorded(
-                    (assessment.occurred_at, assessment.id), advisory.identifier, doc, analysis
-                )
             )
         return rows
 
@@ -3402,6 +4328,11 @@ class ExposureService:
         return payload
 
 
+# one parse per feed snapshot: every answer read (and its polling) asks for one advisory
+_epss = lru_cache(maxsize=1)(epss_scores)
+_kev = lru_cache(maxsize=1)(kev_entries)
+
+
 def _checked_record(source: str, identifier: str, raw: bytes) -> None:
     """Refuse a document that doesn't state the record asked for: a source can answer with
     another one."""
@@ -3449,6 +4380,102 @@ def _of(row: _Recorded, filter: ExposureFilter) -> bool:
 _Member = tuple[str, str, str | None]
 
 
+_RECORD_COMPARE_EXCLUDE = {"source", "advisory_id"}
+
+
+def _merge_record(
+    seen: dict[AdvisoryIdentifier, AdvisoryRecord], candidate: AdvisoryRecord
+) -> bool:
+    """One source's copy of a record: a differing copy of one already seen raises; True when
+    it was new."""
+    prior = seen.get(candidate.identifier)
+    if prior is not None:
+        if prior.model_dump(exclude=_RECORD_COMPARE_EXCLUDE) != candidate.model_dump(
+            exclude=_RECORD_COMPARE_EXCLUDE
+        ):
+            raise ValidationError(
+                f"{prior.source} and {candidate.source}: conflicting advisory records"
+            )
+        return False
+    seen[candidate.identifier] = candidate
+    return True
+
+
+def _degraded_runs(runs: Iterable[tuple[UUID, UUID, datetime, str]]) -> set[tuple[UUID, UUID]]:
+    """The (ref, advisory) pairs whose newest run degraded, from each analysis's ref, advisory,
+    stamp and status. A run is every row sharing its stamp (`record_scope`), so one degraded
+    member degrades it, whatever the rows' order."""
+    newest: dict[tuple[UUID, UUID], tuple[datetime, bool]] = {}
+    for ref_id, advisory_id, occurred_at, status in runs:
+        key, degraded = (ref_id, advisory_id), status == ASSESSMENT_DEGRADED
+        stamp, held = newest.get(key, (occurred_at, False))
+        if occurred_at > stamp:
+            newest[key] = (occurred_at, degraded)
+        elif occurred_at == stamp:
+            newest[key] = (stamp, held or degraded)
+    return {key for key, (_, degraded) in newest.items() if degraded}
+
+
+def _standing(rows: Sequence[_Recorded]) -> dict[tuple[UUID, UUID], dict[_Member, _Recorded]]:
+    """Per (ref, advisory), the verdict standing for each package and version: the newest
+    row of the run `_latest` keeps. The answer and the due gate read verdicts through this
+    one selection, so the gate never reopens what the answer shows as decided."""
+    standing: defaultdict[tuple[UUID, UUID], dict[_Member, _Recorded]] = defaultdict(dict)
+    for row in _latest(_scoped(rows), None):
+        by_member = standing[(row.analysis.repository_ref_id, row.analysis.advisory_id)]
+        member = _verdict_member(row)
+        if member not in by_member or row.at > by_member[member].at:
+            by_member[member] = row
+    return standing
+
+
+def _held_pins(
+    found: Mapping[UUID, AffectedPackage],
+    pins: Sequence[Dependency],
+    carried: Sequence[Dependency],
+) -> list[Dependency]:
+    """A head's pins of the stated packages: its own, then what it carries through a base
+    image or an internal library at a version it doesn't pin itself."""
+    direct = [d for d in pins if d.package_id in found]
+    seen = {(d.package_id, d.version) for d in direct}
+    return direct + [
+        d for d in carried if d.package_id in found and (d.package_id, d.version) not in seen
+    ]
+
+
+@dataclass(frozen=True)
+class _HeldAdvisories:
+    """What a batch of SBOMs holds, read once: each SBOM's pins, the packages they and the
+    advisories naming them name, and those advisories with their aliases."""
+
+    pins: Mapping[UUID, list[Dependency]]
+    packages: Mapping[UUID, Package]
+    advisories: Sequence[Advisory]
+    aliases: Mapping[UUID, list[Advisory]]
+    identifiers: Mapping[UUID, str]
+
+    @classmethod
+    def read(cls, uow: TraustUnitOfWork, sboms: Collection[UUID]) -> _HeldAdvisories:
+        pins: defaultdict[UUID, list[Dependency]] = defaultdict(list)
+        for dep in uow.dependencies.list_for_sboms(sboms):
+            pins[dep.sbom_id].append(dep)
+        held = {dep.package_id for deps in pins.values() for dep in deps}
+        packages = {p.id: p for p in uow.packages.list_by_ids(held)}
+        if not packages:
+            return cls(pins, packages, [], {}, {})
+        linked = {
+            link.advisory_id for link in uow.advisory_packages.list_for_packages(set(packages))
+        }
+        advisories = [a for a in uow.advisories.list_by_ids(linked) if a.id is not None]
+        ids = {a.id for a in advisories}
+        links = uow.advisory_packages.list_for_advisories(ids) if ids else []
+        packages |= {p.id: p for p in uow.packages.list_by_ids({link.package_id for link in links})}
+        aliases: defaultdict[UUID, list[Advisory]] = defaultdict(list)
+        for row in uow.advisories.list_aliases_of(ids) if ids else []:
+            aliases[row.alias_of_id].append(row)
+        return cls(pins, packages, advisories, aliases, {a.id: a.identifier for a in advisories})
+
+
 def _verdict_member(row: _Recorded) -> _Member:
     """The package and version a recorded verdict analysed, in the stored package spelling."""
     ecosystem = Ecosystem(row.doc.metadata.ecosystem or Ecosystem.GO.value)
@@ -3466,10 +4493,67 @@ class _Answer:
     ref_id: UUID
     state: ImpactState
     row: RefImpact | None = None
+    reason: str | None = None  # why a gap with no detail row can't be judged
+    gap: ImpactGap | None = None
 
     @classmethod
     def of(cls, row: RefImpact) -> _Answer:
-        return cls(row.repository_ref_id, row.state, row)
+        return cls(row.repository_ref_id, row.state, row, row.reason, row.gap)
+
+
+def _may_ask(ops: OpsService, principal: Principal, plan: RepositoryPlan) -> bool:
+    """Whether the caller may ask for the plan's work, or, with nothing planned, for any
+    investigate work on its repository."""
+    work = _INVESTIGATE_ASSETS.get(plan.action)
+    options = [work] if work else _INVESTIGATE_ASSETS.values()
+    return any(_may_queue(ops, principal, plan.repository_id, o) for o in options)
+
+
+def _may_queue(
+    ops: OpsService,
+    principal: Principal,
+    repository_id: UUID,
+    work: Sequence[tuple[AssetName, int]],
+) -> bool:
+    try:
+        return all(
+            ops.preflight(PreflightRequest(asset=a, repository_id=repository_id), principal).allowed
+            for a, _ in work
+        )
+    except PolicyDenied:
+        return False
+
+
+def _deepens(
+    state: ImpactState, evidence: DependencyEvidenceLevel | None, gap: ImpactGap | None
+) -> bool:
+    """Whether an analysis at the head would deepen this branch's answer: it rests on the
+    manifest alone (`likely_affected`), or on a recorded verdict the read can't use."""
+    manifest_only = evidence in (None, DependencyEvidenceLevel.MANIFEST)
+    return (state is ImpactState.LIKELY_AFFECTED and manifest_only) or gap is ImpactGap.ANALYSIS
+
+
+def _unprotected(record: AdvisoryRecord, ecosystems: Iterable[Ecosystem]) -> set[Ecosystem]:
+    """The advisory's ecosystems whose absence no manifest rule proves. Go's rule reads go.mod's
+    module requirements, which say nothing about the toolchain: an advisory naming the standard
+    library (`stdlib`, linked into every Go build) keeps Go unproven."""
+    unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
+    if any(p.ecosystem is Ecosystem.GO and p.name == GO_STDLIB for p in record.affected):
+        unprotected.add(Ecosystem.GO)
+    return unprotected
+
+
+def _verdict(answers: Sequence[_Answer], unmodeled: Collection[str] = ()) -> ImpactVerdict:
+    """The headline: an open finding outranks every gap (a shipped vulnerable version is
+    actionable now, verified or not: not_observed files unverified too, CVSS D8a); not affected
+    needs every branch proven safe; nothing tracked is under investigation."""
+    if any(a.state in _OPEN_FINDING for a in answers):
+        return ImpactVerdict.AFFECTED
+    gaps = {a.gap for a in answers} - {None}
+    if not answers or gaps & {ImpactGap.SCAN, ImpactGap.ANALYSIS}:
+        return ImpactVerdict.UNDER_INVESTIGATION
+    # an ecosystem core doesn't model was never evaluated: the rest proven safe is partial
+    return ImpactVerdict.PARTIAL if gaps or unmodeled else ImpactVerdict.NOT_AFFECTED
 
 
 @dataclass(frozen=True)
@@ -3548,6 +4632,10 @@ def _latest(rows: Sequence[_Scoped], until: datetime | None) -> list[_Recorded]:
     ]
 
 
+def _largest_first(rollups: Iterable[ExposureRollup]) -> list[ExposureRollup]:
+    return sorted(rollups, key=lambda r: (-r.commits, r.key is None, r.key or ""))
+
+
 def _worst(rows: Sequence[_Recorded]) -> list[_Recorded]:
     """One row per commit and advisory: its worst verdict, the latest among equals."""
     worst: dict[tuple[UUID, UUID], _Recorded] = {}
@@ -3562,12 +4650,17 @@ def _worst(rows: Sequence[_Recorded]) -> list[_Recorded]:
     return list(worst.values())
 
 
+_POSITIVE_TIERS = (ImpactClassification.AFFECTED, ImpactClassification.LIKELY_AFFECTED)
+
+
 @dataclass(frozen=True)
 class _Recorded:
     at: tuple[datetime, UUID]
     identifier: str
     doc: ImpactAnalysisArtifact
     analysis: ImpactAnalysis
+    status: str  # the assessment's: degraded names a run that observed nothing
+    version: str  # the assessment's analysis version (IMPACT_ANALYSIS_VERSION when current)
 
 
 def _provenance(
@@ -3699,6 +4792,24 @@ def _same_version(a: Version, b: Version, ecosystem: Ecosystem) -> bool:
     return _version_token(a, ecosystem) == _version_token(b, ecosystem)
 
 
+def _joined_packages(
+    record: AdvisoryRecord, named: Iterable[AdvisoryRecord]
+) -> tuple[AffectedPackage, ...]:
+    """What the named records say about each package, every statement of one joined; an
+    alias's symbols cite the source that named them."""
+    packages: dict[tuple[Ecosystem, str], AffectedPackage] = {}
+    for alias in named:
+        for p in alias.affected:
+            cited = (
+                p
+                if alias == record
+                else p.model_copy(update={"symbol_sources": dict.fromkeys(p.symbols, alias.source)})
+            )
+            kept = packages.get((p.ecosystem, p.name))
+            packages[(p.ecosystem, p.name)] = cited if kept is None else _joined(kept, cited)
+    return tuple(packages.values())
+
+
 def _statements(record: AdvisoryRecord) -> dict[tuple[Ecosystem, str], AffectedPackage]:
     """What the record says about each package it names, every statement of one joined."""
     wanted: dict[tuple[Ecosystem, str], AffectedPackage] = {}
@@ -3745,6 +4856,73 @@ def _observed(found: _Recorded | None) -> ImpactEvidence | None:
     return ImpactEvidence.model_validate(evidence, from_attributes=True)
 
 
+def _stale(found: _Recorded | None) -> bool:
+    """A degraded run recorded under an older analysis version than this core's."""
+    return (
+        found is not None
+        and found.status == ASSESSMENT_DEGRADED
+        and found.version != IMPACT_ANALYSIS_VERSION
+    )
+
+
+def _ordered_by_run(found: _Recorded | None) -> bool | None:
+    """The range order a recorded run established for a pin the manifest couldn't order: the
+    repository's own history against the advisory's fix commits. None when it established
+    none."""
+    observed = _observed(found)
+    return observed.l1_version_in_range if observed is not None else None
+
+
+def _owes_reachability(ecosystem: Ecosystem, found: _Recorded | None) -> bool:
+    """Whether the pin's recorded run owed a reachability tier that failed or never ran."""
+    observed = _observed(found)
+    return observed is not None and _reachability_owed(ecosystem, observed)
+
+
+def _gap(status: str, *, owed: bool = False) -> ImpactGap:
+    """What closes an undetermined pin: the tooling when the run owed a tier it never ran,
+    else an analysis."""
+    if status == ASSESSMENT_DEGRADED and owed:
+        return ImpactGap.TOOL
+    return ImpactGap.ANALYSIS
+
+
+def _degraded_note(found: _Recorded) -> str | None:
+    """What a degraded analysis could not observe, as its document states it — stripped
+    here again, whatever wrote it."""
+    if found.status != ASSESSMENT_DEGRADED:
+        return None
+    observed = _observed(found)
+    if observed is None or observed.notes is None:
+        return None
+    return CONTROL_BYTES.sub(" ", shown_note(observed.notes))
+
+
+def _impact_status(
+    ecosystem: Ecosystem, stated: ImpactEvidence, classification: ImpactClassification
+) -> str:
+    """Degraded when the run could not conclude, its positive rests on a tier that never
+    ran, or only that tier could order the held version; else completed."""
+    if classification is ImpactClassification.INCONCLUSIVE:
+        return ASSESSMENT_DEGRADED
+    if not _reachability_owed(ecosystem, stated):
+        return ASSESSMENT_COMPLETED
+    if classification in _POSITIVE_TIERS or stated.l1_version_in_range is None:
+        return ASSESSMENT_DEGRADED
+    return ASSESSMENT_COMPLETED
+
+
+def _reachability_owed(ecosystem: Ecosystem, evidence: ImpactEvidence) -> bool:
+    """Whether a Go analysis owes a reachability observation it does not state: the pin is
+    in range or its version unorderable — only govulncheck can still decide it — yet no
+    typed observation was recorded, so the tier failed or never ran."""
+    if ecosystem != Ecosystem.GO or evidence.govulncheck is not None:
+        return False
+    if evidence.l1_version_in_range is True:
+        return True
+    return evidence.l1_version_in_range is None and evidence.manifest_version is not None
+
+
 def _recorded_evidence(recorded: _Recorded, state: ImpactState) -> DependencyEvidenceLevel | None:
     """The grade the recorded verdict rests on: the document's own level, else the manifest
     level a range match implies. A reachability verdict whose document states no level stays
@@ -3756,6 +4934,53 @@ def _recorded_evidence(recorded: _Recorded, state: ImpactState) -> DependencyEvi
     if state in (ImpactState.AFFECTED, ImpactState.NOT_OBSERVED):
         return None
     return DependencyEvidenceLevel.MANIFEST
+
+
+def _hold_replaced(
+    contents: SbomContents, pins: Sequence[tuple[str, Version, str, bool]]
+) -> SbomContents:
+    """The declared pins a go.mod or go.work replace points at other code, each naming the
+    module that builds in its place (`replaced_by`, stored as a link to that package): held at
+    the version the manifest declares when the scan dropped them, so the declared identity
+    never reads absent and the in-range check runs on the declared pin, which never clears
+    it (a fork is judged on its own code)."""
+    entries = list(contents.entries)
+    for module, version, target, direct in pins:
+        replacement = target.split()[0]
+        # Go's v is optional: a scanned row at the same release is the same dependency
+        at = next(
+            (
+                i
+                for i, e in enumerate(entries)
+                if e.ecosystem is Ecosystem.GO
+                and e.name == module
+                and _same_version(e.version, version, Ecosystem.GO)
+            ),
+            None,
+        )
+        if at is not None:
+            # the first replace wins, as _analyze reads it, when two go.mods fork one pin
+            if entries[at].replaced_by is None:
+                entries[at] = entries[at].model_copy(update={"replaced_by": replacement})
+            continue
+        entries.append(
+            SbomEntry(
+                ecosystem=Ecosystem.GO,
+                name=module,
+                version=version,
+                direct=direct,
+                replaced_by=replacement,
+            )
+        )
+        log.info(
+            "manifest scan holds %s@%s: go.mod or go.work replaces it with %s",
+            module,
+            version,
+            target,
+        )
+    if entries == list(contents.entries):
+        return contents
+    return contents.model_copy(update={"entries": tuple(entries)})
 
 
 def _coverage(unresolved: Sequence[UnresolvedManifest]) -> dict[str, dict[str, str]]:
@@ -3770,12 +4995,20 @@ def _coverage(unresolved: Sequence[UnresolvedManifest]) -> dict[str, dict[str, s
     return shaped
 
 
+def _pin_in_range(dependency: Dependency, statement: AffectedPackage) -> bool | None:
+    """Whether a held pin is in the advisory's range. A replaced pin (a fork) builds other
+    code than its declared version names, so that version never clears it: it reads in range
+    until an analysis of the copy decides (contracts' fork rules)."""
+    found = statement.affects(Version(dependency.version))
+    return True if found is False and dependency.replacement_package_id is not None else found
+
+
 def _in_range(
     dependencies: list[Dependency], named: Mapping[UUID, AffectedPackage | None]
 ) -> bool | None:
     """True when any listed version is affected; None when none is, but one can't be decided."""
     verdicts = {
-        package.affects(Version(d.version)) if (package := named.get(d.package_id)) else None
+        _pin_in_range(d, package) if (package := named.get(d.package_id)) else None
         for d in dependencies
     }
     return True if True in verdicts else None if None in verdicts or not verdicts else False
@@ -3819,25 +5052,143 @@ class StoredAdvisories:
         return frozenset(ecosystems)
 
 
+@dataclass(frozen=True)
+class _ImpactMember:
+    """One impact document, parsed and checked against its own evidence."""
+
+    doc: ImpactAnalysisArtifact
+    repo: str
+    ecosystem: Ecosystem
+    evidence: ImpactEvidence
+    classification: ImpactClassification
+
+
+def assessment_impact_of(
+    uow: TraustUnitOfWork, assessment_id: UUID, doc: ImpactAnalysisArtifact
+) -> AssessmentImpact | None:
+    """An impact assessment's facts from its document, for one recorded before
+    `assessment_impact` existed; None when the registry never kept the advisory it names."""
+    known = uow.advisories.find_by_identifier(doc.metadata.cve)
+    if known is None:
+        return None
+    advisory_id = known.alias_of_id or known.id
+    assert advisory_id is not None
+    return _impact_facts(uow, assessment_id, advisory_id, _impact_member(doc))
+
+
+def _impact_facts(
+    uow: TraustUnitOfWork, assessment_id: UUID, advisory_id: UUID, member: _ImpactMember
+) -> AssessmentImpact:
+    """What one impact document states, as its assessment's `assessment_impact` row."""
+    [entry] = member.doc.repos
+    return AssessmentImpact(
+        assessment_id=assessment_id,
+        advisory_id=advisory_id,
+        package_id=_package_id(uow, member.ecosystem, member.doc.metadata.module),
+        version=str(entry.version) if entry.version else None,
+        classification=member.classification,
+        evidence_level=member.evidence.evidence_level,
+    )
+
+
+def _scope_of(
+    prepared: Sequence[ImpactInput], docs: Sequence[ImpactAnalysisArtifact]
+) -> tuple[list[_ImpactMember], datetime, str]:
+    """A scope's documents checked against what was prepared: one preparation, every declared
+    member once, the documents analysing exactly those members, one advisory. Its members,
+    preparation time and advisory identifier."""
+    if len(prepared) != len(docs):
+        raise ValidationError(
+            f"a scope records its members: {len(prepared)} prepared, {len(docs)} documents"
+        )
+    members = [_impact_member(doc) for doc in docs]
+    prepared_at = prepared[0].prepared_at
+    if any(item.prepared_at != prepared_at for item in prepared):
+        raise ValidationError("a scope records one preparation: members disagree on its time")
+    raw_scope = getattr(members[0].doc.metadata, "preparation_scope", None)
+    if raw_scope is None:
+        raise ValidationError("impact analyses record their preparation scope")
+    scope = ImpactPreparationScope.model_validate(raw_scope, from_attributes=True)
+    declared = [item.scope_member for item in prepared]
+    if len(set(declared)) != len(declared):
+        raise ValidationError("a scope records each member once")
+    if set(declared) != set(scope.members):
+        raise ValidationError("a scope records whole: every declared member, once")
+    # the documents must analyse the prepared members, not merely declare the same scope
+    if {_scope_member_of(m) for m in members} != set(declared):
+        raise ValidationError("a scope's documents analyse other packages than were prepared")
+    identifiers = {m.doc.metadata.cve for m in members}
+    if len(identifiers) != 1:
+        raise ValidationError(f"a scope records one advisory, not {sorted(identifiers)}")
+    return members, prepared_at, identifiers.pop()
+
+
+def _scope_member_of(member: _ImpactMember) -> ImpactScopeMember:
+    """The package and version a document analysed, as a preparation scope names them."""
+    version = member.doc.repos[0].version
+    return ImpactScopeMember(
+        ecosystem=member.ecosystem,
+        module=member.doc.metadata.module,
+        version=Version(version) if version is not None else None,
+    )
+
+
+def _package_id(uow: TraustUnitOfWork, ecosystem: Ecosystem, module: str) -> UUID:
+    """The package row an impact pin names, kept when the advisory's packages weren't,
+    through the packages' one door (D28): get-or-add, so concurrent recorders never race."""
+    package = StoredPackages().file(uow, ecosystem, package_name(ecosystem, module))
+    assert package.id is not None
+    return package.id
+
+
+def _impact_member(doc: ImpactAnalysisArtifact) -> _ImpactMember:
+    parsed = ImpactAnalysisArtifact.parse(doc.payload)
+    if len(parsed.repos) != 1:
+        raise ValidationError(f"impact analysis covers {len(parsed.repos)} commits, not one")
+    [entry] = parsed.repos
+    ecosystem = Ecosystem(parsed.metadata.ecosystem) if parsed.metadata.ecosystem else Ecosystem.GO
+    evidence = ImpactEvidence.model_validate(entry.evidence, from_attributes=True)
+    classification = ImpactClassification(entry.classification)
+    expected = evidence.classification(ecosystem)
+    if classification != expected:
+        raise ValidationError(
+            f"impact analysis of {entry.repo}: classification {classification} "
+            f"contradicts evidence ({expected})"
+        )
+    return _ImpactMember(parsed, entry.repo, ecosystem, evidence, classification)
+
+
 def _exposure_candidate(
-    repository_id: UUID, doc: ImpactAnalysisArtifact, record: AdvisoryRecord, canonical: Advisory
+    repository_id: UUID,
+    doc: ImpactAnalysisArtifact,
+    ecosystem: Ecosystem,
+    record: AdvisoryRecord,
+    canonical: Advisory,
+    match: AdvisoryMatch,
 ) -> FindingCandidate:
-    """The dependency finding an affected commit gets: severity as the advisory declares it."""
+    """The dependency finding a filed verdict gets (`FILING_RULE`): severity as the advisory
+    declares it; a pin a replace points at another module is that fork's finding (PR-B / D38
+    identity)."""
     meta, [entry] = doc.metadata, doc.repos
     observed = ((k, getattr(entry.evidence, k)) for k in dir(entry.evidence))
     evidence = "\n".join(f"- {k}: {v}" for k, v in observed if v not in (None, ()))
+    fork = getattr(entry.evidence, "replaced_by", None)
     return FindingCandidate(
-        label=Label(f"{canonical.identifier}:{meta.ecosystem}:{meta.module}"),
+        label=Label(f"{canonical.identifier}:{ecosystem}:{meta.module}"),
         repository_id=repository_id,
         title=f"{canonical.identifier} in {meta.module}"
         + (f": {record.summary}" if record.summary else ""),
         description=(
             f"{meta.module} {entry.version or ''} is in {meta.vulnerable_range}, fixed in "
-            f"{meta.fixed_version or 'no release yet'}.\n\nEvidence:\n{evidence}"
+            f"{meta.fixed_version or 'no release yet'}."
+            + (f" go.mod replaces it with {fork}, a fork." if fork else "")
+            + f"\n\nEvidence:\n{evidence}"
         ),
         category=Category(SUPPLY_CHAIN),
         reported_severity=record.severity,
-        exposure=exposure_key(canonical, meta.ecosystem, meta.module),
+        exposure=exposure_key(canonical, ecosystem, meta.module, fork=bool(fork)),
+        advisory_match=match,
+        package=StatedPackage(ecosystem=ecosystem, module=meta.module, fork=True) if fork else None,
     )
 
 
@@ -4124,6 +5475,14 @@ def _documents_feed(source: str) -> str:
 
 def _document_object(source: str, digest: str) -> ObjectKey:
     return ObjectKey.parse(f"feeds/{source}/documents/{digest}.json")
+
+
+def _log_safe(text: str, limit: int = 300) -> str:
+    """Tool output fit for a log line: secrets redacted as a published document's are (the
+    secret-redaction owner, RedactionPolicy) and URL credentials removed, then cut to `limit`
+    - redacted first, so a cut never leaves half a secret unrecognized."""
+    scrubbed = RedactionPolicy().redact(text.encode("utf-8")).payload.decode("utf-8")
+    return _redacted(scrubbed)[:limit]
 
 
 def _redacted(text: str) -> str:

@@ -11,11 +11,14 @@ from traust_core.v1.models.dependencies import (
     Ecosystem,
     ExposureDimension,
     ExposureFilter,
-    ExposureRollup,
+    ExposurePage,
     ExposureSeriesPoint,
+    ExposureSort,
+    ExposureWindow,
     ImpactAnalysis,
     ImpactFilter,
 )
+from traust_core.v1.models.findings import SortDirection
 from traust_core.v1.models.vocabulary import ImpactClassification
 from traust_core.v1.providers.feeds import FeedStatus
 from traust_core.v1.rest.common.aware_datetime import UtcDatetime
@@ -30,8 +33,14 @@ def exposure_filter(
     advisory_id: UUID | None = None,
     ecosystem: Ecosystem | None = None,
     as_of: UtcDatetime | None = None,
+    repository_ids: Annotated[list[UUID] | None, Query()] = None,
 ) -> ExposureFilter:
-    return ExposureFilter(advisory_id=advisory_id, ecosystem=ecosystem, as_of=as_of)
+    return ExposureFilter(
+        advisory_id=advisory_id,
+        ecosystem=ecosystem,
+        as_of=as_of,
+        repository_ids=repository_ids,
+    )
 
 
 Filter = Annotated[ExposureFilter, Depends(exposure_filter)]
@@ -56,10 +65,24 @@ def list_impacts(
 
 @router.get("/v1/exposure/summary", responses=PROBLEMS(401, 422))
 def summarize_exposure(
-    filter: Filter, exposure: Exposure, _: Caller, group_by: ExposureDimension
-) -> list[ExposureRollup]:
-    """The latest analysis of each commit per advisory, counted per group, largest first."""
-    return exposure.summary(filter, group_by)
+    filter: Filter,
+    exposure: Exposure,
+    _: Caller,
+    group_by: ExposureDimension,
+    scoped: bool = False,
+    q: Annotated[str, Query(max_length=200)] = "",
+    sort: ExposureSort = ExposureSort.COMMITS,
+    direction: SortDirection = SortDirection.DESC,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ExposurePage:
+    """A page of the latest analysis of each commit per advisory, counted per group. `q`
+    matches the key or any name an advisory goes by. `scoped=true` makes `repository_ids`
+    the whole scope even when none are given: an empty scope counts nothing, never the fleet."""
+    if scoped and not filter.repository_ids:
+        filter = filter.model_copy(update={"repository_ids": ()})
+    window = ExposureWindow(q=q, sort=sort, direction=direction, limit=limit, offset=offset)
+    return exposure.summary_page(filter, group_by, window)
 
 
 @router.get("/v1/exposure/timeline", responses=PROBLEMS(401, 422))

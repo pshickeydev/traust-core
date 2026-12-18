@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Body, Query
 
 from traust_core.v1.errors import NotFoundError
 from traust_core.v1.models.dependencies import (
@@ -14,10 +14,11 @@ from traust_core.v1.models.dependencies import (
     AffectedDependency,
     ImpactAnswer,
     ImpactExport,
+    ImpactGroupBy,
     ImpactInput,
     parse_advisory_identifier,
 )
-from traust_core.v1.models.operations import RunBatch
+from traust_core.v1.models.operations import InvestigateRequest, InvestigationPlan
 from traust_core.v1.rest.common.deps import Caller
 from traust_core.v1.rest.common.problems import PROBLEMS
 from traust_core.v1.rest.exposure.service import Exposure
@@ -56,21 +57,42 @@ def affected(advisory_id: UUID, exposure: Exposure, _: Caller) -> list[AffectedD
 
 
 @router.get("/v1/advisories/{identifier}/impact", responses=PROBLEMS(401, 404, 422))
-def advisory_impact(identifier: str, exposure: Exposure, _: Caller) -> ImpactAnswer:
+def advisory_impact(
+    identifier: str,
+    exposure: Exposure,
+    _: Caller,
+    group_by: ImpactGroupBy = ImpactGroupBy.REPOSITORY,
+    repository_ids: Annotated[list[UUID] | None, Query()] = None,
+    scoped: bool = False,
+) -> ImpactAnswer:
     """Every tracked ref's outcome for the advisory (any id its source knows, or its recorded
-    id): rows for the refs using its ecosystems, counts for the proven rest and every gap, what
-    a fill could fix, and how old the head observations are. Each in-range row carries its
-    evidence grade — a range match alone is `likely_affected`; `affected` and `not_observed`
-    rest on a reachability verdict recorded at that exact head — and the answer's caveats name
-    what its evidence cannot see."""
-    return exposure.impact(_advisory(identifier))
+    id): branch rows for the refs using its ecosystems, counts for the proven rest and every
+    gap, what a fill could fix, and how old the head observations are. Each in-range row
+    carries its evidence grade — a range match alone is `likely_affected`; `affected` and
+    `not_observed` rest on a reachability verdict recorded at that exact head — and the
+    answer's caveats name what its evidence cannot see. The answer always carries every
+    rollup of the same branches: `repositories` (canonical), `products` with releases that
+    reference them by id, and the `unassigned` integrity lane; `group_by` is reserved.
+    `scoped=true` makes `repository_ids` the whole scope even when none are given: an empty
+    scope answers incomplete, never "not affected"."""
+    scope = repository_ids if repository_ids or not scoped else []
+    return exposure.impact(_advisory(identifier), group_by=group_by, repository_ids=scope)
 
 
-@router.post("/v1/advisories/{identifier}/impact/fill", responses=PROBLEMS(401, 403, 404, 422))
-def fill_advisory_impact(identifier: str, exposure: Exposure, caller: Caller) -> RunBatch | None:
-    """Queue the orders that complete the advisory's answer, in one batch; the running fill's
-    batch when one is already going; null when there is nothing to fill."""
-    return exposure.fill(_advisory(identifier), caller)
+@router.post(
+    "/v1/advisories/{identifier}/impact/investigate", responses=PROBLEMS(401, 403, 404, 422)
+)
+def investigate_advisory_impact(
+    identifier: str,
+    exposure: Exposure,
+    caller: Caller,
+    request: Annotated[InvestigateRequest, Body(default_factory=InvestigateRequest)],
+) -> InvestigationPlan:
+    """The one request door: core plans each repository (a scan when one is due, else the
+    analysis when evidence is due, else nothing, saying why) and queues the orders in one
+    batch a poll watches (`ListOrders(run_batch_id)`). Without `repository_ids` (or a body),
+    every repository in the answer with a gap or evidence due; ids outside it are ignored."""
+    return exposure.investigate(_advisory(identifier), caller, request.repository_ids)
 
 
 def _advisory(identifier: str) -> AdvisoryIdentifier | UUID:

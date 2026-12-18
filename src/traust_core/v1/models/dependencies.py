@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
@@ -20,9 +21,16 @@ from traust_core.v1.errors import NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
-from traust_core.v1.models.cvss import cvss_base_score
-from traust_core.v1.models.findings import FindingDependency, SkillInput
+from traust_core.v1.models.cvss import AuthorityCvss, CvssSource, cvss_base_score
+from traust_core.v1.models.findings import (
+    AdvisoryMatch,
+    FindingDependency,
+    SkillInput,
+    SortDirection,
+)
 from traust_core.v1.models.integrity import sha256_hex
+from traust_core.v1.models.inventory import ProductMembership
+from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderState
 from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
@@ -38,6 +46,7 @@ from traust_core.v1.models.vocabulary import (
     ImpactTier,
     ManifestCoverageReason,
     ScannerSeverity,
+    Severity,
 )
 
 AdvisoryIdentifier = NewType("AdvisoryIdentifier", str)
@@ -61,7 +70,6 @@ _PEP440_PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1}
 _SEMVER_ECOSYSTEMS = frozenset({Ecosystem.GO, Ecosystem.NPM, Ecosystem.CARGO, Ecosystem.NUGET})
 
 
-_PYPI_SEPARATORS = re.compile(r"[-_.]+")
 _DECLARED_SEVERITY = {
     "critical": "critical",
     "high": "high",
@@ -69,13 +77,6 @@ _DECLARED_SEVERITY = {
     "medium": "medium",
     "low": "low",
 }
-
-
-def package_name(ecosystem: Ecosystem, name: str) -> str:
-    """The name a package is stored under: PyPI names compare normalised (PEP 503), npm lower."""
-    if ecosystem == Ecosystem.PYPI:
-        return _PYPI_SEPARATORS.sub("-", name).lower()
-    return name.lower() if ecosystem == Ecosystem.NPM else name
 
 
 def is_advisory_identifier(raw: str) -> bool:
@@ -96,35 +97,61 @@ class VersionKey(NamedTuple):
     stage: tuple[int | tuple[int, int | str], ...] = (0,)
 
 
-def _semver_stage(rest: str, fold: bool) -> tuple[int | tuple[int, int | str], ...]:
+def _semver_stage(rest: str, fold: bool) -> tuple[int | tuple[int, int | str], ...] | None:
     """SemVer 2 precedence: a pre-release sorts below its release, identifiers compare
     numerically when numeric, else lexically (case-insensitively when `fold`: NuGet), numeric
-    first; build metadata is ignored."""
+    first; build metadata is ignored. None when a numeric identifier is past int()'s digit
+    limit: such a version reads unorderable, never a crash."""
     m = _SEMVER_PRERELEASE.fullmatch(rest)
     if not m:
         return (0,)
     ids = (m.group(1).lower() if fold else m.group(1)).split(".")
-    return (-1, *((0, int(i)) if _NUMERIC_ID.fullmatch(i) else (1, i) for i in ids))
+    staged: list[tuple[int, int | str]] = []
+    for i in ids:
+        if not _NUMERIC_ID.fullmatch(i):
+            staged.append((1, i))
+            continue
+        try:
+            staged.append((0, int(i)))
+        except ValueError:
+            return None
+    return (-1, *staged)
 
 
-def _pep440_stage(rest: str) -> tuple[int, ...]:
+def _pep440_stage(rest: str) -> tuple[int, ...] | None:
     """PEP 440 order within one release: dev < pre (a < b < rc) < final < post, and a
     pre-release's own post and dev segments order within it (2.0rc1 < 2.0rc1.post1.dev1
-    < 2.0rc1.post1)."""
+    < 2.0rc1.post1). None when a segment's number is past int()'s digit limit."""
     m = _PEP440_SUFFIX.fullmatch(rest.lower())
     if not m:
         return (0,)
-    dev = (0,) if m["dev"] is None else (-1, int(m["dev_n"] or 0))
+    numbers: dict[str, int] = {}
+    for key in ("pre_n", "post_implicit", "post_n", "dev_n"):
+        raw = m[key]
+        try:
+            numbers[key] = int(raw) if raw else 0
+        except ValueError:
+            return None
+    dev = (0,) if m["dev"] is None else (-1, numbers["dev_n"])
     post = (
         (0,)
         if not (m["post_implicit"] or m["post"])
-        else (1, int(m["post_implicit"] or m["post_n"] or 0))
+        else (1, numbers["post_implicit"] or numbers["post_n"])
     )
     if m["pre"]:
-        return (-1, _PEP440_PRE_RANK.get(m["pre"], 2), int(m["pre_n"] or 0), *post, *dev)
+        return (-1, _PEP440_PRE_RANK.get(m["pre"], 2), numbers["pre_n"], *post, *dev)
     if m["post_implicit"] or m["post"]:
-        return (1, int(m["post_implicit"] or m["post_n"] or 0), *dev)
-    return (-2, int(m["dev_n"] or 0)) if m["dev"] else (0,)
+        return (1, numbers["post_implicit"] or numbers["post_n"], *dev)
+    return (-2, numbers["dev_n"]) if m["dev"] else (0,)
+
+
+def _release_numbers(values: Iterable[str]) -> tuple[int, ...] | None:
+    """The numeric components, or None when one is past int()'s digit limit (Python refuses
+    >4300-digit strings): such a version reads unorderable, never a crash."""
+    try:
+        return tuple(int(x) for x in values)
+    except ValueError:
+        return None
 
 
 def version_key(version: str, ecosystem: Ecosystem) -> VersionKey | None:
@@ -134,14 +161,14 @@ def version_key(version: str, ecosystem: Ecosystem) -> VersionKey | None:
     v = version.strip()
     if ecosystem == Ecosystem.GO:
         m = _SEMVER.match(v)
-        parts = tuple(int(g) for g in m.groups()) if m else None
+        parts = _release_numbers(m.groups()) if m else None
     else:
         if ecosystem == Ecosystem.PYPI:
             v = v.split("!", 1)[-1]
         if ecosystem in (Ecosystem.NPM, Ecosystem.CARGO, Ecosystem.PYPI):
             v = v.removeprefix("v").removeprefix("V")
         m = _LEADING_NUMERIC.match(v)
-        parts = tuple(int(x) for x in m.group().split(".")) if m else None
+        parts = _release_numbers(m.group().split(".")) if m else None
         if parts and ecosystem in (Ecosystem.NPM, Ecosystem.CARGO):
             parts = parts[:3]
     if not m or not parts:
@@ -150,9 +177,11 @@ def version_key(version: str, ecosystem: Ecosystem) -> VersionKey | None:
         parts = parts[:-1]
     rest = v[m.end() :]
     if ecosystem in _SEMVER_ECOSYSTEMS:
-        return VersionKey(parts, _semver_stage(rest, ecosystem == Ecosystem.NUGET))
+        stage = _semver_stage(rest, ecosystem == Ecosystem.NUGET)
+        return None if stage is None else VersionKey(parts, stage)
     if ecosystem == Ecosystem.PYPI:
-        return VersionKey(parts, _pep440_stage(rest))
+        stage = _pep440_stage(rest)
+        return None if stage is None else VersionKey(parts, stage)
     return VersionKey(parts)
 
 
@@ -173,6 +202,9 @@ class Dependency(AppendOnly):
     package_id: UUID
     version: str
     direct: bool
+    # the package a manifest's replace builds in this pin's place (a fork); never cleared on
+    # the declared version (contracts 0015)
+    replacement_package_id: UUID | None = None
 
 
 class RefDependency(Model):
@@ -225,6 +257,15 @@ class AdvisoryNames(Model):
     identifiers: tuple[str, ...]
 
     @property
+    def display(self) -> str:
+        return display_name(self.identifiers[0], self.identifiers[1:])
+
+    @property
+    def display_first(self) -> tuple[str, ...]:
+        display = self.display
+        return (display, *(i for i in self.identifiers if i != display))
+
+    @property
     def cves(self) -> tuple[str, ...]:
         """The CVE ids among the names, upper-cased, once each."""
         return tuple(dict.fromkeys(i.upper() for i in self.identifiers if _CVE_NAME.fullmatch(i)))
@@ -237,6 +278,11 @@ class AdvisoryNames(Model):
                 f"GHSA-{i[5:].lower()}" for i in self.identifiers if _GHSA_NAME.fullmatch(i)
             )
         )
+
+
+def display_name(canonical: str, aliases: Sequence[str]) -> str:
+    """D13: the CVE alias when there is one, else the source's id (MAL-/GHSA- have no CVE)."""
+    return next((a for a in aliases if a.startswith("CVE-")), canonical)
 
 
 _CVE_NAME = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
@@ -253,6 +299,7 @@ class SbomEntry(Model):
     name: str
     version: Version
     direct: bool
+    replaced_by: str | None = None  # the module a manifest's replace builds instead (a fork)
 
 
 class SbomContents(Model):
@@ -265,7 +312,13 @@ class SbomContents(Model):
     @property
     def digest(self) -> str:
         """Of the normalized package list, not the document, whose bytes change every run."""
-        lines = sorted({f"{e.ecosystem}\t{e.name}\t{e.version}\t{e.direct}" for e in self.entries})
+        lines = sorted(
+            {
+                f"{e.ecosystem}\t{e.name}\t{e.version}\t{e.direct}"
+                + (f"\t{e.replaced_by}" if e.replaced_by else "")
+                for e in self.entries
+            }
+        )
         return sha256_hex("\n".join(lines).encode())
 
 
@@ -384,6 +437,7 @@ class AdvisoryRecord(Model):
     references: tuple[str, ...] = ()
     fix_references: tuple[str, ...] = ()
     fixed_commits: tuple[str, ...] = ()  # commit URLs of GIT ranges' `fixed` events
+    introduced_commits: tuple[str, ...] = ()  # and of their `introduced` events (never "0")
     source: str
     package_sources: tuple[str, ...] = ()  # source records contributing affected packages
 
@@ -404,8 +458,7 @@ class AdvisoryRecord(Model):
 
     @property
     def display_id(self) -> AdvisoryIdentifier:
-        """The CVE alias when there is one, else the source's id (MAL-/GHSA- have no CVE)."""
-        return next((a for a in self.aliases if a.startswith("CVE-")), self.identifier)
+        return AdvisoryIdentifier(display_name(self.identifier, self.aliases))
 
     def package(self, ecosystem: Ecosystem, name: str) -> AffectedPackage | None:
         return next((p for p in self.affected if (p.ecosystem, p.name) == (ecosystem, name)), None)
@@ -493,6 +546,7 @@ CORE_EVIDENCE_FIELDS = frozenset(
         "sbom_scan",
         "sbom_shipped_version",
         "evidence_level",
+        "replaced_by",
     }
 )
 _LADDER = (_L.NONE, _L.MANIFEST, _L.BINARY, _L.SYMBOL_USAGE, _L.SYMBOL)
@@ -526,6 +580,7 @@ class ImpactEvidence(Model):
     binary_symbol_scan: ImpactBinarySymbolScan | None = None
     sbom_scan: ImpactSbomScan | None = None
     sbom_shipped_version: Version | None = None
+    replaced_by: str | None = None  # the go.mod replace target when it's another module: a fork
 
     def observed(self) -> dict[str, Any]:
         """The analysis fields this document states (None is unobserved), core's own excluded."""
@@ -543,6 +598,18 @@ class ImpactEvidence(Model):
         return max(graded, key=evidence_rank) if graded else None
 
     def classification(self, ecosystem: Ecosystem = Ecosystem.GO) -> ImpactClassification:
+        """The rubric's verdict. A fork (`replaced_by`) is never eliminated: its declared
+        version and dependency graph are the upstream's, not the copy's that ships, so a verdict
+        that would clear it reads `inconclusive` and files probable (contracts' fork rules)."""
+        verdict = self._rubric(ecosystem)
+        if self.replaced_by is not None and verdict in (
+            ImpactClassification.VERSION_NOT_IN_RANGE,
+            ImpactClassification.NOT_IMPORTED,
+        ):
+            return ImpactClassification.INCONCLUSIVE
+        return verdict
+
+    def _rubric(self, ecosystem: Ecosystem) -> ImpactClassification:
         """The rubric: reachability (govulncheck) decides `affected`; manifest, import and
         binary evidence never rise above `likely_affected`; SBOM evidence alone decides nothing."""
         c, g = ImpactClassification, ImpactGovulncheck
@@ -676,13 +743,6 @@ class AdvisorySweep(Model):
     detail: str = ""
 
 
-class AdvisoryMatch(StrEnum):
-    """How surely a finding is the advisory it names (`finding.advisory_match`)."""
-
-    CONFIRMED = "confirmed"
-    PROBABLE = "probable"
-
-
 class ProvenanceMatch(Model):
     """A published advisory whose title matches a finding, published after its first report."""
 
@@ -751,11 +811,12 @@ class ImpactFilter(Model):
 
 class ExposureFilter(Model):
     """The latest impact analysis per commit and advisory as of `as_of` (else now), narrowed to
-    one advisory or ecosystem."""
+    one advisory or ecosystem, or to the caller's repositories."""
 
     advisory_id: UUID | None = None
     ecosystem: Ecosystem | None = None
     as_of: datetime | None = None
+    repository_ids: tuple[UUID, ...] | None = Field(default=None, max_length=MAX_ORDER_QUERY_IDS)
 
 
 class ExposureDimension(StrEnum):
@@ -767,14 +828,21 @@ class ExposureDimension(StrEnum):
     CLASSIFICATION = "classification"
 
 
-# In range with a positive or undecided verdict; the rest are context, never exposure.
-EXPOSED = frozenset(
-    {
-        ImpactClassification.AFFECTED,
-        ImpactClassification.LIKELY_AFFECTED,
-        ImpactClassification.INCONCLUSIVE,
-    }
-)
+# The filing rule (CVSS D8/D8a), the one owner for every door: a recorded verdict files the
+# match as a finding with this advisory_match (confirmed = verified, probable = unverified),
+# or None - eliminated, a `not_affected` entry. `record` applies it as stated; `adjudicate`
+# applies it after its guards, which only ever keep a match filed.
+FILING_RULE: Mapping[ImpactClassification, AdvisoryMatch | None] = {
+    ImpactClassification.AFFECTED: AdvisoryMatch.CONFIRMED,
+    ImpactClassification.LIKELY_AFFECTED: AdvisoryMatch.PROBABLE,
+    ImpactClassification.NOT_OBSERVED: AdvisoryMatch.PROBABLE,
+    ImpactClassification.INCONCLUSIVE: AdvisoryMatch.PROBABLE,
+    ImpactClassification.VERSION_NOT_IN_RANGE: None,
+    ImpactClassification.NOT_IMPORTED: None,
+}
+
+# The verdicts that file a finding (FILING_RULE): open, verified or not (D8/D8a), never safe.
+EXPOSED = frozenset(c for c, match in FILING_RULE.items() if match is not None)
 
 
 class ExposureCounts(Model):
@@ -786,19 +854,99 @@ class ExposureCounts(Model):
     @classmethod
     def of(cls, found: Sequence[ImpactClassification], **fields: Any) -> Self:
         """The counts of the latest verdicts `found`, one per commit and advisory."""
+        return cls.tallied(Counter(found), **fields)
+
+    @classmethod
+    def tallied(cls, tally: Mapping[ImpactClassification, int], **fields: Any) -> Self:
         return cls(
-            commits=len(found),
-            exposed=sum(c in EXPOSED for c in found),
-            affected=found.count(ImpactClassification.AFFECTED),
-            by_classification=Counter(found),
+            commits=sum(tally.values()),
+            exposed=sum(n for c, n in tally.items() if c in EXPOSED),
+            affected=tally.get(ImpactClassification.AFFECTED, 0),
+            by_classification={c: n for c, n in tally.items() if n},
             **fields,
         )
 
 
 class ExposureRollup(ExposureCounts):
-    """The commits analysed in one group; key is None for commits without that dimension."""
+    """The commits analysed in one group; key is None for commits without that dimension.
+    An advisory row's key is its display name, `names` every name it goes by (D13), and its
+    CVSS the one a reader is shown (`effective`), None where no authority scored it."""
 
     key: str | None = None
+    names: tuple[str, ...] = ()
+    cvss_score: Decimal | None = None
+    cvss_band: Severity | None = None
+    cvss_source: CvssSource | None = None
+    cvss_conflict: bool = False
+
+    @classmethod
+    def scored(cls, cvss: AuthorityCvss | None, **fields: Any) -> dict[str, Any]:
+        """The CVSS columns of an advisory row from its authority CVSS (the selected one)."""
+        selected = cvss.selected if cvss is not None else None
+        return {
+            "cvss_score": selected.score if selected is not None else None,
+            "cvss_band": selected.band if selected is not None else None,
+            "cvss_source": selected.source if selected is not None else None,
+            "cvss_conflict": cvss.conflict if cvss is not None else False,
+            **fields,
+        }
+
+
+class ExposureSort(StrEnum):
+    KEY = "key"
+    CVSS = "cvss"
+    COMMITS = "commits"
+    EXPOSED = "exposed"
+    AFFECTED = "affected"
+    LIKELY_AFFECTED = "likely_affected"
+    INCONCLUSIVE = "inconclusive"
+    NOT_OBSERVED = "not_observed"
+
+
+class ExposurePage(Model):
+    items: tuple[ExposureRollup, ...]
+    total: int  # the rows matching the window's search, across every page
+
+
+class ExposureWindow(Model):
+    """One page of a summary: the rows whose key or any name contains `q`, ordered by
+    `sort`; ties keep the summary's own order (largest first)."""
+
+    q: str = Field(default="", max_length=200)
+    sort: ExposureSort = ExposureSort.COMMITS
+    direction: SortDirection = SortDirection.DESC
+    limit: int = Field(default=50, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+    def page(self, rollups: Sequence[ExposureRollup]) -> ExposurePage:
+        needle = self.q.strip().casefold()
+        found = [
+            r
+            for r in rollups
+            if not needle or any(needle in n.casefold() for n in (r.key or "", *r.names))
+        ]
+        unscored = [r for r in found if self.sort is ExposureSort.CVSS and r.cvss_score is None]
+        scored = [r for r in found if r not in unscored]
+        scored.sort(key=self._value, reverse=self.direction is SortDirection.DESC)
+        ordered = scored + unscored  # an unscored advisory is unknown, last either way
+        return ExposurePage(
+            items=tuple(ordered[self.offset : self.offset + self.limit]), total=len(found)
+        )
+
+    def _value(self, rollup: ExposureRollup) -> tuple[Decimal, str]:
+        if self.sort is ExposureSort.KEY:
+            return (Decimal(0), (rollup.key or "").casefold())
+        if self.sort is ExposureSort.CVSS:
+            return (rollup.cvss_score or Decimal(0), "")
+        counts = {
+            ExposureSort.COMMITS: rollup.commits,
+            ExposureSort.EXPOSED: rollup.exposed,
+            ExposureSort.AFFECTED: rollup.affected,
+        }
+        if self.sort in counts:
+            return (Decimal(counts[self.sort]), "")
+        bucket = ImpactClassification(self.sort.value)
+        return (Decimal(rollup.by_classification.get(bucket, 0)), "")
 
 
 class ExposureSeriesPoint(ExposureCounts):
@@ -898,7 +1046,7 @@ class ImpactExport(Model):
 
 class ImpactState(StrEnum):
     """One tracked ref's outcome for an advisory. The judged states reuse the contracts
-    impact-classification values (affected through not_imported) plus not_in_ecosystem; every
+    impact-classification values (affected through not_imported) plus not_a_dependency; every
     other state is a gap that says why it can't be judged (never read as "not affected")."""
 
     AFFECTED = "affected"
@@ -906,7 +1054,7 @@ class ImpactState(StrEnum):
     NOT_OBSERVED = "not_observed"
     VERSION_NOT_IN_RANGE = "version_not_in_range"
     NOT_IMPORTED = "not_imported"
-    NOT_IN_ECOSYSTEM = "not_in_ecosystem"
+    NOT_A_DEPENDENCY = "not_a_dependency"  # the branch's dependencies hold no advisory package
     UNDETERMINED = "undetermined"
     UNRESOLVED_MANIFEST = "unresolved_manifest"
     STALE = "stale"
@@ -914,19 +1062,53 @@ class ImpactState(StrEnum):
     COVERAGE_UNKNOWN = "coverage_unknown"
 
 
-class HeldPackage(Model):
-    """One of the advisory's packages a commit's SBOM holds, at its installed version."""
+class DependencyVia(StrEnum):
+    """How a ref comes to depend on one of the advisory's packages."""
+
+    DIRECT = "direct"
+    # reached through a base image or an internal library, not a direct pin
+    TRANSITIVE = "transitive"
+
+
+class AdvisoryDependency(Model):
+    """One of the advisory's packages a commit depends on, at its installed version."""
 
     ecosystem: Ecosystem
     name: str
     version: Version
-    in_range: bool | None  # None: the version can't be ordered against the advisory's spans
-    carried: bool = False  # reached through a base image or an internal library, not held direct
+    vulnerable: bool | None  # None: the version can't be ordered against the advisory's spans
+    via: DependencyVia = DependencyVia.DIRECT
+
+
+class ImpactGap(StrEnum):
+    """Why a branch can't be judged yet, named by what closes it: a scan (`repo_state` +
+    `manifest_sbom`), an analysis (`impact_evidence` at the head), the analysis tooling
+    itself (no coverage rule, an unorderable version), or the repository (a manifest it
+    must resolve, e.g. a missing lockfile)."""
+
+    SCAN = "scan"
+    ANALYSIS = "analysis"
+    TOOL = "tool"
+    REPOSITORY = "repository"
+
+
+class ImpactVerdict(StrEnum):
+    """The answer's headline, VEX-aligned: affected when any branch holds the advisory's
+    package in range; not affected only when every tracked branch is judged safe; partial
+    when every remaining gap is one a scan or an analysis can't close (tool, repository);
+    under investigation otherwise — never "not affected" while a gap stands."""
+
+    AFFECTED = "affected"
+    NOT_AFFECTED = "not_affected"
+    PARTIAL = "partial"
+    UNDER_INVESTIGATION = "under_investigation"
 
 
 class RefImpact(Model):
-    """One tracked ref's answer for one advisory: its state, why if it can't be judged, what
-    it holds of the advisory's packages, and the products shipping the commit."""
+    """One tracked ref's answer for one advisory: its state, why if it can't be judged (and
+    what closes that gap), what it depends on of the advisory's packages, and the products
+    shipping the commit. A reason also names what a degraded analysis could not observe, so
+    a missing reachability tier is never silent."""
 
     repository_ref_id: UUID
     repository_id: UUID
@@ -934,26 +1116,167 @@ class RefImpact(Model):
     sha: str
     state: ImpactState
     reason: str | None = None
+    gap: ImpactGap | None = None  # set exactly when the state can't be judged yet
     evidence: DependencyEvidenceLevel | None = None  # the grade the state rests on
-    held: tuple[HeldPackage, ...] = ()
+    dependencies: tuple[AdvisoryDependency, ...] = ()
+    repository_url: str | None = None  # the repository's URL, its display identity
     product_slugs: tuple[str, ...] = ()
 
 
+class ImpactGroupBy(StrEnum):
+    """The rollup an impact answer is grouped by: the engineer's repository view, or the
+    prod-sec product view (products, releases, repositories, branches)."""
+
+    REPOSITORY = "repository"
+    PRODUCT = "product"
+
+
+class PendingWork(Model):
+    """An open order that may change a repository's answer, whoever queued it."""
+
+    asset: AssetName
+    state: OrderState
+    queued_at: datetime | None
+
+
+class SuggestedProduct(Model):
+    """A product the product-definitions registry's repo-url tier names for a repository no
+    recorded release ships: a read-only hint on the unmapped row, never an assignment."""
+
+    slug: str
+    name: str
+
+
+class RepositoryImpactGroup(Model):
+    """One repository's part of an impact answer: its worst state, its counts, the product
+    releases shipping its commits, and the branch rows that produced them."""
+
+    repository_id: UUID
+    url: str | None = None
+    upstream_id: UUID | None = None  # the repository this one forks, when the forge says so
+    status: ImpactState
+    branch_count: int
+    affected_count: int  # affected or likely_affected branches
+    products: tuple[ProductMembership, ...] = ()
+    suggested_products: tuple[SuggestedProduct, ...] = ()
+    branches: tuple[RefImpact, ...] = ()
+    pending: tuple[PendingWork, ...] = ()
+
+
+class ReleaseImpactGroup(Model):
+    """One release's slice: repositories by id reference (no nested copies), with rollups.
+    `answered_count` of `branch_count` lines carry a judged answer, so a row reads
+    answered x/y without deriving it client-side."""
+
+    release_id: UUID
+    version: str
+    status: ImpactState
+    branch_count: int
+    answered_count: int
+    affected_count: int  # affected or likely_affected branches
+    repository_ids: tuple[UUID, ...] = ()
+    repository_ref_ids: tuple[UUID, ...] = ()  # the refs it ships, rows in `repositories`
+    # a shipped commit recorded on a repository's default line: the release may pin what the
+    # default branch held at import rather than its release branch — an assignment to check
+    pins_default_branch: bool = False
+
+
+class ProductImpactGroup(Model):
+    """One product, by release (newest first); counts roll up distinct lines once."""
+
+    slug: str
+    name: str
+    status: ImpactState
+    branch_count: int
+    affected_count: int  # affected or likely_affected distinct branches
+    releases: tuple[ReleaseImpactGroup, ...] = ()
+
+
+class UnassignedImpact(Model):
+    """Repositories no product release ships, by id reference — never silently dropped from
+    the product view. `upstream_ids` are those a tracked repository forks: an upstream needs
+    no product (its fork is what ships), so it is a link to show, not an assignment gap;
+    `repository_ids` are the rest, an integrity signal (the assignment may be missing)."""
+
+    repository_ids: tuple[UUID, ...] = ()
+    upstream_ids: tuple[UUID, ...] = ()
+
+
+class AnalyzerStatus(Model):
+    """One analysis tool claiming the advisory's ecosystems: what `impact_evidence` runs for
+    them. Whether it ran for a branch is that branch's evidence grade, recorded where it ran
+    (the workers) — never the readiness of the process serving the answer."""
+
+    name: str
+    ecosystems: tuple[Ecosystem, ...]
+
+
+class PackageFix(Model):
+    ecosystem: Ecosystem
+    name: str
+    fixed: tuple[str, ...] = ()  # every release a span names as its fix; empty: no fix yet
+
+
+class AdvisoryFacts(Model):
+    """How bad the advisory is: every authority's CVSS from the stored build and the one a
+    reader is shown, the source's own word, its links, and what the exploit feeds say."""
+
+    summary: str = ""
+    cvss: AuthorityCvss | None = None  # None until a build scores it
+    declared_severity: ScannerSeverity  # the source's word; `unrated` when it gives none
+    published_at: datetime | None = None
+    references: tuple[str, ...] = ()
+    fixes: tuple[PackageFix, ...] = ()
+    exploit: ExploitSignal | None = None  # None when neither exploit feed was ever fetched
+
+    @classmethod
+    def of(
+        cls, record: AdvisoryRecord, cvss: AuthorityCvss | None, exploit: ExploitSignal | None
+    ) -> AdvisoryFacts:
+        return cls(
+            summary=record.summary,
+            cvss=cvss,
+            declared_severity=record.severity,
+            published_at=record.published_at,
+            references=record.references,
+            fixes=tuple(
+                PackageFix(
+                    ecosystem=p.ecosystem,
+                    name=p.name,
+                    fixed=tuple(dict.fromkeys(str(s.fixed) for s in p.spans if s.fixed)),
+                )
+                for p in record.affected
+            ),
+            exploit=exploit,
+        )
+
+
 class ImpactAnswer(Model):
-    """The whole-fleet answer for one advisory. Rows carry the refs whose SBOM uses the
-    advisory's ecosystems; the judged rest and every gap are counts by state."""
+    """The whole-fleet answer for one advisory, carrying every rollup of the same branches
+    (repositories, products, unassigned) so the client derives its views; `group_by` is
+    reserved and no longer selects."""
 
     advisory_id: UUID | None
     identifier: AdvisoryIdentifier
+    aliases: tuple[AdvisoryIdentifier, ...] = ()
     ecosystems: tuple[Ecosystem, ...] = ()
     unmodeled_ecosystems: tuple[str, ...] = ()
-    rows: tuple[RefImpact, ...] = ()
+    branches: tuple[RefImpact, ...] = ()
     counts: dict[ImpactState, int] = Field(default_factory=dict)
+    gaps: dict[ImpactGap, int] = Field(default_factory=dict)  # gap branches by what closes them
+    verdict: ImpactVerdict = ImpactVerdict.UNDER_INVESTIGATION
     caveats: tuple[str, ...] = ()
+    analyzers: tuple[AnalyzerStatus, ...] = ()  # the tools claiming the advisory's ecosystems
     complete: bool = True
     fixable: int = 0
+    # Investigation batches people started for this advisory: what automation still misses
+    manual_investigations: int | None = None
+    advisory: AdvisoryFacts | None = None
     # the oldest time a tracked line's head was last confirmed (named at import or observation)
     as_of: datetime | None = None
+    repositories: tuple[RepositoryImpactGroup, ...] = ()
+    products: tuple[ProductImpactGroup, ...] = ()
+    unassigned: UnassignedImpact | None = None
 
 
 class ImpactScopeMember(Model):

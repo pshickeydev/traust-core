@@ -47,19 +47,20 @@ from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
     ImpactBinaryStringScan,
+    ImpactClassification,
     ImpactGovulncheck,
     ImpactManifestScan,
     ImpactTier,
     SourceType,
 )
+from traust_core.v1.providers.analysis import AnalysisRequest, StepResult
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
-from traust_core.v1.providers.impact import CommandAnalyzer, SourceScanAnalyzer
+from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
 from traust_core.v1.providers.osv import parse_osv
-from traust_core.v1.providers.process import ProcessOutputLimit, ProcessRunner
+from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.sources import Commit, CommitFile, SourceError
-from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import (
     InMemoryObjectStore,
@@ -68,6 +69,8 @@ from traust_core.v1.repositories.objects import (
     ObjectStore,
 )
 from traust_core.v1.services.exposure import (
+    FILING_RULE,
+    IMPACT_ANALYSIS_VERSION,
     REACHED_THROUGH,
     SHARED_FIX,
     UNKNOWN_COVERAGE,
@@ -117,6 +120,8 @@ def service(
     uow: SqlTraustUnitOfWork | None = None,
     objects: ObjectStore | None = None,
 ) -> ExposureService:
+    from tests.v1.services.findings.test_reads import service as finding_service
+
     uow = uow or SqlTraustUnitOfWork(engine)
     return ExposureService(
         uow,
@@ -126,6 +131,7 @@ def service(
         advisories=Lookup(*(records or (GRPC,))),  # type: ignore[arg-type]
         portfolio=PortfolioService(uow, PortfolioPolicy()),
         clock=FixedClock(AT),
+        findings=finding_service(engine),  # Context always wires it: filed verdicts link it
         analyzers=analyzers,  # type: ignore[arg-type]
     )
 
@@ -247,18 +253,16 @@ def test_the_recorded_sample_against_the_real_grpc_advisory(engine: Engine) -> N
     assert doc.repos[0].classification == "inconclusive"
     assert doc.metadata.fixed_version == "1.56.3"
     recorded = exposure.record(app.id, doc, provenance())
-    assert (recorded.classification, recorded.finding_id, recorded.advisory_id) == (
-        "inconclusive",
-        None,
-        found,
-    )
+    assert (recorded.classification, recorded.advisory_id) == ("inconclusive", found)
+    assert recorded.finding_id is not None  # an undecided verdict files unverified (CVSS D8)
     assert exposure.record(app.id, doc, provenance()) == recorded
     with SqlTraustUnitOfWork(engine) as uow:
         assessment = uow.assessments.get(recorded.assessment_id)
+        # the analysis version core stamps; the harness's stays in the document's metadata
         assert (assessment.kind, assessment.assessor, assessment.assessor_version) == (
             "impact",
             "impact-analysis",
-            "1.0.0-abc1234",
+            IMPACT_ANALYSIS_VERSION,
         )
         artifact = uow.artifacts.get(recorded.artifact_id)
         assert (artifact.assessment_id, artifact.kind) == (assessment.id, "impact-analysis")
@@ -746,18 +750,19 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
 
     recorded = exposure.record(app.id, doc, reported)
     assert recorded.classification == expected
-    affected = int(expected == "affected")
+    # the filing rule (CVSS D8): every verdict but an elimination files a finding
+    filed = int(FILING_RULE[ImpactClassification(expected)] is not None)
     assert record_counts(engine) == before | {
         "assessments": before["assessments"] + 1,
         "artifacts": before["artifacts"] + 1,
-        "findings": before["findings"] + affected,
-        "occurrences": before["occurrences"] + affected,
-        "finding_labels": before["finding_labels"] + affected,
+        "findings": before["findings"] + filed,
+        "occurrences": before["occurrences"] + filed,
+        "finding_labels": before["finding_labels"] + filed,
     }
     with SqlTraustUnitOfWork(engine) as uow:
         assessment = uow.assessments.get(recorded.assessment_id)
         assert (assessment.assessor_version, assessment.occurred_at) == (
-            "1.0.0-l4",
+            IMPACT_ANALYSIS_VERSION,
             reported.occurred_at,
         )
         artifact = uow.artifacts.get(recorded.artifact_id)
@@ -773,7 +778,8 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
         assert json.loads(payload)["repos"][0]["evidence"] == evidence.model_dump(
             mode="json", exclude_none=True
         )
-        if expected == "affected":
+        if FILING_RULE[ImpactClassification(expected)] is not None:
+            # every verdict but an elimination files its finding (confirmed | probable)
             assert recorded.finding_id is not None
             finding = uow.findings.get(recorded.finding_id)
             assert (finding.advisory_id, finding.kind) == (found, None)
@@ -789,22 +795,28 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
 
 
 class Analyzer:
-    """A tier double: reports `found` for Go, and records each checkout it looked at."""
+    """A step double: reports `found` for Go, and records each checkout it looked at."""
 
     name = "govulncheck"
     tier = ImpactTier.GOVULNCHECK
     ecosystems = frozenset({Ecosystem.GO})
     level = DependencyEvidenceLevel.SYMBOL
+    cost = 1
 
-    def __init__(self, found: ImpactEvidence, ready: bool = True) -> None:
-        self.found, self.ready, self.seen = found, ready, []
+    def __init__(self, found: ImpactEvidence, available: bool = True) -> None:
+        self.found, self.available, self.seen = found, available, []
 
-    def check(self) -> Readiness:
-        return Readiness(ready=self.ready, detail="" if self.ready else "not on PATH")
+    def ready(self) -> Readiness:
+        return Readiness(ready=self.available, detail="" if self.available else "not on PATH")
 
-    def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-        self.seen.append(request.workspace)
-        return Result(self.found, Acquisition(provider=self.name, acquired_at=AT))
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        self.seen.append(request.checkout)
+        return StepResult(
+            evidence=self.found,
+            level=self.found.observed_level(),
+            decided=self.found.govulncheck is not None,
+            note=self.found.notes,
+        )
 
 
 def analyzing(
@@ -833,16 +845,88 @@ def test_with_a_checkout_the_go_tier_decides(engine: Engine, tmp_path: Path) -> 
     assert (doc.repos[0].classification, doc.metadata.options.govulncheck) == ("affected", True)
 
 
+def test_prepared_go_evidence_records_the_commit_and_module_scope_of_its_analysis(
+    engine: Engine, tmp_path: Path
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    (tmp_path / "go.mod").write_text("module example.test/app\n")
+
+    class ServesTheRecordedRun:
+        GO_ENV = b"linux\narm64\n\n1\n\n"
+        GO_ROOTS = b"example.test/sample\n"
+        GO_GRAPH = (
+            b"google.golang.org/grpc\n"
+            b"example.test/muddle google.golang.org/grpc\n"
+            b"example.test/sample example.test/muddle\n"
+        )
+
+        def readiness(self, binary: str) -> Readiness:
+            return Readiness(ready=True)
+
+        def run(
+            self,
+            argv: list[str],
+            *,
+            check: bool = True,
+            cwd: Path | None = None,
+            max_output_bytes: int | None = None,
+        ) -> ProcessResult:
+            if argv[0] == "go":
+                if "env" in argv:
+                    out, rc = self.GO_ENV, 0
+                else:
+                    out = self.GO_GRAPH if "-deps" in argv else self.GO_ROOTS
+                    rc = 0
+                return ProcessResult(tuple(argv), rc, out, b"", 0.01)
+            return ProcessResult(
+                tuple(argv), 0, (FIXTURES / "govulncheck-sample.jsonl").read_bytes(), b"", 0.1
+            )
+
+    exposure = service(
+        engine,
+        GRPC,
+        analyzers=(  # type: ignore[arg-type]
+            GovulncheckAnalyzer(ServesTheRecordedRun(), FixedClock(AT)),
+        ),
+    )
+    exposure.ingest_sbom(SAMPLE, app.id)
+    [prepared] = exposure.prepare(advisory_id(exposure), app.id, tmp_path)
+    assert f"commit {app.sha}" in (prepared.evidence.notes or "")
+    assert "scope go.mod" in (prepared.evidence.notes or "")
+
+
 def test_a_tier_that_cant_run_says_so_and_decides_nothing(engine: Engine, tmp_path: Path) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
-    tier = Analyzer(REACHED, ready=False)
+    tier = Analyzer(REACHED, available=False)
     exposure = analyzing(engine, tier)
     exposure.ingest_sbom(SAMPLE, app.id)
     [prepared] = exposure.prepare(advisory_id(exposure), app.id, tmp_path)
     assert tier.seen == []
     assert prepared.evidence.notes == "govulncheck skipped: not on PATH"
     assert (prepared.evidence.evidence_level, prepared.tiers) == ("none", ("L1",))
+    assert prepared.document("1").repos[0].classification == "inconclusive"
+
+
+def test_a_tool_killed_at_the_memory_cap_records_a_gap_never_a_safe_verdict(
+    engine: Engine, tmp_path: Path
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    capped = Analyzer(ImpactEvidence(notes="govulncheck stopped at the memory cap (3 GiB)"))
+    exposure = analyzing(engine, capped)
+    exposure.ingest_sbom(SAMPLE, app.id)
+    [prepared] = exposure.prepare(advisory_id(exposure), app.id, tmp_path)
+    assert capped.seen == [tmp_path]
+    assert prepared.evidence.notes == "govulncheck stopped at the memory cap (3 GiB)"
+    # a capped tool stated nothing: it contributed no tier and no verdict
+    assert (prepared.evidence.evidence_level, prepared.tiers) == ("none", ("L1",))
+    assert prepared.evidence.classification(Ecosystem.GO) not in (
+        ImpactClassification.NOT_IMPORTED,
+        ImpactClassification.NOT_OBSERVED,
+        ImpactClassification.VERSION_NOT_IN_RANGE,
+    )
     assert prepared.document("1").repos[0].classification == "inconclusive"
 
 
@@ -1213,121 +1297,6 @@ class StubProcess:
         )()
 
 
-def test_a_command_plugin_feeds_evidence_through_the_interface() -> None:
-    doc = json.dumps({"source_import_scan": "imports_found", "notes": "site scan"}).encode()
-    process = StubProcess(doc)
-    plugin = CommandAnalyzer(
-        name="site-scanner",
-        ecosystem=Ecosystem.NPM,
-        level=DependencyEvidenceLevel.SYMBOL_USAGE,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["site-scanner", "--json"],
-        process=process,  # type: ignore[arg-type]
-        clock=FixedClock(AT),
-    )
-    found = None
-    for version in ("4.17.20", "4.17.15"):  # one query per installed version
-        query = ImpactQuery(
-            advisory=LODASH,
-            package=AffectedPackage(ecosystem=Ecosystem.NPM, name="lodash"),
-            version=Version(version),
-        )
-        found = plugin.evidence(query, ToolRequest(workspace=Path("/tmp/checkout"))).data
-        # the query's operands follow `--`; the version sits in its documented place
-        assert process.argv == [
-            "site-scanner",
-            "--json",
-            "--",
-            "npm",
-            "lodash",
-            version,
-            "/tmp/checkout",
-        ]
-    assert found is not None and found.source_import_scan == "imports_found"
-
-
-def _plugin(doc: bytes, level: DependencyEvidenceLevel) -> CommandAnalyzer:
-    return CommandAnalyzer(
-        name="site-scanner",
-        ecosystem=Ecosystem.NPM,
-        level=level,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["site-scanner"],
-        process=StubProcess(doc),  # type: ignore[arg-type]
-        clock=FixedClock(AT),
-    )
-
-
-_NPM_QUERY = ImpactQuery(
-    advisory=LODASH, package=AffectedPackage(ecosystem=Ecosystem.NPM, name="lodash")
-)
-
-
-def test_invalid_plugin_output_never_echoes_what_it_printed() -> None:
-    secret = "sk-live-0123456789abcdef"
-    doc = json.dumps({"symbol_usage_scan": secret}).encode()
-    with pytest.raises(ValidationError) as error:
-        _plugin(doc, DependencyEvidenceLevel.SYMBOL).evidence(
-            _NPM_QUERY, ToolRequest(workspace=Path("/tmp/checkout"))
-        )
-    assert secret not in str(error.value)
-    assert error.value.__cause__ is not None  # kept for the logs, out of the answer
-
-
-@pytest.mark.parametrize(
-    ("level", "printed"),
-    [
-        (DependencyEvidenceLevel.MANIFEST, {"symbol_usage_scan": "symbols_used"}),
-        (DependencyEvidenceLevel.BINARY, {"feature_pattern_matches": 3}),
-        (DependencyEvidenceLevel.SYMBOL_USAGE, {"feature_pattern_matches": 1}),
-        (DependencyEvidenceLevel.SYMBOL, {"l1_version_in_range": False}),  # core's own field
-    ],
-    ids=["manifest emits symbol usage", "binary emits a feature match",
-         "symbol-usage emits a feature match", "any plug-in states the L1 range"],
-)  # fmt: skip
-def test_a_plugin_emitting_above_its_level_is_refused(
-    level: DependencyEvidenceLevel, printed: dict[str, object]
-) -> None:
-    with pytest.raises(ValidationError, match="can never claim more than its declared level"):
-        _plugin(json.dumps(printed).encode(), level).evidence(
-            _NPM_QUERY, ToolRequest(workspace=Path("/tmp/checkout"))
-        )
-
-
-def test_plugin_output_past_its_cap_fails_without_buffering_it(tmp_path: Path) -> None:
-    # `yes` repeats its operands forever: the bounded runner stops it at the cap
-    plugin = CommandAnalyzer(
-        name="flood",
-        ecosystem=Ecosystem.NPM,
-        level=DependencyEvidenceLevel.SYMBOL,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["yes"],
-        process=ProcessRunner(["yes"], timeout_seconds=20),
-        clock=FixedClock(AT),
-    )
-    with pytest.raises(ProcessOutputLimit):
-        plugin.evidence(_NPM_QUERY, ToolRequest(workspace=tmp_path))
-
-
-def test_a_sub_symbol_plugin_cannot_emit_reachability() -> None:
-    doc = json.dumps({"govulncheck": "symbol_reachable"}).encode()
-    plugin = CommandAnalyzer(
-        name="site-scanner",
-        ecosystem=Ecosystem.NPM,
-        level=DependencyEvidenceLevel.MANIFEST,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["site-scanner"],
-        process=StubProcess(doc),  # type: ignore[arg-type]
-        clock=FixedClock(AT),
-    )
-    query = ImpactQuery(
-        advisory=LODASH,
-        package=AffectedPackage(ecosystem=Ecosystem.NPM, name="lodash"),
-    )
-    with pytest.raises(ValidationError, match="can never claim"):
-        plugin.evidence(query, ToolRequest(workspace=Path("/tmp/checkout")))
-
-
 class _Unlevelled:
     """An analyzer missing the protocol's evidence level."""
 
@@ -1335,16 +1304,36 @@ class _Unlevelled:
     tier = ImpactTier.SOURCE_SCAN
     ecosystems = frozenset({Ecosystem.NPM})
 
-    def check(self) -> Readiness:
+    def ready(self) -> Readiness:
         return Readiness(ready=True)
 
-    def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-        return Result(ImpactEvidence(), Acquisition(provider=self.name, acquired_at=AT))
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        return StepResult(ImpactEvidence(), None, False)
+
+
+class _Uncosted:
+    """An analyzer missing the protocol's cost."""
+
+    name = "unpriced-tier"
+    tier = ImpactTier.SOURCE_SCAN
+    ecosystems = frozenset({Ecosystem.NPM})
+    level = DependencyEvidenceLevel.SYMBOL_USAGE
+
+    def ready(self) -> Readiness:
+        return Readiness(ready=True)
+
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        return StepResult(ImpactEvidence(), None, False)
 
 
 def test_an_analyzer_without_an_evidence_level_is_refused_when_wired(engine: Engine) -> None:
     with pytest.raises(ConfigError, match="declares no evidence level"):
         analyzing(engine, _Unlevelled())
+
+
+def test_an_analyzer_without_a_cost_is_refused_when_wired(engine: Engine) -> None:
+    with pytest.raises(ConfigError, match=r"unpriced-tier.*declares no cost"):
+        analyzing(engine, _Uncosted())
 
 
 class _Empty(Analyzer):
@@ -1370,8 +1359,8 @@ def test_a_nuget_scan_with_no_symbols_to_search_grades_nothing(tmp_path: Path) -
     query = ImpactQuery(
         advisory=LODASH, package=AffectedPackage(ecosystem=Ecosystem.NUGET, name="Newtonsoft.Json")
     )
-    found = SourceScanAnalyzer(FixedClock(AT)).evidence(query, ToolRequest(workspace=tmp_path))
-    assert found.data.observed_level() is None
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(query, tmp_path), ())
+    assert found.evidence.observed_level() is None
 
 
 def test_a_query_carries_the_installed_version_it_was_prepared_for(
@@ -1382,9 +1371,9 @@ def test_a_query_carries_the_installed_version_it_was_prepared_for(
     seen: list[ImpactQuery] = []
 
     class Recording(_Empty):
-        def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-            seen.append(query)
-            return super().evidence(query, request)
+        def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+            seen.append(request.query)
+            return super().run(request, symbols)
 
     exposure = analyzing(engine, Recording(ImpactEvidence()), records=(LODASH,))
     exposure.ingest_sbom(SAMPLE, app.id)
@@ -1459,9 +1448,9 @@ def test_shared_alias_preparation_keeps_ecosystem_version_fix_scope_and_record_i
     )
     assert documents[Ecosystem.NPM, "2.3.0"].repos[0].classification == "version_not_in_range"
     before = record_counts(engine)
-    for document in documents.values():
-        saved = exposure.record(ref.id, document, provenance())
-        assert exposure.record(ref.id, document, provenance()) == saved
+    items = list(by_version.values())
+    saved = exposure.record_scope(ref.id, items, [documents[key] for key in by_version])
+    assert exposure.record_scope(ref.id, items, [documents[key] for key in by_version]) == saved
     after = record_counts(engine)
     assert after["assessments"] == before["assessments"] + 3
     assert after["artifacts"] == before["artifacts"] + 3

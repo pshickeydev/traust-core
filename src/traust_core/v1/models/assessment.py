@@ -28,7 +28,9 @@ from traust_core.v1.models.vocabulary import (
     AssessmentKind,
     AuditProfile,
     ChainSeverity,
+    DependencyEvidenceLevel,
     EntryPointKind,
+    ImpactClassification,
     InterfaceComplexity,
     IsolationDimension,
     IsolationPosture,
@@ -333,6 +335,19 @@ class Assessment(AppendOnly):
     assessor_version: str
     occurred_at: datetime
     target_purl: str | None = None
+
+
+class AssessmentImpact(AppendOnly):
+    """3a · an impact assessment's facts (`assessment_impact`, one per impact assessment): the
+    pin of one advisory it classified and the verdict, as its producer stated them. `version`
+    None = unresolved; `evidence_level` None = ungraded (CVSS D8a: never defaulted)."""
+
+    assessment_id: UUID
+    advisory_id: UUID
+    package_id: UUID
+    version: str | None = Field(default=None, min_length=1)
+    classification: ImpactClassification
+    evidence_level: DependencyEvidenceLevel | None = None
 
 
 class CensusAssessment(NamedTuple):

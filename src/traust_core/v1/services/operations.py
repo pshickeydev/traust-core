@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from itertools import product
 from statistics import median
 from typing import Any, Final, NamedTuple, Protocol, TypeVar
 from uuid import UUID
@@ -36,6 +37,8 @@ from traust_core.v1.models.operations import (
     DOOR_ONLY_ASSETS,
     FEED_ORDER_STATES,
     FINISHED_ORDER_STATES,
+    IMPACT_INVESTIGATE,
+    MAX_ORDER_QUERY_IDS,
     REMEDIATE_FINDING,
     SPEND_UNPRICED,
     WITHHOLDING_ENFORCEMENT,
@@ -103,6 +106,7 @@ from traust_core.v1.providers.model_catalog import ModelCatalog, ModelSpec
 from traust_core.v1.providers.sources import CheckoutRequest, Checkouts
 from traust_core.v1.providers.tools import DatabaseStatus
 from traust_core.v1.repositories.traust_ops import OpsUnitOfWork
+from traust_core.v1.repositories.traust_ops.run_batch import series_number
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -224,6 +228,10 @@ class Router(Protocol[S, E]):
     ) -> tuple[Route, ...]: ...
 
 
+_OPEN_WORK_PAGE = 500
+CompletionHook = Callable[[RunOrder, RunBatch], None]
+
+
 class PolicyDenied(ForbiddenError):
     """A policy gate refused the action; every issue carries a deny code the envelope shows."""
 
@@ -294,15 +302,44 @@ class OpsService:
         self._checkouts = checkouts
         self._component_targets = component_targets
         self._hosts = dict(hosts or DEFAULT_FORGE_HOSTS)
+        self._completion_hooks: dict[str, list[CompletionHook]] = defaultdict(list)
 
     def submit(
-        self, request: OrderRequest, principal: Principal, config: Sequence[ConfigDigest] = ()
+        self,
+        request: OrderRequest,
+        principal: Principal,
+        config: Sequence[ConfigDigest] = (),
+        *,
+        batch: RunBatch | None = None,
     ) -> RunOrder:
         """Store the order a person asked for as planned, with the config it must run under in
-        its run manifest; the engine's admission (pack menu, approval holds, budget) queues it."""
+        its run manifest; the engine's admission (pack menu, approval holds, budget) queues it.
+        A batch the caller names may not be an investigation's — only the Investigate door
+        joins those, passing its own `batch` — and must exist."""
         self._check_request(request, principal)
         _refuse_door_only(request.asset)
+        if batch is not None:
+            request = request.model_copy(update={"run_batch_id": batch.id})
+        else:
+            self._check_named_batch(request)
         return self._store(request, principal, config, OrderState.PLANNED)
+
+    def _check_named_batch(self, request: OrderRequest) -> None:
+        """A caller-named batch must exist and not be an investigation's: run_batch_id is an
+        order's provenance, and an impact_investigate batch is joined through the Investigate
+        door alone (core-verified-actor-and-domain-authority)."""
+        if request.run_batch_id is None:
+            return
+        try:
+            with self._uow as uow:
+                named = uow.run_batches.get(request.run_batch_id)
+        except NotFoundError as e:
+            raise ValidationError(f"batch {request.run_batch_id}: no such batch") from e
+        if named.kind == IMPACT_INVESTIGATE:
+            raise ForbiddenError(
+                f"batch {named.id}: an impact_investigate batch joins through the Investigate "
+                "door alone"
+            )
 
     def schedule_fix(
         self, request: OrderRequest, principal: Principal, fork_url: str, fork_branch: str
@@ -562,7 +599,7 @@ class OpsService:
         return principal.is_verified_human() or (
             principal.is_verified_machine()
             and repository_id is not None
-            and self._in_start_scope(principal, asset, repository_id)
+            and self._in_start_scope(principal.ref, asset, repository_id)
         )
 
     def _ordering_issues(self, asset: AssetName, repository_id: UUID | None) -> Iterator[DenyIssue]:
@@ -1040,7 +1077,7 @@ class OpsService:
         ):
             raise ForbiddenError("recording start asset is not authorized for report recording")
         if request.repository_id is None or not self._in_start_scope(
-            principal, request.asset, request.repository_id
+            principal.ref, request.asset, request.repository_id
         ):
             raise ForbiddenError("recording start is outside the machine's asset/repository scope")
         if self._inventory is None:
@@ -1097,9 +1134,9 @@ class OpsService:
                 "granted it in recording.start"
             )
 
-    def _in_start_scope(self, principal: Principal, asset: AssetName, repository_id: UUID) -> bool:
+    def _in_start_scope(self, ref: str, asset: AssetName, repository_id: UUID) -> bool:
         return any(
-            scope.principal == principal.ref
+            scope.principal == ref
             and asset in scope.assets
             and (scope.all_repositories or repository_id in scope.repository_ids)
             for scope in self._recording_starts
@@ -1416,6 +1453,67 @@ class OpsService:
                     extra={"order_id": str(saved.id)},
                 )
             )
+        self._run_completion_hooks(saved)
+        return saved
+
+    def on_complete(self, batch_kind: str, hook: CompletionHook) -> None:
+        """Call `hook` after an order in a batch of `batch_kind` completes: the batch's owner
+        chains its next step without ops knowing that domain."""
+        self._completion_hooks[batch_kind].append(hook)
+
+    def _run_completion_hooks(self, order: RunOrder) -> None:
+        if order.run_batch_id is None or not self._completion_hooks:
+            return
+        # the completion is committed: a failed step never fails it; a later resolve re-plans it
+        try:
+            with self._uow as uow:
+                batch = uow.run_batches.get(order.run_batch_id)
+            for hook in self._completion_hooks.get(batch.kind, ()):
+                hook(order, batch)
+        except PolicyDenied as e:
+            log.warning("order %s: completion hook refused: %s", order.id, e)
+        except Exception:
+            log.exception("order %s: completion hook failed", order.id)
+
+    def follow_up(self, order: RunOrder, asset: AssetName, priority: int) -> RunOrder | None:
+        """Plan `asset` after a finished order, in its batch, on its repository, for its
+        requester (who was allowed to ask); None when one is already open. The subject and
+        ordering gates still apply."""
+        if order.repository_id is None:
+            raise ValidationError(f"order {order.id}: a follow-up needs a repository")
+        _refuse_door_only(asset)
+        ref = order.requested_by
+        # the stored actor was verified when it asked: only its kind and grant are checked
+        if not (ref_is_human(ref) or self._in_start_scope(ref, asset, order.repository_id)):
+            raise PolicyDenied(
+                (
+                    DenyIssue(
+                        code=DenyCode.ROLE_DENIED,
+                        detail=f"{order.requested_by} may not ask for {asset}",
+                    ),
+                )
+            )
+        issues = (
+            *self._subject_issues(order.repository_id),
+            *self._ordering_issues(asset, order.repository_id),
+        )
+        if issues:
+            raise PolicyDenied(issues)
+        with self._uow.write() as uow:
+            if uow.run_orders.find_open(asset, order.repository_id, for_update=True) is not None:
+                return None
+            saved = uow.run_orders.add(
+                RunOrder(
+                    asset=asset,
+                    priority=priority,
+                    repository_id=order.repository_id,
+                    run_batch_id=order.run_batch_id,
+                    state=OrderState.PLANNED,
+                    requested_by=order.requested_by,
+                )
+            )
+            uow.commit()
+        self._uow.after_commit(lambda: log.info("order %s planned after %s", saved.id, order.id))
         return saved
 
     def _settle_fenced_spend(
@@ -1703,22 +1801,70 @@ class OpsService:
             )
         return orders
 
-    def find_batch(self, kind: str, period: str) -> RunBatch | None:
+    def running_batch(self, kind: str, series: str) -> RunBatch | None:
+        """The series' highest-numbered batch while it holds open orders; a finished batch's
+        totals never absorb a later request."""
         with self._uow as uow:
-            return uow.run_batches.find(kind, period)
+            batches = uow.run_batches.list_series(kind, series)
+            latest = batches[0] if batches else None
+            if (
+                latest
+                and latest.id
+                and uow.run_orders.search(run_batch_id=latest.id, states=_OPEN, limit=1)
+            ):
+                return latest
+        return None
 
-    def add_batch(self, kind: str, period: str) -> RunBatch:
-        """Open a run batch; callers compose its orders through submit or schedule."""
-        with self._uow as uow:
-            batch = uow.run_batches.add(RunBatch(kind=kind, period=period))
-            uow.commit()
-        return batch
+    def start_batch(self, kind: str, series: str) -> RunBatch:
+        """A new batch numbered after the series' highest (`<series>/<n>`); a concurrent start
+        holding that number wins, and its batch is returned."""
+        try:
+            with self._uow.write() as uow:
+                batches = uow.run_batches.list_series(kind, series)
+                n = series_number(batches[0]) + 1 if batches else 1
+                batch = uow.run_batches.add(RunBatch(kind=kind, period=f"{series}/{n}"))
+                uow.commit()
+            return batch
+        except ConflictError:
+            with self._uow as uow:
+                return uow.run_batches.list_series(kind, series)[0]
 
-    def open_orders(self, run_batch_id: UUID) -> list[RunOrder]:
-        """The batch's orders that have not finished (planned, awaiting approval, queued or
-        leased): what a poll still owes."""
+    def find_open(self, asset: AssetName, repository_id: UUID) -> RunOrder | None:
+        """The open order of `asset` on the repository, whoever queued it, if any."""
         with self._uow as uow:
-            return [o for o in uow.run_orders.list_for_batch(run_batch_id) if o.state in _OPEN]
+            return uow.run_orders.find_open(asset, repository_id)
+
+    def batches_by_people(self, kind: str, series: str) -> int:
+        """How many of the series' batches a person requested (any of the batch's orders was
+        asked by one: every order an investigation batch holds came from its door or a
+        follow-up, and both carry the clicker)."""
+        with self._uow as uow:
+            return uow.run_batches.batches_by_people(kind, series)
+
+    def open_work(
+        self, repository_ids: Collection[UUID], assets: Collection[AssetName]
+    ) -> list[RunOrder]:
+        """Open orders of `assets` on these repositories, whoever queued them; oldest first
+        per asset and per MAX_ORDER_QUERY_IDS repositories."""
+        ids = list(repository_ids)
+        found: list[RunOrder] = []
+        with self._uow as uow:
+            for asset, start in product(sorted(assets), range(0, len(ids), MAX_ORDER_QUERY_IDS)):
+                after = None
+                while True:
+                    page = uow.run_orders.search(
+                        states=_OPEN,
+                        asset=asset,
+                        repository_ids=ids[start : start + MAX_ORDER_QUERY_IDS],
+                        limit=_OPEN_WORK_PAGE,
+                        after=after,
+                        oldest_first=True,
+                    )
+                    found += page
+                    if len(page) < _OPEN_WORK_PAGE:
+                        break
+                    after = (page[-1].created_at, page[-1].id)
+        return found
 
     def latest_with_input(
         self, asset: AssetName, input_artifact_id: UUID, states: Collection[OrderState] = ()
@@ -1759,6 +1905,12 @@ class OpsService:
     def get(self, order_id: UUID) -> RunOrder:
         with self._uow as uow:
             return uow.run_orders.get(order_id)
+
+    def batch_of(self, order_id: UUID) -> RunBatch | None:
+        """The order's batch; scheduler-planned orders carry none."""
+        with self._uow as uow:
+            order = uow.run_orders.get(order_id)
+            return None if order.run_batch_id is None else uow.run_batches.get(order.run_batch_id)
 
     def order_for_work_item(self, work_item_id: UUID) -> RunOrder | None:
         """The order running a work item, if any (remediate_finding orders name theirs)."""

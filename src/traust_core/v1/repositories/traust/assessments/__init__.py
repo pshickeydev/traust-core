@@ -15,6 +15,11 @@ from traust_core.v1.repositories.traust.assessments.assessment import (
     AssessmentRepository,
     SqlAssessmentRepository,
 )
+from traust_core.v1.repositories.traust.assessments.impact import (
+    ASSESSMENT_IMPACT,
+    AssessmentImpactRepository,
+    SqlAssessmentImpactRepository,
+)
 from traust_core.v1.repositories.traust.assessments.location import (
     LOCATION,
     LocationRepository,
@@ -28,9 +33,9 @@ from traust_core.v1.repositories.traust.assessments.occurrence import (
 from traust_core.v1.repositories.unit_of_work import UnitOfWork
 
 if TYPE_CHECKING:
-    from traust_core.v1.repositories.contract import AssessmentReads
+    from traust_core.v1.repositories.contract import AssessmentReads, ImpactReads
 
-TABLES = (ASSESSMENT, ARTIFACT, OCCURRENCE, LOCATION)
+TABLES = (ASSESSMENT, ASSESSMENT_IMPACT, ARTIFACT, OCCURRENCE, LOCATION)
 
 
 class AssessmentsUnitOfWork(UnitOfWork, Protocol):
@@ -41,7 +46,9 @@ class AssessmentsUnitOfWork(UnitOfWork, Protocol):
     def file_backed(self) -> bool: ...
 
     assessments: AssessmentRepository
+    assessment_impacts: AssessmentImpactRepository
     assessment_reads: AssessmentReads
+    impact_reads: ImpactReads
     artifacts: ArtifactRepository
     occurrences: OccurrenceRepository
     locations: LocationRepository
@@ -50,11 +57,13 @@ class AssessmentsUnitOfWork(UnitOfWork, Protocol):
 __all__ = [
     "TABLES",
     "ArtifactRepository",
+    "AssessmentImpactRepository",
     "AssessmentRepository",
     "AssessmentsUnitOfWork",
     "LocationRepository",
     "OccurrenceRepository",
     "SqlArtifactRepository",
+    "SqlAssessmentImpactRepository",
     "SqlAssessmentRepository",
     "SqlLocationRepository",
     "SqlOccurrenceRepository",

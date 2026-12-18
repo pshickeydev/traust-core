@@ -428,3 +428,43 @@ def test_every_linked_advisorys_names_read_in_bounded_batches(
         "refresh_advisory_documents names", lambda uow: _exposure(uow).refresh_advisory_documents()
     )
     assert whole < 2_000, whole
+
+
+def test_a_commits_link_reads_walk_both_indexes_in_one_pass(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """The due gate's batched reads under one repository pass: the pins of the pass's SBOMs
+    (its repository's commits), the advisories of its packages, and the packages of its
+    advisories — each one indexed pass."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        refs = uow.repository_refs.table
+        repository_id = uow.connection.scalar(
+            sa.select(refs.c.repository_id).where(refs.c.manifest_sbom_id.is_not(None)).limit(1)
+        )
+        # a pass reads one repository's traced commits: its SBOM's pins are the pass's pins
+        sbom_ids = list(
+            uow.connection.scalars(
+                sa.select(refs.c.manifest_sbom_id).where(
+                    refs.c.repository_id == repository_id,
+                    refs.c.manifest_sbom_id.is_not(None),
+                )
+            )
+        )
+        package_ids = list(
+            uow.connection.scalars(sa.select(uow.advisory_packages.table.c.package_id).limit(500))
+        )
+        advisory_ids = list(
+            uow.connection.scalars(sa.select(uow.advisory_packages.table.c.advisory_id).limit(500))
+        )
+    assert len(sbom_ids) > 1 and len(package_ids) > 1 and len(advisory_ids) > 1
+    (pins,) = explained(lambda uow: uow.dependencies.list_for_sboms(sbom_ids))
+    assert not pins.seq_scans(), pins.plan
+    assert pins.execution_ms < 25, pins.plan
+    (by_packages,) = explained(lambda uow: uow.advisory_packages.list_for_packages(package_ids))
+    assert by_packages.uses_index("idx_advisory_package_package"), by_packages.plan
+    assert not by_packages.seq_scans() and by_packages.execution_ms < 25, by_packages.plan
+    (by_advisories,) = explained(
+        lambda uow: uow.advisory_packages.list_for_advisories(advisory_ids)
+    )
+    assert not by_advisories.seq_scans(), by_advisories.plan
+    assert by_advisories.execution_ms < 25, by_advisories.plan

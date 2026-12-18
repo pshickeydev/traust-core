@@ -6,8 +6,9 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import quote
 
@@ -23,9 +24,9 @@ from traust_core.v1.models.dependencies import (
     Version,
     is_advisory_identifier,
     malicious_id,
-    package_name,
     parse_advisory_identifier,
 )
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.models.values import GitSha
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.base import Acquisition, Readiness, Result
@@ -51,15 +52,19 @@ _ECOSYSTEMS = {
     "openSUSE": Ecosystem.RPM,
     "SUSE": Ecosystem.RPM,
 }
-# The ecosystems OSV answers by package name and version; docker/helm have no by-name coverage
-# and distro ecosystems need a release ("Debian:12") a package row doesn't carry.
-OSV_NAMES = {
-    eco: name
-    for name, eco in _ECOSYSTEMS.items()
-    if eco not in (Ecosystem.DEB, Ecosystem.APK, Ecosystem.RPM)
-}
+# OS package ecosystems: a version means something only within its distribution (a backport
+# keeps the upstream number; "Debian:12" and "Ubuntu:22.04" range one name differently), and a
+# package row carries no distribution. Impact reads them as unmodeled: not checked, never safe
+# or affected, as OS packages stayed with grype before core held the scanners.
+DISTRO_ECOSYSTEMS = frozenset({Ecosystem.DEB, Ecosystem.APK, Ecosystem.RPM})
+# The ecosystems OSV answers by package name and version; docker/helm have no by-name coverage.
+OSV_NAMES = {eco: name for name, eco in _ECOSYSTEMS.items() if eco not in DISTRO_ECOSYSTEMS}
 BATCH_SIZE = 800
 _MALWARE = ("malware", "malicious")
+# Advisory records change over days; the hourly due pass and every answer read ask for the
+# same ids again, so each id is fetched once per window, per process.
+RECORD_TTL = timedelta(hours=6)
+_RECORDS_KEPT = 20_000
 
 
 class OsvAdvisoryLookup:
@@ -79,6 +84,8 @@ class OsvAdvisoryLookup:
         self._http = http
         self._clock = clock
         self._nuget_ids = nuget_ids
+        self._records: dict[str, tuple[datetime, Result[AdvisoryRecord | None]]] = {}
+        self._records_lock = Lock()
 
     @property
     def base_url(self) -> str:
@@ -88,6 +95,24 @@ class OsvAdvisoryLookup:
         return Readiness(ready=True)
 
     def record(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
+        """The source's record, fetched at most once per RECORD_TTL; a cached result keeps the
+        acquisition time it was fetched at. An id the source doesn't hold yet is asked again
+        next time: OSV publishing it must not wait out the window."""
+        now, key = self._clock.now(), identifier.upper()
+        with self._records_lock:
+            kept = self._records.get(key)
+        if kept is not None and now - kept[0] < RECORD_TTL:
+            return kept[1]
+        result = self._fetch(identifier)
+        if result.data is None:
+            return result
+        with self._records_lock:
+            if len(self._records) >= _RECORDS_KEPT:
+                self._records.clear()
+            self._records[key] = (now, result)
+        return result
+
+    def _fetch(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
         url = f"{self._base}/vulns/{quote(identifier, safe='')}"
         acquisition = Acquisition(provider=self.name, acquired_at=self._clock.now(), source=url)
         try:
@@ -382,7 +407,7 @@ def parse_osv(raw: bytes, source: str) -> AdvisoryRecord:
             osv_eco, name = str(pkg.get("ecosystem") or ""), pkg.get("name")
             severities += aff.get("severity") or ()
             eco = _ECOSYSTEMS.get(osv_eco.split(":", 1)[0])
-            if eco is None or not name:
+            if eco is None or eco in DISTRO_ECOSYSTEMS or not name:
                 unmodeled.add(osv_eco)
                 continue
             spans, versions, imports = merged.setdefault(
@@ -423,7 +448,8 @@ def parse_osv(raw: bytes, source: str) -> AdvisoryRecord:
             unmodeled_ecosystems=tuple(sorted(unmodeled)),
             references=tuple(r["url"] for r in references),
             fix_references=tuple(r["url"] for r in references if r.get("type") == "FIX"),
-            fixed_commits=tuple(_fixed_commits(doc)),
+            fixed_commits=tuple(_range_commits(doc, "fixed")),
+            introduced_commits=tuple(_range_commits(doc, "introduced")),
             source=source,
         )
     except (ValueError, TypeError, AttributeError, KeyError) as e:
@@ -447,14 +473,15 @@ def _malicious(doc: Mapping[str, Any]) -> bool:
     )
 
 
-def _fixed_commits(doc: Mapping[str, Any]) -> Iterator[str]:
+def _range_commits(doc: Mapping[str, Any], event: str) -> Iterator[str]:
+    """The commit URLs of the GIT ranges' `event` events; `introduced: "0"` names no commit."""
     for aff in doc.get("affected") or ():
         for rng in aff.get("ranges") or ():
             if rng.get("type") == "GIT" and rng.get("repo"):
                 base = str(rng["repo"]).rstrip("/").removesuffix(".git")
                 for ev in rng.get("events") or ():
-                    if ev.get("fixed"):
-                        yield f"{base}/commit/{ev['fixed']}"
+                    if ev.get(event) and ev[event] != "0":
+                        yield f"{base}/commit/{ev[event]}"
 
 
 def _spans(rng: Mapping[str, Any]) -> Iterator[AffectedSpan]:

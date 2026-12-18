@@ -14,7 +14,11 @@ import sqlalchemy as sa
 
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import SHA, T0, Seed
-from traust_core.v1.errors import ConflictError, RepositoryError, ValidationError
+from traust_core.v1.errors import (
+    ConflictError,
+    RepositoryError,
+    ValidationError,
+)
 from traust_core.v1.models.base import Entity
 from traust_core.v1.models.inventory import ProductSlug, RefName, VersionLabel
 from traust_core.v1.models.values import GitSha, HttpsRepoUrl

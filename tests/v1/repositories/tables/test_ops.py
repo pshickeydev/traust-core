@@ -133,10 +133,28 @@ def test_orders_by_batch_and_by_repository_state(seed: Seed) -> None:
     assert orders.list_for_repository(repo.id, "planned") == [urgent, planned]
 
 
-def test_one_batch_per_kind_and_period(seed: Seed) -> None:
-    batch = seed.run_batch(kind="drain_tranche", period="2026-W31")
-    assert seed.uow.run_batches.find("drain_tranche", "2026-W31") == batch
-    assert seed.uow.run_batches.find("router_run", "2026-W31") is None
+def test_a_series_batches_highest_number_first(seed: Seed) -> None:
+    tenth = seed.run_batch(kind="impact_investigate", period="a_1/10")
+    second = seed.run_batch(kind="impact_investigate", period="a_1/2")
+    seed.run_batch(kind="impact_investigate", period="a_1")
+    seed.run_batch(kind="impact_investigate", period="ab1/1")  # `_` is no wildcard
+    seed.run_batch(kind="drain_tranche", period="a_1/3")
+    assert seed.uow.run_batches.list_series("impact_investigate", "a_1") == [tenth, second]
+
+
+def test_a_series_counts_only_the_batches_a_person_requested(seed: Seed) -> None:
+    asked = seed.run_batch(kind="impact_investigate", period="a/1")
+    seed.run_order(run_batch_id=asked.id, requested_by="human:a")
+    seed.run_order(run_batch_id=asked.id, requested_by="machine:later")
+    automated = seed.run_batch(kind="impact_investigate", period="a/2")
+    seed.run_order(run_batch_id=automated.id, requested_by="machine:bot")
+    follow = seed.run_batch(kind="impact_investigate", period="a/4")
+    seed.run_order(run_batch_id=follow.id, requested_by="machine:door")
+    seed.run_order(run_batch_id=follow.id, requested_by="human:b")  # any of its orders names it
+    seed.run_batch(kind="impact_investigate", period="a/3")  # no order yet: names no one
+    other = seed.run_batch(kind="drain_tranche", period="a/1")
+    seed.run_order(run_batch_id=other.id, requested_by="human:b")  # another kind's batch
+    assert seed.uow.run_batches.batches_by_people("impact_investigate", "a") == 2
 
 
 def test_spend_by_order_and_half_open_window(seed: Seed) -> None:

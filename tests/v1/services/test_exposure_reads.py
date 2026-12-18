@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from pydantic import ValidationError as ModelValidationError
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import lift_append_only_guards
@@ -25,6 +26,7 @@ from tests.v1.services.test_exposure_impact import (
     sbom,
 )
 from traust_core.v1.errors import ConfigError, NotFoundError, ValidationError
+from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.common import Cursor, PageRequest, Provenance, every_item
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
@@ -34,6 +36,7 @@ from traust_core.v1.models.dependencies import (
     ImpactAnalysis,
     ImpactFilter,
 )
+from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS
 from traust_core.v1.models.vocabulary import Ecosystem, ImpactClassification, SourceType
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import FixedClock
@@ -107,7 +110,8 @@ def test_impacts_are_newest_first_with_the_finding_an_affected_one_filed(engine:
     exposure, recorded, _ = fleet(engine)
     listed = exposure.impacts(ImpactFilter(), PageRequest()).items
     assert listed == tuple(reversed(recorded))
-    assert [a.finding_id is not None for a in listed] == [False, False, True]
+    # out of range files nothing; inconclusive files unverified, affected confirmed (CVSS D8)
+    assert [a.finding_id is not None for a in listed] == [False, True, True]
     assert listed[-1].finding_id == recorded[0].finding_id
 
 
@@ -118,7 +122,9 @@ def test_impacts_page_without_gaps_or_repeats(engine: Engine, limit: int) -> Non
     assert paged == list(reversed(recorded))
 
 
-def test_impacts_narrow_by_commit_verdict_and_advisory_alias(engine: Engine) -> None:
+def test_impacts_narrow_by_commit_verdict_and_advisory_alias(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
     exposure, recorded, ids = fleet(engine)
 
     def found(**narrow: object) -> list[ImpactAnalysis]:
@@ -133,7 +139,15 @@ def test_impacts_narrow_by_commit_verdict_and_advisory_alias(engine: Engine) -> 
     with SqlTraustUnitOfWork(engine) as uow:
         unrelated = Seed(uow).advisory()
         uow.commit()
+    parsed: list[bytes] = []
+    real = ImpactAnalysisArtifact.parse.__func__  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        ImpactAnalysisArtifact,
+        "parse",
+        classmethod(lambda cls, payload: parsed.append(payload) or real(cls, payload)),
+    )
     assert found(advisory_id=unrelated.id) == []
+    assert parsed == []  # another advisory's analyses are never read, let alone parsed
     with pytest.raises(NotFoundError):
         found(advisory_id=uuid4())
 
@@ -160,6 +174,13 @@ def test_impacts_skip_analyses_naming_an_advisory_the_registry_never_kept(
     assert len(exposure.impacts(ImpactFilter(), PageRequest()).items) == 2
     with SqlTraustUnitOfWork(engine) as uow:  # the registry emptied before 0012 guarded it
         lift_append_only_guards(uow.connection, "advisory", "advisory_package")
+        # assessment_impact's FK links the analyses to the advisory: a store from before it
+        # carried no link, so the simulation lifts the link's enforcement for the delete
+        uow.connection.exec_driver_sql(
+            "PRAGMA foreign_keys = OFF"
+            if uow.connection.dialect.name == "sqlite"
+            else "SET LOCAL session_replication_role = replica"
+        )
         advisory = uow.advisories.table
         uow.connection.execute(sa.delete(advisory).where(advisory.c.alias_of_id.is_not(None)))
         uow.connection.execute(sa.delete(uow.advisory_packages.table))
@@ -194,7 +215,11 @@ def test_an_affected_impact_needs_the_finding_service(engine: Engine) -> None:
 @pytest.mark.parametrize(
     ("group_by", "expected"),
     [
-        (ExposureDimension.CLASSIFICATION, {"inconclusive": 1, "version_not_in_range": 2}),
+        (
+            ExposureDimension.CLASSIFICATION,
+            # exact verdicts (M-5b): proven safe never reads as not_observed
+            {"inconclusive": 1, "version_not_in_range": 2},
+        ),
         (ExposureDimension.ADVISORY, {"GHSA-m425-mq94-257g": 3}),
         (ExposureDimension.ECOSYSTEM, {"go": 3}),
         (ExposureDimension.PACKAGE, {"go/google.golang.org/grpc": 3}),
@@ -209,6 +234,26 @@ def test_summary_counts_the_latest_analysis_of_each_commit(
     rollups = exposure.summary(ExposureFilter(), group_by)
     assert {r.key: r.commits for r in rollups} == expected
     assert [r.commits for r in rollups] == sorted((r.commits for r in rollups), reverse=True)
+
+
+def test_a_branch_moved_to_its_fix_counts_only_at_its_new_head(engine: Engine) -> None:
+    """A fix is a new head commit: the old commit's verdict is history, never current."""
+    exposure = reads(engine)
+    [old] = refs(engine, 1)
+    assert old.id is not None
+    record(exposure, old.id, *AFFECTED, day=0)
+    [before] = exposure.summary(ExposureFilter(), ExposureDimension.ADVISORY)
+    assert (before.commits, before.affected) == (1, 1)
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = Seed(uow).repository_ref(uow.repositories.get(old.repository_id), sha="b" * 40)
+        uow.commit()
+    assert head.id is not None
+    # the branch's head is unanalysed: nothing current to count, the old verdict included
+    assert exposure.summary(ExposureFilter(), ExposureDimension.ADVISORY) == []
+    record(exposure, head.id, *OUT, day=1)
+    [after] = exposure.summary(ExposureFilter(), ExposureDimension.ADVISORY)
+    assert (after.commits, after.affected) == (1, 0)
+    assert after.by_classification == {ImpactClassification.VERSION_NOT_IN_RANGE: 1}
 
 
 def test_summary_counts_exposure_and_verdicts(engine: Engine) -> None:
@@ -241,28 +286,40 @@ def test_summary_narrows_by_advisory_and_ecosystem(engine: Engine) -> None:
     assert exposure.summary(ExposureFilter(advisory_id=empty.id), ExposureDimension.ADVISORY) == []
 
 
-def test_an_impact_naming_an_advisory_the_registry_lacks_is_skipped_with_a_warning(
-    engine: Engine, caplog: pytest.LogCaptureFixture
+def test_summary_narrows_to_the_repositories_the_caller_named(engine: Engine) -> None:
+    exposure, _, ids = fleet(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        repos = {r.id: r.repository_id for r in uow.repository_refs.list_by_ids(ids)}
+
+    [one] = exposure.summary(
+        ExposureFilter(repository_ids=(repos[ids[2]],)), ExposureDimension.CLASSIFICATION
+    )
+    assert one.key == "version_not_in_range" and one.commits == 1
+    both = exposure.summary(
+        ExposureFilter(repository_ids=(repos[ids[0]], repos[ids[1]])),
+        ExposureDimension.CLASSIFICATION,
+    )
+    assert {r.key: r.commits for r in both} == {"affected": 1, "inconclusive": 1}
+    # an explicitly empty scope counts nothing, never everything
+    assert exposure.summary(ExposureFilter(repository_ids=()), ExposureDimension.ADVISORY) == []
+    with pytest.raises(ModelValidationError):
+        ExposureFilter(repository_ids=tuple(uuid4() for _ in range(MAX_ORDER_QUERY_IDS + 1)))
+
+
+def test_an_impact_stays_linked_to_its_advisory_when_the_registry_renames_it(
+    engine: Engine,
 ) -> None:
-    """The drifted-registry state: the registry keeps its rows but not under the
-    identifiers the analyses name (renamed, or seeded from another source) — the read
-    skips the orphaned analyses with a warning instead of failing. Before the seed's
-    graceful path this was an IntegrityError on the whole section."""
+    """An analysis names its advisory by id (`assessment_impact`), never by the identifier
+    its document carries: a registry renamed before 0012 guarded it still serves it."""
     exposure, recorded, _ = fleet(engine)
-    with SqlTraustUnitOfWork(engine) as uow:  # renamed before 0012 guarded the registry
+    with SqlTraustUnitOfWork(engine) as uow:
         lift_append_only_guards(uow.connection, "advisory")
         table = uow.advisories.table
-        for alias in uow.advisories.list_aliases(recorded[0].advisory_id):
-            renamed = table.update().where(table.c.id == alias.id)
-            uow.connection.execute(renamed.values(identifier=f"X-{alias.id}"))
         canonical = table.update().where(table.c.id == recorded[0].advisory_id)
         uow.connection.execute(canonical.values(identifier="GHSA-gone-0000-0000"))
         uow.commit()
-    with caplog.at_level(logging.WARNING, logger="traust_core.v1.services.exposure"):
-        page = exposure.impacts(ImpactFilter(), PageRequest())
-    assert page.items == ()
-    [warning] = [record_ for record_ in caplog.records if "never kept" in record_.message]
-    assert "GHSA-m425-mq94-257g" in warning.getMessage()
+    page = exposure.impacts(ImpactFilter(), PageRequest())
+    assert {i.advisory_id for i in page.items} == {recorded[0].advisory_id}
 
 
 def test_vex_status_needs_a_provider_core_lacks(engine: Engine) -> None:

@@ -206,3 +206,12 @@ def test_the_planners_universe_page_reads_the_disposition_filter_in_budget(
     (statement,) = explained(read)
     assert not statement.seq_scans() or statement.execution_ms < 10, statement.plan
     assert statement.execution_ms < 10, statement.plan
+
+
+def test_a_lanes_upstreams_split_is_one_bounded_read(engine: sa.Engine, explained: Profile) -> None:
+    """The unassigned lane's forks resolve in one read (the small repository table), whatever
+    the lane holds."""
+    with SqlTraustUnitOfWork(engine) as unit:
+        ids = list(unit.connection.scalars(sa.select(unit.repositories.table.c.id).limit(200)))
+    (statement,) = explained(lambda uow: uow.repositories.list_by_upstreams(ids))
+    assert statement.execution_ms < 20, statement.plan

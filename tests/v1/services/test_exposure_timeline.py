@@ -102,6 +102,7 @@ def test_the_timeline_narrows_like_summary_and_is_empty_with_nothing_recorded(
 @pytest.mark.parametrize(
     ("as_of", "expected"),
     [
+        # exact verdicts (M-5b): proven safe never reads as not_observed
         (None, {"inconclusive": 1, "version_not_in_range": 2}),
         (AT + timedelta(days=8), {"affected": 1, "inconclusive": 1, "version_not_in_range": 1}),
         (AT + timedelta(days=1), {"affected": 1, "inconclusive": 1}),

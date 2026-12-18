@@ -458,9 +458,23 @@ def lift_append_only_guards(connection: sa.Connection, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
+def drop_since_dependency_replacement(connection: sa.Connection) -> None:
+    """A SQLite store back to its shape before contracts 0015 (the dependency replacement)."""
+    connection.exec_driver_sql("ALTER TABLE dependency DROP COLUMN replacement_package_id")
+
+
+def drop_since_assessment_impact(connection: sa.Connection) -> None:
+    """A SQLite store back to its shape before contracts 0014 (assessment_impact): 0015's
+    replacement link goes first."""
+    drop_since_dependency_replacement(connection)
+    connection.exec_driver_sql("DROP TABLE assessment_impact")
+
+
 def drop_since_rebaseline_move(connection: sa.Connection) -> None:
-    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): its
-    decision guards, the move columns, and 0007's guard comes back."""
+    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): 0014's
+    assessment_impact goes first, then its decision guards, the move columns, and 0007's
+    guard comes back."""
+    drop_since_assessment_impact(connection)
     for statement in (
         "DROP TRIGGER decision_reject_reused_id",
         "DROP TRIGGER decision_reject_replace",

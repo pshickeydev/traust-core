@@ -20,7 +20,9 @@ from tests.v1.repositories.tables.conftest import (
     same_rows,
 )
 from traust_core.v1.errors import NotFoundError, RepositoryError, ValidationError
+from traust_core.v1.models.assessment import AssessmentImpact
 from traust_core.v1.models.common import RecordBudget
+from traust_core.v1.models.vocabulary import ImpactClassification
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.tables import batches
 from traust_core.v1.services.artifact_publishing import AssessmentLog
@@ -287,6 +289,35 @@ def test_assessor_version_filters_before_paging_and_bounded_ref_reads(seed: Seed
             assessor_version="selected",
             read_budget=RecordBudget(1, "selected audits"),
         )
+
+
+def test_an_impact_assessments_facts_read_by_advisory_and_by_assessment(seed: Seed) -> None:
+    """`assessment_impact`: one row per impact assessment, read per advisory (the summary and
+    the advisory answer) and per assessment (the dues gate)."""
+    ref = seed.repository_ref()
+    wanted, other = seed.advisory(), seed.advisory()
+    package = seed.package()
+    rows = {}
+    for advisory in (wanted, other, wanted):
+        assessment = seed.assessment(ref, kind="impact")
+        assert assessment.id is not None and advisory.id is not None and package.id is not None
+        rows[assessment.id] = seed.uow.assessment_impacts.add(
+            AssessmentImpact(
+                assessment_id=assessment.id,
+                advisory_id=advisory.id,
+                package_id=package.id,
+                version=None,
+                classification=ImpactClassification.NOT_OBSERVED,
+            )
+        )
+    facts = seed.uow.assessment_impacts
+    assert wanted.id is not None
+    assert {f.assessment_id for f in facts.list_for_advisory(wanted.id)} == {
+        a for a, row in rows.items() if row.advisory_id == wanted.id
+    }
+    first = next(iter(rows))
+    assert facts.list_for_assessments([first]) == [rows[first]]
+    assert facts.list_for_assessments([]) == []
 
 
 def test_search_is_newest_first_and_keyset_continues(seed: Seed) -> None:

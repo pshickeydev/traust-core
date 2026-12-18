@@ -42,6 +42,7 @@ from traust_core.v1.models.common import (
     every_item,
 )
 from traust_core.v1.models.corpus import CorpusRegistry, CorpusSubject
+from traust_core.v1.models.dependencies import SuggestedProduct
 from traust_core.v1.models.findings import SubjectRef
 from traust_core.v1.models.inventory import (
     DEFAULT_FORGE_HOSTS,
@@ -57,6 +58,7 @@ from traust_core.v1.models.inventory import (
     Ownership,
     OwnershipSource,
     Product,
+    ProductMembership,
     RecordedRelease,
     RefName,
     Release,
@@ -269,6 +271,11 @@ class Inventory:
     def list_repositories(self, repository_ids: Collection[UUID]) -> list[Repository]:
         with self._uow as uow:
             return uow.repositories.list_by_ids(repository_ids)
+
+    def list_forks_of(self, repository_ids: Collection[UUID]) -> list[Repository]:
+        """The registered repositories whose upstream is one of these."""
+        with self._uow as uow:
+            return uow.repositories.list_by_upstreams(repository_ids)
 
     def find_ref(self, repository_id: UUID, sha: str, name: str | None = None) -> RepositoryRef:
         """The registered ref of a commit: by name when given, else the one ref of that commit;
@@ -1394,21 +1401,42 @@ class PortfolioService:
     def tracked_refs(self, *, max_records: int = 100_000) -> list[RepositoryRef]:
         """The commits an impact answer covers: the latest commit of every named branch line —
         the default line, the release components' lines, and any branch a user attached (a
-        line with a ref row is attached; a branch never registered is invisible by design)."""
+        line with a ref row is attached; a branch never registered is invisible by design) —
+        plus every commit a release component ships. A release keeps what it shipped: its line
+        moving on never takes that commit out, and a shipped bare commit is covered too."""
         budget = RecordBudget(
             max_records,
             "tracked refs",
             hint="use PortfolioService.tracked_refs(max_records=...) for a larger workload",
         )
         with self._uow as uow:
-            return uow.repository_refs.list_lines(read_budget=budget)
+            lines = uow.repository_refs.list_lines(read_budget=budget)
+            linked = {c.repository_ref_id for c in uow.components.list_all(read_budget=budget)}
+            shipped = uow.repository_refs.list_by_ids(linked, read_budget=budget)
+        return _tracked(lines, shipped)
 
     def tracked_refs_of(self, repository_id: UUID) -> list[RepositoryRef]:
-        """`tracked_refs` for one repository: each of its named branch lines' latest commits —
-        what an order's work walks."""
+        """`tracked_refs` for one repository: its named branch lines' latest commits and the
+        commits its releases ship — what an order's work walks."""
         with self._uow as uow:
             uow.repositories.get(repository_id)
-            return uow.repository_refs.list_lines(repository_id)
+            lines = uow.repository_refs.list_lines(repository_id)
+            refs = uow.repository_refs.list_for(repository_id)
+            linked = {
+                c.repository_ref_id
+                for c in uow.components.list_for_refs([r.id for r in refs if r.id is not None])
+            }
+        return _tracked(lines, [r for r in refs if r.id in linked])
+
+    def line_heads(self, repository_ids: Collection[UUID]) -> set[UUID]:
+        """The ids of these repositories' line heads. A tracked commit outside the set is one a
+        release shipped and its line has since moved past: never scanned is its gap, not a
+        stale head."""
+        if not repository_ids:
+            return set()
+        with self._uow as uow:
+            heads = uow.repository_refs.list_lines(repository_ids=repository_ids)
+        return {r.id for r in heads if r.id is not None}
 
     def scanned_lines(
         self, repository_ids: Collection[UUID] | None = None
@@ -1419,27 +1447,36 @@ class PortfolioService:
         with self._uow as uow:
             return uow.repository_refs.list_scanned_lines(repository_ids)
 
-    def product_slugs_by_ref(
+    def product_membership_by_ref(
         self, repository_ref_ids: Collection[UUID]
-    ) -> dict[UUID, tuple[str, ...]]:
-        """The slugs of the products shipping each commit, by ref id; a commit no release
-        ships ships nothing."""
+    ) -> dict[UUID, tuple[ProductMembership, ...]]:
+        """The product releases shipping each commit, by ref id, (slug, name, version) each;
+        a commit no release ships ships nothing."""
         with self._uow as uow:
             linked: defaultdict[UUID, set[UUID]] = defaultdict(set)
             for c in uow.components.list_for_refs(repository_ref_ids):
                 linked[c.repository_ref_id].add(c.release_id)
-            releases = {
-                r.id: r.product_id
-                for r in uow.releases.list_by_ids({rid for rids in linked.values() for rid in rids})
-                if r.id is not None
-            }
-            slugs = {
-                p.id: p.slug
-                for p in uow.products.list_by_ids(set(releases.values()))
-                if p.id is not None
+            wanted = {rid for rids in linked.values() for rid in rids}
+            releases = {r.id: r for r in uow.releases.list_by_ids(wanted)}
+            products = {
+                p.id: p for p in uow.products.list_by_ids({r.product_id for r in releases.values()})
             }
         return {
-            ref_id: tuple(sorted({slugs[releases[rid]] for rid in rids if rid in releases}))
+            ref_id: tuple(
+                sorted(
+                    (
+                        ProductMembership(
+                            release_id=r.id,
+                            slug=products[r.product_id].slug,
+                            name=products[r.product_id].name,
+                            version=r.version,
+                        )
+                        for r in (releases[rid] for rid in rids if rid in releases)
+                        if r.product_id in products
+                    ),
+                    key=lambda m: (m.slug, m.version),
+                )
+            )
             for ref_id, rids in linked.items()
         }
 
@@ -1789,6 +1826,33 @@ class PortfolioService:
             snapshot, mappings, packages, repo_urls, product_ids, read_budget=read_budget
         )
 
+    def suggested_products(
+        self, urls: Mapping[UUID, str]
+    ) -> Mapping[UUID, tuple[SuggestedProduct, ...]]:
+        """What the registry's repo-url tier names for each repository URL: the products an
+        unmapped row carries as a read-only hint, never an assignment. The advisory slug tier
+        and the recorded product map never answer here."""
+        if self._product_definitions is None or not urls:
+            return {}
+        snapshot = self._product_definitions.read()
+        if snapshot.document is None:
+            return {}
+        definitions = ProductDefinitions(snapshot.document, self._clock.now().date())
+        found: dict[UUID, tuple[SuggestedProduct, ...]] = {}
+        for repository_id, url in urls.items():
+            if (match := definitions.repo_url(url)) is None:
+                continue
+            found[repository_id] = tuple(
+                sorted(
+                    (
+                        SuggestedProduct(slug=pid, name=definitions.product_name(pid))
+                        for pid in match.ps_products
+                    ),
+                    key=lambda s: s.slug,
+                )
+            )
+        return found
+
     def get_repository(self, repository_id: UUID) -> Repository:
         return self.inventory.get_repository(repository_id)
 
@@ -2008,6 +2072,17 @@ def _is_public(visibility: str | None) -> bool | None:
     return None if visibility is None else visibility.lower() == "public"
 
 
+# releases order newest first: dotted integers compared numerically; unparsable sort last
+_RELEASE_NUMBERS = re.compile(r"^\d+(?:\.\d+)*")
+
+
+def release_key(version: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    match = _RELEASE_NUMBERS.match(version)
+    if not match:
+        return ((), (version,))
+    return (tuple(int(part) for part in match.group().split(".")), ("",))
+
+
 def _fork_parent_url(
     host: str, fork: bool | None, parent: str | None, hosts: Mapping[str, str]
 ) -> HttpsRepoUrl | None:
@@ -2207,10 +2282,16 @@ class PortfolioSync:
         default = self._portfolio.inventory.default_line(repository_id)
         observed: list[RefName] = []
         unobserved: list[RefName] = []
-        for ref in self._portfolio.tracked_refs_of(repository_id):
-            if ref.name is None or (default is not None and ref.name == default.name):
+        # a line is observed once, however many of its commits releases ship
+        lines = dict.fromkeys(
+            ref.name
+            for ref in self._portfolio.tracked_refs_of(repository_id)
+            if ref.name is not None and ref.kind == RefKind.BRANCH
+        )
+        for name in lines:
+            if default is not None and name == default.name:
                 continue
-            branch = RefName(ref.name)
+            branch = RefName(name)
             try:
                 self.import_branch(repository_id, url, branch)
             except (SourceError, ValidationError) as e:
@@ -2384,3 +2465,15 @@ class RepoStateQuery:
 def _measured(doc: RepoStateArtifact) -> dict[str, object]:
     """What a repo-state document says, apart from when it was said."""
     return {k: v for k, v in json.loads(doc.payload).items() if k != "observed_at"}
+
+
+def _tracked(
+    lines: Sequence[RepositoryRef], shipped: Iterable[RepositoryRef]
+) -> list[RepositoryRef]:
+    """Line heads and shipped commits, each once, in the lines' order: repository, branch name
+    (a bare commit first), then recording."""
+    unique = {r.id: r for r in (*lines, *shipped) if r.id is not None}
+    return sorted(
+        unique.values(),
+        key=lambda r: (str(r.repository_id), r.name or "", str(r.created_at), str(r.id)),
+    )

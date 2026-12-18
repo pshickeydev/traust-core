@@ -17,6 +17,7 @@ from traust_core.v1.models.dependencies import (
     split_candidates,
 )
 from traust_core.v1.models.vocabulary import Ecosystem, ImpactGovulncheck
+from traust_core.v1.providers import CONTROL_BYTES
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.tools.adapter import (
     ScanOutput,
@@ -43,8 +44,9 @@ _SEVERITY = {
 
 def classify(finding: dict[str, Any]) -> ImpactGovulncheck:
     """One govulncheck finding record's reachability level, from its innermost frame."""
-    trace = finding.get("trace") or []
-    frame = trace[0] if trace else {}
+    trace = finding.get("trace")
+    trace = trace if isinstance(trace, list) else []
+    frame = trace[0] if trace and isinstance(trace[0], dict) else {}
     if frame.get("function"):
         return ImpactGovulncheck.SYMBOL_REACHABLE
     if frame.get("package"):
@@ -55,6 +57,8 @@ def classify(finding: dict[str, Any]) -> ImpactGovulncheck:
 def trace_symbols(trace: list[dict[str, Any]]) -> list[str]:
     """A govulncheck trace as compact call-path strings, caller first."""
     out = []
+    if not isinstance(trace, list):
+        return out
     for frame in reversed(trace):
         fn = frame.get("function")
         if not fn:
@@ -188,10 +192,10 @@ VULNERABILITIES_FOUND = 3
 def scan_failure(rc: int, err: str, *, findings: bool) -> str | None:
     """Why a run did not finish, or None when it did. A failed run's stream holds the config
     record and no findings; read as a scan, it would claim a clean result. Exit 3 counts as
-    finished only with `findings`. The stderr tail is bounded."""
+    finished only with `findings`. The stderr tail is bounded and carries no control bytes."""
     if rc == 0 or (rc == VULNERABILITIES_FOUND and findings):
         return None
-    tail = err.strip()[-500:] or "no stderr"
+    tail = CONTROL_BYTES.sub(" ", err.strip())[-500:] or "no stderr"
     return f"govulncheck did not finish (exit {rc}); its output is not a scan result: {tail}"
 
 

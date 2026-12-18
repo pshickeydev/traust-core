@@ -159,6 +159,7 @@ def test_identifier_lookup_preserves_raw_advisory_and_rejects_naive_publication(
         result = osv.lookup.record(AdvisoryIdentifier("CVE-2026-99901"))
         assert result.data is not None
         assert result.data.identifier == "GHSA-2345-6789-cfgh"
+    with OsvFixture() as osv:  # a fresh lookup: the first one keeps its fetched record a while
         osv.records["CVE-2026-99901"] = advisory(published="2026-11-02T00:00:00")
         with pytest.raises(ValidationError):
             osv.lookup.record(AdvisoryIdentifier("CVE-2026-99901"))

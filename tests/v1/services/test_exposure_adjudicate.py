@@ -304,16 +304,17 @@ def test_one_pins_undecided_verdict_never_spreads_to_another_pin(
     service, head = scanned(engine, tmp_path, BOTH, TWO)
     known = service.find_advisory(CVE)
     assert known is not None and known.advisory_id is not None
-    artifacts = {}
-    for item in service.prepare(known.advisory_id, head):
-        # no tier observed anything: the rubric's inconclusive
-        evidence = (
-            ImpactEvidence(evidence_level=DependencyEvidenceLevel.NONE)
-            if item.package.name == "lodash"
-            else item.evidence
+    # one run: lodash's tiers observed nothing (the rubric's inconclusive), left-pad as prepared
+    items = [
+        item.model_copy(
+            update={"evidence": ImpactEvidence(evidence_level=DependencyEvidenceLevel.NONE)}
         )
-        doc = item.model_copy(update={"evidence": evidence}).document("1.0.0")
-        artifacts[item.package.name] = service.record(head, doc, provenance())
+        if item.package.name == "lodash"
+        else item
+        for item in service.prepare(known.advisory_id, head)
+    ]
+    recorded = service.record_scope(head, items, [item.document("1.0.0") for item in items])
+    artifacts = {item.package.name: a for item, a in zip(items, recorded, strict=True)}
     assert artifacts["lodash"].classification is ImpactClassification.INCONCLUSIVE
     left_pad = match("1.3.0").model_copy(update={"module": "left-pad"})
     eliminated, undecided = service.adjudicate(head, [left_pad, match()]).results
@@ -334,9 +335,9 @@ MIXED = AdvisoryRecord(
     source="osv",
     affected=(
         LODASH.affected[0],
-        AffectedPackage(
-            ecosystem=Ecosystem.GO,
-            name="google.golang.org/grpc",
+        AffectedPackage(  # maven: still without a coverage rule (go was, until go.mod's)
+            ecosystem=Ecosystem.MAVEN,
+            name="org.example:lib",
             spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.58.3")),),
         ),
     ),
@@ -346,7 +347,7 @@ MIXED = AdvisoryRecord(
 def test_an_uncovered_other_ecosystem_keeps_an_out_of_range_pin_a_finding(
     engine: Engine, tmp_path: Path
 ) -> None:
-    # npm-and-Go advisory, Go without a coverage rule: the fixed npm pin can't eliminate
+    # npm-and-Maven advisory, Maven without a coverage rule: the fixed npm pin can't eliminate
     service, head = scanned(engine, tmp_path, FIXED, MIXED)
     known = service.find_advisory(CVE)
     assert known is not None and known.advisory_id is not None
@@ -356,7 +357,7 @@ def test_an_uncovered_other_ecosystem_keeps_an_out_of_range_pin_a_finding(
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
     assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
     assert result.dependency.gap is DependencyGap.UNDETERMINED  # filed, though its row is out
-    assert "go" in result.rationale
+    assert "maven" in result.rationale
 
 
 def test_releases_of_one_version_never_correlate(engine: Engine, tmp_path: Path) -> None:

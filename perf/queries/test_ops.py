@@ -9,7 +9,7 @@ import pytest
 import sqlalchemy as sa
 
 from perf.harness import Explained, Profile
-from perf.seed import RUN_ORDERS, TYPICAL_REPOSITORY
+from perf.seed import INVESTIGATE_SERIES, RUN_ORDERS, TYPICAL_REPOSITORY
 from traust_core.v1.models.common import TimeWindow
 from traust_core.v1.models.operations import (
     FEED_ORDER_STATES,
@@ -97,10 +97,55 @@ def test_a_repositorys_open_orders_by_index(explained: Profile) -> None:
     fast(listed, "idx_ops_run_order_repository_state", 1)
 
 
+def test_a_batch_series_is_a_bounded_read_of_the_small_batch_table(explained: Profile) -> None:
+    # one row per tranche or investigation: at the seeded size the planner scans run_batch
+    (listed,) = explained(
+        lambda uow: uow.run_batches.list_series("impact_investigate", INVESTIGATE_SERIES)
+    )
+    assert listed.execution_ms < 5, listed.plan
+
+
+def test_an_answers_open_work_reads_its_repositories_open_orders_by_index(
+    explained: Profile,
+) -> None:
+    def open_work(uow: SqlTraustUnitOfWork) -> None:
+        repositories = uow.repositories.table
+        ids = list(uow.connection.scalars(sa.select(repositories.c.id).limit(500)))
+        uow.run_orders.search(
+            states=OPEN_ORDER_STATES,
+            asset="repo_state",
+            repository_ids=ids,
+            limit=500,
+            oldest_first=True,
+        )
+
+    *_, read = explained(open_work)
+    # the planner composes its own bitmap of the state and repository indexes; what every
+    # answer read needs is that the queue is never walked, and its cost held flat
+    assert not read.seq_scans(), read.plan
+    assert read.execution_ms < 20, read.plan
+
+
+def test_a_series_people_requested_batches_probe_one_bounded_read_per_batch(
+    explained: Profile,
+) -> None:
+    """A person's batch is found by one bounded probe per batch, stopping at their first
+    order through the batch index, never walking the whole queue for the count."""
+    (read,) = explained(
+        lambda uow: uow.run_batches.batches_by_people("impact_investigate", INVESTIGATE_SERIES)
+    )
+    assert read.uses_index("idx_ops_run_order_batch"), read.plan
+    assert not [scan for scan in read.seq_scans() if "run_order" in scan], read.plan
+    assert read.execution_ms < 5, read.plan
+
+
 def _any_batch(uow: SqlTraustUnitOfWork) -> UUID:
-    batch = uow.run_batches.find("drain_tranche", "2026-W01")
-    assert batch is not None and batch.id is not None
-    return batch.id
+    batches = uow.run_batches.table
+    found = uow.connection.scalar(
+        sa.select(batches.c.id).where(batches.c.kind == "drain_tranche").limit(1)
+    )
+    assert found is not None
+    return found  # type: ignore[no-any-return]
 
 
 MONTH = TimeWindow.month_of(NOW)

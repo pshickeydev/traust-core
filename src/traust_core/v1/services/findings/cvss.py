@@ -7,12 +7,15 @@ from collections.abc import Sequence
 from decimal import Decimal
 
 from traust_core.v1.models.cvss import (
+    AuthorityCvss,
     CvssProductScope,
     CvssScore,
     CvssSource,
+    CvssStatement,
     CvssVersion,
     EffectiveCvss,
     FindingPackage,
+    SelectedCvss,
     distinct,
     score_of,
     severity_of,
@@ -111,6 +114,28 @@ def matched_purls(scope: CvssProductScope, package: FindingPackage | None) -> di
             if not distro or purl.distribution == package.distribution:
                 first.setdefault(product_id, text)
     return first
+
+
+def authority_cvss(picked: EffectiveCvss) -> AuthorityCvss:
+    """`picked` as a view shows it: the authorities' statements (never the scanner's), each
+    vendor statement with the scored products that are the finding's package (D2, D33), the
+    chosen one, and the conflict among the statements eligible for the finding."""
+    package = picked.package
+
+    def shown(stated: CvssScore) -> CvssStatement:
+        scope = stated.product_scope
+        if scope is None:
+            return CvssStatement.of(stated)
+        return CvssStatement.of(stated, matched(scope, package), matched_purls(scope, package))
+
+    chosen = picked.chosen
+    return AuthorityCvss(
+        authority_scores=tuple(
+            shown(s) for s in picked.scores if s.source is not CvssSource.SCANNER
+        ),
+        selected=None if chosen is None else SelectedCvss(**dict(shown(chosen))),
+        conflict=conflicting(picked.eligible),
+    )
 
 
 def conflicting(scores: Sequence[CvssScore]) -> bool:

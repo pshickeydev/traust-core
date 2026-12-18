@@ -28,7 +28,12 @@ from traust_core.v1.models.artifacts import (
     RemediationArtifact,
     ReportArtifact,
 )
-from traust_core.v1.models.assessment import Artifact, Assessment, CensusAssessment
+from traust_core.v1.models.assessment import (
+    Artifact,
+    Assessment,
+    AssessmentImpact,
+    CensusAssessment,
+)
 from traust_core.v1.models.base import Dto
 from traust_core.v1.models.common import ArtifactRef, RecordBudget, TimeWindow
 from traust_core.v1.models.integrity import sha256_hex
@@ -287,6 +292,20 @@ class AssessmentLog:
     def get(self, assessment_id: UUID) -> Assessment:
         with self._uow as uow:
             return uow.assessments.get(assessment_id)
+
+    def add_impact(self, facts: AssessmentImpact) -> AssessmentImpact:
+        """An impact assessment's facts, in the caller's transaction with the assessment."""
+        with self._uow as uow:
+            return uow.assessment_impacts.add(facts)
+
+    def impacts_of(self, assessment_ids: Collection[UUID]) -> list[AssessmentImpact]:
+        with self._uow as uow:
+            return uow.assessment_impacts.list_for_assessments(assessment_ids)
+
+    def impacts_for(self, advisory_ids: Collection[UUID]) -> list[AssessmentImpact]:
+        """Every impact assessment's facts for these canonical advisories."""
+        with self._uow as uow:
+            return [f for a in advisory_ids for f in uow.assessment_impacts.list_for_advisory(a)]
 
     def lock(self, assessment_id: UUID) -> Assessment:
         """Lock an original assessment inside the caller's write transaction."""

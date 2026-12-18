@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -16,7 +16,12 @@ from traust_core.v1.models.dependencies import (
 )
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.clock import FixedClock
-from traust_core.v1.providers.osv import ExportedAdvisoryLookup, OsvAdvisoryLookup, parse_osv
+from traust_core.v1.providers.osv import (
+    RECORD_TTL,
+    ExportedAdvisoryLookup,
+    OsvAdvisoryLookup,
+    parse_osv,
+)
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies"
 AT = datetime(2026, 10, 23, tzinfo=UTC)
@@ -101,18 +106,31 @@ def test_spans_follow_the_events() -> None:
     )
 
 
-def test_distro_ecosystems_map_and_unknown_ones_are_listed_not_dropped() -> None:
+def test_os_package_and_unknown_ecosystems_are_listed_unmodeled_not_dropped() -> None:
+    """An OS package's version means something only within its distribution, which a package
+    row doesn't carry: its ranges are never merged across distributions or compared, so an
+    answer over it reads not checked (unmodeled), never safe or affected."""
     record = parse_osv(
         osv(
             affected(name="openssl", ecosystem="Debian:12"),
+            affected(name="openssl", ecosystem="Ubuntu:22.04"),
             affected(name="openssl", ecosystem="Alpine:v3.18"),
+            affected(name="openssl", ecosystem="Red Hat:enterprise_linux:9::appstream"),
             affected(name="lib", ecosystem="Hackage"),
             {"package": {"ecosystem": "npm"}},
+            affected(name="example.test/mod", ecosystem="Go"),
         ),
         "src",
     )
-    assert [p.ecosystem for p in record.affected] == [Ecosystem.DEB, Ecosystem.APK]
-    assert record.unmodeled_ecosystems == ("Hackage", "npm")
+    assert [p.ecosystem for p in record.affected] == [Ecosystem.GO]
+    assert record.unmodeled_ecosystems == (
+        "Alpine:v3.18",
+        "Debian:12",
+        "Hackage",
+        "Red Hat:enterprise_linux:9::appstream",
+        "Ubuntu:22.04",
+        "npm",
+    )
 
 
 def test_severity_vectors_come_from_the_record_and_each_entry() -> None:
@@ -531,3 +549,34 @@ def test_live_alias_records_cannot_silently_replace_a_source_record(conflicting:
     record = parse_osv(json.dumps(root).encode(), "https://osv.test/v1/vulns/GHSA-aaaa-bbbb-cccc")
     with pytest.raises(ValidationError, match=r"conflicting records|unrelated advisory"):
         source.related(record)
+
+
+def test_a_record_is_fetched_once_per_window_and_keeps_its_fetch_time() -> None:
+    """The hourly due pass asks for the same advisories every pass: one fetch per window."""
+
+    class Clock:
+        at = AT
+
+        def now(self) -> datetime:
+            return self.at
+
+    http, clock = FakeHttp(GRPC), Clock()
+    osv = OsvAdvisoryLookup("https://osv.test/v1/", http=http, clock=clock)  # type: ignore[arg-type]
+    first = osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g"))
+    clock.at = AT + RECORD_TTL - timedelta(seconds=1)
+    again = osv.record(AdvisoryIdentifier("ghsa-m425-mq94-257g"))  # ids compare case-insensitively
+    assert len(http.urls) == 1
+    assert again.acquisition.acquired_at == first.acquisition.acquired_at == AT
+    clock.at = AT + RECORD_TTL
+    osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g"))
+    assert len(http.urls) == 2
+
+
+def test_a_record_the_source_lacks_is_asked_again_next_time() -> None:
+    """Qodo #588: a 404 is no record to keep for six hours - OSV publishing it must show."""
+    http = FakeHttp(ServiceError("HTTP 404", status=404))
+    osv = lookup(http)
+    assert osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g")).data is None
+    http.outcome = GRPC
+    assert osv.record(AdvisoryIdentifier("GHSA-m425-mq94-257g")).data is not None
+    assert len(http.urls) == 2

@@ -644,6 +644,140 @@ def test_a_gomods_requires_mark_go_dependencies_direct(engine: Engine, tmp_path:
     }
 
 
+def test_a_non_local_replace_holds_the_declared_module_at_its_declared_version(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """syft follows a go.mod replace to the replacement's path, so the declared module would
+    read absent from the scan (an SBOM then holds zero golang.org/x/net rows); the ingest
+    holds the declared pin — its identity never reads absent, so a range check runs on the
+    declared version."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = Seed(uow).repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    (tmp_path / "go.mod").write_text(
+        "module github.com/example/widget\n\n"
+        "go 1.22\n\n"
+        "require (\n"
+        "\tgolang.org/x/net v0.29.0\n"
+        ")\n\n"
+        "replace golang.org/x/net => example.test/sustaining-net v0.35.0-sec.4\n"
+    )
+    raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [
+                {
+                    "bom-ref": "f",
+                    "purl": "pkg:golang/example.test/sustaining-net@v0.35.0-sec.4",
+                }
+            ],
+            "dependencies": [],
+        }
+    ).encode()
+    exposure = service(engine, tool=FakeSbomTool(raw=raw))
+    exposure.ingest_dependencies(ref.id, tmp_path)
+    rows_ = {
+        (d.package.name, d.dependency.version, d.dependency.direct)
+        for d in exposure.dependencies(ref.id)
+    }
+    assert rows_ == {
+        ("golang.org/x/net", "v0.29.0", True),  # held at the declared pin, not dropped
+        ("example.test/sustaining-net", "v0.35.0-sec.4", False),
+    }
+
+
+def test_a_local_path_replace_leaves_the_scanned_sbom_unchanged(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """A replace to the checkout's own code (a monorepo's staging directories) builds the
+    declared module, so nothing is held: the scan's rows stand as the tool read them."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = Seed(uow).repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    (tmp_path / "go.mod").write_text(
+        "module github.com/example/widget\n\n"
+        "go 1.22\n\n"
+        "require (\n"
+        "\tgolang.org/x/net v0.29.0\n"
+        ")\n\n"
+        "replace golang.org/x/net => ./staging/x/net\n"
+    )
+    raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [
+                {"bom-ref": "s", "purl": "pkg:golang/github.com/example/staging/net@v0.1.0"}
+            ],
+            "dependencies": [],
+        }
+    ).encode()
+    exposure = service(engine, tool=FakeSbomTool(raw=raw))
+    exposure.ingest_dependencies(ref.id, tmp_path)
+    assert {(d.package.name, d.dependency.version) for d in exposure.dependencies(ref.id)} == {
+        ("github.com/example/staging/net", "v0.1.0")
+    }
+
+
+def test_a_go_work_replace_holds_the_declared_module_too(engine: Engine, tmp_path: Path) -> None:
+    """A workspace replace hides the declared pin exactly as a go.mod replace does (syft
+    scans go.work as well), so the declared module never reads absent."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = Seed(uow).repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    (tmp_path / "go.mod").write_text(
+        "module github.com/example/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.29.0\n"
+    )
+    (tmp_path / "go.work").write_text(
+        "go 1.22\n\nuse (\n\t.\n)\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [
+                {"bom-ref": "f", "purl": "pkg:golang/github.com/example/forked-net@v0.35.0-sec.4"}
+            ],
+            "dependencies": [],
+        }
+    ).encode()
+    exposure = service(engine, tool=FakeSbomTool(raw=raw))
+    exposure.ingest_dependencies(ref.id, tmp_path)
+    assert {(d.package.name, d.dependency.version) for d in exposure.dependencies(ref.id)} == {
+        ("golang.org/x/net", "v0.29.0"),
+        ("github.com/example/forked-net", "v0.35.0-sec.4"),
+    }
+
+
+def test_a_held_pin_matching_a_scanned_row_at_either_version_spelling_is_one_row(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """Go's v is optional and syft writes it either way: a held declared pin that is the
+    same release as a scanned row is one dependency, never two."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = Seed(uow).repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    (tmp_path / "go.mod").write_text(
+        "module github.com/example/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.29.0\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"bom-ref": "n", "purl": "pkg:golang/golang.org/x/net@0.29.0"}],
+            "dependencies": [],
+        }
+    ).encode()
+    exposure = service(engine, tool=FakeSbomTool(raw=raw))
+    exposure.ingest_dependencies(ref.id, tmp_path)
+    assert {(d.package.name, d.dependency.version) for d in exposure.dependencies(ref.id)} == {
+        ("golang.org/x/net", "0.29.0")
+    }
+
+
 @pytest.mark.parametrize(
     ("name", "fixed", "available"),
     [("lodash", "4.17.21", True), ("lodash", None, False), ("other-package", "4.17.21", None)],
@@ -665,3 +799,20 @@ def test_sweep_fix_availability_distinguishes_stated_absent_and_unknown_package_
     )
     assert row.fix_available is available
     assert row.packages == ("npm/lodash",)
+
+
+def test_two_forks_of_one_pin_keep_the_first_as_the_analysis_does() -> None:
+    from traust_core.v1.models.dependencies import SbomContents, SbomEntry, Version
+    from traust_core.v1.services.exposure import _hold_replaced
+
+    held = _hold_replaced(
+        SbomContents(entries=()),
+        [
+            ("golang.org/x/net", Version("v0.29.0"), "example.test/fork-a v0.29.1", True),
+            ("golang.org/x/net", Version("v0.29.0"), "example.test/fork-b v0.29.2", True),
+        ],
+    )
+    assert [(e.name, e.replaced_by) for e in held.entries] == [
+        ("golang.org/x/net", "example.test/fork-a")
+    ]
+    assert isinstance(held.entries[0], SbomEntry)

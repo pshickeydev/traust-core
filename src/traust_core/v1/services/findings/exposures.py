@@ -12,9 +12,12 @@ from uuid import UUID
 
 from traust_core.v1.errors import ConflictError
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
-from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
+from traust_core.v1.models.dependencies import (
+    Advisory,
+    Ecosystem,
+)
 from traust_core.v1.models.findings import ExposureKey, FindingCandidate
-from traust_core.v1.models.purl import stated_purl
+from traust_core.v1.models.purl import package_name, stated_purl
 
 if TYPE_CHECKING:
     from traust_core.v1.repositories.contract import TraustUnitOfWork

@@ -125,55 +125,25 @@ def mixed(engine: Engine, tmp_path: Path) -> ExposureService:
         }
     )
 
-    def keep(item: ImpactInput, *, day: int = 0, milliseconds: int = 0) -> None:
-        exposure.record(
-            ref.id,
-            item.document("1"),
-            provenance().model_copy(
-                update={
-                    "occurred_at": AT + timedelta(days=day, milliseconds=milliseconds),
-                }
-            ),
-        )
+    def run(items: list[ImpactInput], *, day: int) -> None:
+        """One whole-scope run: record_scope stamps every member with the preparation time."""
+        stamped = [
+            item.model_copy(update={"prepared_at": AT + timedelta(days=day)}) for item in items
+        ]
+        exposure.record_scope(ref.id, stamped, [item.document("1") for item in stamped])
 
-    for tick, item in enumerate((affected, go_two, npm, prepared[GO, "other", "1.0.5"])):
-        keep(item, milliseconds=tick)
-    keep(
-        go_one.model_copy(
-            update={
-                "evidence": go_one.evidence.model_copy(
-                    update={
-                        "govulncheck": ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED,
-                    }
-                )
-            }
-        ),
-        day=1,
-    )
-    keep(
-        npm.model_copy(
-            update={
-                "evidence": npm.evidence.model_copy(
-                    update={
-                        "manifest_scan": ImpactManifestScan.MODULE_NOT_IN_MANIFESTS,
-                    }
-                )
-            }
-        ),
-        day=2,
-    )
-    keep(
-        go_two.model_copy(
-            update={
-                "evidence": go_two.evidence.model_copy(
-                    update={
-                        "govulncheck": ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED,
-                    }
-                )
-            }
-        ),
-        day=3,
-    )
+    def judged(item: ImpactInput, **evidence: object) -> ImpactInput:
+        return item.model_copy(update={"evidence": item.evidence.model_copy(update=evidence)})
+
+    other = prepared[GO, "other", "1.0.5"]
+    go_safe = judged(go_one, govulncheck=ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED)
+    npm_absent = judged(npm, manifest_scan=ImpactManifestScan.MODULE_NOT_IN_MANIFESTS)
+    two_safe = judged(go_two, govulncheck=ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED)
+    # each day re-runs the whole scope with every member's latest verdict
+    run([affected, go_two, npm, other], day=0)
+    run([go_safe, go_two, npm, other], day=1)
+    run([go_safe, go_two, npm_absent, other], day=2)
+    run([go_safe, two_safe, npm_absent, other], day=3)
     scan(
         exposure,
         ref.id,
@@ -183,8 +153,7 @@ def mixed(engine: Engine, tmp_path: Path) -> ExposureService:
     corrected = {item.package.name: item for item in exposure.prepare(known.advisory_id, ref.id)}
     assert set(corrected) == {"lib", "other"}
     assert corrected["lib"].preparation_scope != scope
-    keep(corrected["other"], day=4)
-    keep(corrected["lib"], day=5)
+    run([corrected["other"], corrected["lib"]], day=5)
     return exposure
 
 
@@ -200,7 +169,7 @@ def mixed(engine: Engine, tmp_path: Path) -> ExposureService:
         (3, 0, {"not_observed": 1}),
         (4, 0, {"not_observed": 1}),
         (5, -1, {"not_observed": 1}),
-        (5, 0, {"version_not_in_range": 1}),
+        (5, 0, {"version_not_in_range": 1}),  # exact verdicts: proven safe stays its own
     ],
 )
 def test_complete_snapshot_replaces_obsolete_versions_only_at_its_completion_boundary(
@@ -254,11 +223,11 @@ def test_timeline_preserves_history_while_complete_corrected_inventory_clears_ol
     points = mixed.timeline(ExposureFilter(), TimeBucket.DAY)
     assert [(row.commits, row.exposed, row.affected, row.analysed) for row in points] == [
         (1, 1, 1, 4),
-        (1, 1, 0, 1),
-        (1, 1, 0, 1),
-        (1, 0, 0, 1),
-        (1, 0, 0, 1),
-        (1, 0, 0, 1),
+        (1, 1, 0, 4),
+        (1, 1, 0, 4),
+        (1, 1, 0, 4),
+        (1, 1, 0, 0),
+        (1, 0, 0, 2),
     ]
     assert [dict(row.by_classification) for row in points] == [
         {"affected": 1},
@@ -272,6 +241,7 @@ def test_timeline_preserves_history_while_complete_corrected_inventory_clears_ol
         ExposureFilter(as_of=AT + timedelta(days=5, microseconds=-1)),
         TimeBucket.DAY,
     )
+    # just before day 5's run completes, the standing verdict is day 4's not_observed
     assert dict(bounded[-1].by_classification) == {"not_observed": 1}
     assert bounded[-1].analysed == 0
     npm = mixed.timeline(ExposureFilter(ecosystem=NPM), TimeBucket.DAY)
@@ -308,28 +278,30 @@ def test_ecosystem_filter_cannot_resurrect_affected_members_removed_by_a_complet
     scan(exposure, ref.id, inventory("pkg:golang/lib@1.0.0", *npm_inventory), tmp_path / "a")
     known = exposure.find_advisory(GHSA)
     assert known is not None and known.advisory_id is not None
-    for item in exposure.prepare(known.advisory_id, ref.id):
-        if item.package.ecosystem == GO:
-            item = item.model_copy(
-                update={
-                    "evidence": item.evidence.model_copy(
-                        update={
-                            "govulncheck": ImpactGovulncheck.SYMBOL_REACHABLE,
-                            "govulncheck_trace": ("app.main", "lib.Decode"),
-                        }
-                    )
-                }
-            )
-        exposure.record(ref.id, item.document("1"), provenance())
+    first = [
+        item.model_copy(
+            update={
+                "evidence": item.evidence.model_copy(
+                    update={
+                        "govulncheck": ImpactGovulncheck.SYMBOL_REACHABLE,
+                        "govulncheck_trace": ("app.main", "lib.Decode"),
+                    }
+                )
+            }
+        )
+        if item.package.ecosystem == GO
+        else item
+        for item in exposure.prepare(known.advisory_id, ref.id)
+    ]
+    first = [item.model_copy(update={"prepared_at": AT}) for item in first]
+    exposure.record_scope(ref.id, first, [item.document("1") for item in first])
     scan(exposure, ref.id, inventory(*npm_inventory), tmp_path / "b")
     corrected = exposure.prepare(known.advisory_id, ref.id)
     assert len(corrected) == 2 and all(item.package.ecosystem == NPM for item in corrected)
-    for day, item in enumerate(corrected, start=1):
-        exposure.record(
-            ref.id,
-            item.document("1"),
-            provenance().model_copy(update={"occurred_at": AT + timedelta(days=day)}),
-        )
+    corrected = [
+        item.model_copy(update={"prepared_at": AT + timedelta(days=2)}) for item in corrected
+    ]
+    exposure.record_scope(ref.id, corrected, [item.document("1") for item in corrected])
     before_completion = AT + timedelta(days=2, microseconds=-1)
     for as_of in (AT + timedelta(days=1), before_completion):
         [prior] = exposure.summary(
@@ -400,9 +372,13 @@ def test_a_late_result_of_an_older_run_never_restores_what_a_newer_run_dropped(
     [ref_id] = {row.repository_ref_id for row in before.repos}
     old = mixed.impacts(ImpactFilter(), PageRequest(limit=100)).items[-1]  # the first run's
     [stale] = [row for row in mixed._recorded(ImpactFilter()) if row.analysis == old]
-    mixed.record(
-        ref_id, stale.doc, provenance().model_copy(update={"occurred_at": AT + timedelta(days=9)})
-    )
+    # one member of a larger scope can't land alone: one run, one stamp
+    with pytest.raises(ValidationError, match="record_scope records them together"):
+        mixed.record(
+            ref_id,
+            stale.doc,
+            provenance().model_copy(update={"occurred_at": AT + timedelta(days=9)}),
+        )
     after = mixed.export_impacts(GHSA)
     assert {(r.module, r.version) for r in after.repos} == {
         (r.module, r.version) for r in before.repos

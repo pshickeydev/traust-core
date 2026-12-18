@@ -4,6 +4,7 @@ version tests of tests/test_run_impact_analysis.py (traust-engine main)."""
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from itertools import pairwise
 from uuid import uuid4
 
@@ -14,12 +15,16 @@ from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import cvss_base_score
 from traust_core.v1.models.dependencies import (
+    AdvisoryFacts,
     AdvisoryIdentifier,
     AdvisoryRecord,
     AffectedDependency,
     AffectedPackage,
     AffectedSpan,
     Dependency,
+    ExposureRollup,
+    ExposureSort,
+    ExposureWindow,
     ImpactEvidence,
     ImpactInput,
     Version,
@@ -31,6 +36,7 @@ from traust_core.v1.models.findings import (
     DependencyGap,
     FindingContext,
     FindingDependency,
+    SortDirection,
     SubjectRef,
 )
 from traust_core.v1.models.vocabulary import (
@@ -87,6 +93,26 @@ def test_version_key_normalises_per_ecosystem(version: str, ecosystem: Ecosystem
 @pytest.mark.parametrize("ecosystem", [GO, NPM, MAVEN, PYPI, Ecosystem.RUBY, Ecosystem.CARGO])
 @pytest.mark.parametrize("version", ["latest", "", "  "])
 def test_unorderable_versions_have_no_key(version: str, ecosystem: Ecosystem) -> None:
+    assert version_key(version, ecosystem) is None
+
+
+@pytest.mark.parametrize("ecosystem", [GO, NPM, PYPI, Ecosystem.RUBY])
+def test_a_release_component_past_the_int_digit_limit_is_unorderable(
+    ecosystem: Ecosystem,
+) -> None:
+    # int() refuses >4300-digit strings: such a version reads unorderable, never a crash
+    # that would loop the order it was ordered for
+    assert version_key("v1." + "0" * 5000 + ".0", ecosystem) is None
+
+
+@pytest.mark.parametrize(
+    ("version", "ecosystem"),
+    [("1.2.3-rc." + "9" * 5000, GO), ("1.2.3rc" + "9" * 5000, PYPI)],
+)
+def test_a_prerelease_segment_past_the_int_digit_limit_is_unorderable(
+    version: str, ecosystem: Ecosystem
+) -> None:
+    # the stage segment's int() refuses >4300-digit strings just as the release's does
     assert version_key(version, ecosystem) is None
 
 
@@ -314,6 +340,27 @@ C = ImpactClassification
 )
 def test_the_classification_rubric(evidence: dict[str, object], expected: ImpactClassification):
     assert ImpactEvidence.model_validate(evidence).classification() == expected
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"l1_depends_on": False},
+        {"l1_version_in_range": False},
+        {"manifest_scan": M.MODULE_PINNED_OUT_OF_RANGE},
+    ],
+)
+def test_a_fork_is_never_eliminated(evidence: dict[str, object]) -> None:
+    """A replace onto another module ships the copy: the upstream's version and graph can't
+    clear it, so a verdict that would reads inconclusive (files probable)."""
+    assert ImpactEvidence.model_validate(evidence).classification() != C.INCONCLUSIVE
+    forked = {**evidence, "replaced_by": "example.test/forked v1.0.1"}
+    assert ImpactEvidence.model_validate(forked).classification() == C.INCONCLUSIVE
+
+
+def test_a_reachable_fork_is_affected() -> None:
+    forked = {"replaced_by": "example.test/forked v1.0.1", "govulncheck": G.SYMBOL_REACHABLE}
+    assert ImpactEvidence.model_validate(forked).classification() == C.AFFECTED
 
 
 @pytest.mark.parametrize(
@@ -617,3 +664,95 @@ def test_the_gap_vocabulary_lives_beside_the_verdict_and_keeps_its_findings_path
     from traust_core.v1.models import findings, vocabulary
 
     assert findings.DependencyGap is vocabulary.DependencyGap
+
+
+def _rollup(
+    key: str, commits: int, affected: int, *aliases: str, cvss: str | None = None
+) -> ExposureRollup:
+    return ExposureRollup(
+        key=key,
+        names=(key, *aliases),
+        commits=commits,
+        exposed=affected,
+        affected=affected,
+        by_classification={ImpactClassification.INCONCLUSIVE: commits - affected},
+        cvss_score=Decimal(cvss) if cvss else None,
+    )
+
+
+_SUMMARY = (
+    _rollup("CVE-2026-0003", 9, 1, "GHSA-cccc-cccc-cccc", cvss="5.3"),
+    _rollup("CVE-2026-0001", 5, 5, "GO-2026-0001", cvss="9.8"),
+    _rollup("GHSA-bbbb-bbbb-bbbb", 5, 0),
+)
+
+
+@pytest.mark.parametrize(
+    ("window", "keys", "total"),
+    [
+        (ExposureWindow(), ["CVE-2026-0003", "CVE-2026-0001", "GHSA-bbbb-bbbb-bbbb"], 3),
+        (ExposureWindow(q="go-2026"), ["CVE-2026-0001"], 1),
+        (ExposureWindow(q=" ghsa-CCCC "), ["CVE-2026-0003"], 1),
+        (
+            ExposureWindow(sort=ExposureSort.AFFECTED),
+            ["CVE-2026-0001", "CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (
+            ExposureWindow(sort=ExposureSort.KEY, direction=SortDirection.ASC),
+            ["CVE-2026-0001", "CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (ExposureWindow(limit=1, offset=1), ["CVE-2026-0001"], 3),
+        (
+            ExposureWindow(sort=ExposureSort.CVSS),
+            ["CVE-2026-0001", "CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (
+            ExposureWindow(sort=ExposureSort.CVSS, direction=SortDirection.ASC),
+            ["CVE-2026-0003", "CVE-2026-0001", "GHSA-bbbb-bbbb-bbbb"],
+            3,
+        ),
+        (
+            ExposureWindow(sort=ExposureSort.INCONCLUSIVE),
+            ["CVE-2026-0003", "GHSA-bbbb-bbbb-bbbb", "CVE-2026-0001"],
+            3,
+        ),
+        (ExposureWindow(offset=5), [], 3),
+    ],
+)
+def test_a_summary_window_searches_every_name_sorts_and_pages(
+    window: ExposureWindow, keys: list[str], total: int
+) -> None:
+    page = window.page(_SUMMARY)
+    assert [r.key for r in page.items] == keys
+    assert page.total == total
+
+
+def test_advisory_facts_say_how_bad_it_is_and_where_it_is_fixed() -> None:
+    record = AdvisoryRecord(
+        identifier=AdvisoryIdentifier("GHSA-xxxx-xxxx-xxxx"),
+        source="s",
+        summary="request smuggling",
+        declared_severity="HIGH",
+        cvss_vectors=("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",),
+        affected=(
+            AffectedPackage(
+                ecosystem=GO,
+                name="golang.org/x/net",
+                spans=(span("0", "0.33.0"), span("0.34.0", "0.35.0"), span("0.36.0", "0.33.0")),
+            ),
+            AffectedPackage(ecosystem=GO, name="golang.org/x/crypto", spans=(span("0", None),)),
+        ),
+    )
+    facts = AdvisoryFacts.of(record, None, None)
+    assert facts.summary == "request smuggling"
+    # no stored authority score: the record's own vectors never stand in for one
+    assert facts.cvss is None
+    assert facts.declared_severity == record.severity
+    assert [(f.name, f.fixed) for f in facts.fixes] == [
+        ("golang.org/x/net", ("0.33.0", "0.35.0")),
+        ("golang.org/x/crypto", ()),
+    ]
+    assert facts.exploit is None
