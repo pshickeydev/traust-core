@@ -23,6 +23,7 @@ from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
+from traust_core.v1.services.findings.review import CountersignTerms
 from traust_core.v1.services.lint import Lint
 
 ALICE = Principal(
@@ -62,7 +63,9 @@ class _EmptyStore:
 
 
 class _NoSignoff:
-    def needs_signoff(self, decision: Decision) -> None:
+    reads_products = False
+
+    def needs_signoff(self, decision: Decision, terms: CountersignTerms) -> None:
         return None
 
 

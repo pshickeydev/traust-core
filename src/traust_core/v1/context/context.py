@@ -1192,7 +1192,7 @@ class Context:
         )
         validation_records = ValidationRecords(uow, self.object_store, findings=FindingRecords(uow))
         precedents = FindingPrecedents(uow, validation=validation_records)
-        review = ReviewPolicy(self.config.valve_salt())
+        review = ReviewPolicy(self.config.valve_salt(), self.config.review.countersign)
         triage_lint = Lint({TriageArtifact: [VerdictCitations()]})
         decisions = FindingDecisions(
             uow,
@@ -1211,6 +1211,7 @@ class Context:
             cvss=cvss,
             intake=intake,
             advisories=StoredAdvisories(uow),
+            products=Inventory(uow, hosts),
         )
         views = FindingViewQuery(rating, self.object_store, cvss)
         findings = FindingService(
