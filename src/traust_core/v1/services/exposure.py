@@ -306,14 +306,20 @@ _TITLE_STOP = frozenset(
 )
 SBOM_ARTIFACT_KIND = "sbom"
 _MANIFEST_PROBE = "traust-manifest-coverage"
-_MANIFEST_PROBE_VERSION = "4"
+_MANIFEST_PROBE_VERSION = "5"
 # What an older probe's coverage can't speak for: the rules it lacked. Version 2 predates the
 # setup.py / setup.cfg rules, so its PyPI word is unknown (never clean); a pre-probe tool scan
 # also predates the containerfile rule. A rescan by the current probe restores them.
-# what each older probe never checked: "3" predates the Go rule, "2" the PyPI rules too
+# what each older probe never checked: "4" predates the Go replace link (contracts 0015: its
+# rows hold no replacement_package_id, which there means unknown, not "not replaced"), "3" the
+# Go rule, "2" the PyPI rules too. Their Go answers resting on an absence or a version read
+# coverage_unknown until the current probe rescans them, never safe.
+# TODO: version-aware reads buy little (the next rescan closes the gap) and grow with every
+# rule; prefer a version-free read, using the probe version only to trigger rescans.
 _PROBE_UNCOVERED: dict[str, frozenset[Ecosystem]] = {
     "2": frozenset({Ecosystem.PYPI, Ecosystem.GO}),
     "3": frozenset({Ecosystem.GO}),
+    "4": frozenset({Ecosystem.GO}),
 }
 _LEGACY_UNCOVERED = frozenset({Ecosystem.DOCKER, Ecosystem.PYPI, Ecosystem.GO})
 IMPACT_ASSESSOR = "impact-analysis"
@@ -950,6 +956,8 @@ class ExposureService:
             for path, why in paths.items()
         )
         identity = scan.assessor, scan.assessor_version
+        # TODO: this read branches on which probe version wrote the scan (see _PROBE_UNCOVERED);
+        # a rescan settles it anyway, so the branching adds complexity for little.
         if identity == (_MANIFEST_PROBE, _MANIFEST_PROBE_VERSION):
             return ManifestScanCoverage(gaps, True)
         if scan.assessor == _MANIFEST_PROBE and scan.assessor_version in _PROBE_UNCOVERED:

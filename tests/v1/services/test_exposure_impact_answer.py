@@ -1750,16 +1750,17 @@ def test_a_clean_reachability_verdict_records_completed_and_judges_the_row(
 
 
 def scanned_before_the_go_rule(
-    engine: Engine, service: ExposureService, head: UUID, sbom_id: UUID
+    engine: Engine, service: ExposureService, head: UUID, sbom_id: UUID, probe: str = "3"
 ) -> RepositoryRef:
-    """The head's manifest scan as probe 3 recorded it, before the Go coverage rule: due again."""
+    """The head's manifest scan as an older probe recorded it (3: before the Go coverage rule;
+    4: before the Go replace link): due again."""
     with SqlTraustUnitOfWork(engine) as uow:
         ref = uow.repository_refs.get(head)
         old = Seed(uow).assessment(
             ref,
             kind=AssessmentKind.MANIFEST_SBOM,
             assessor="traust-manifest-coverage",
-            assessor_version="3",
+            assessor_version=probe,
         )
         document = ManifestCoverageArtifact.from_document(
             {
@@ -1791,6 +1792,37 @@ def test_a_scan_from_before_the_go_rule_is_due_and_its_gap_is_a_scan(
     assert (row.state, row.gap) == (ImpactState.COVERAGE_UNKNOWN, ImpactGap.SCAN)
     assert service.manifest_scan_due([ref]) == {head}
     assert answer.fixable == 1
+
+
+def test_a_scan_from_before_the_replace_link_never_clears_a_go_pin(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """Rows a probe-4 scan recorded predate contracts 0015: their empty replacement link means
+    unknown, not "not replaced". A Go pin past the upstream's fix there may be a fork, so the
+    answer reads coverage_unknown (a scan closes it), never version_not_in_range, and the
+    head is due for the current probe's rescan."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:golang/golang.org/x/net@v0.31.0"}]}
+    ).encode()
+    service = exposure(engine, tool, objects, X_NET)
+    root = go_checkout(
+        tmp_path / "a",
+        "module example.test/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.31.0\n",
+    )
+    service.ingest_dependencies(head, root)
+    [group] = service.impact(X_NET.identifier).repositories
+    assert group.branches[0].state is ImpactState.VERSION_NOT_IN_RANGE  # the current probe's word
+    with SqlTraustUnitOfWork(engine) as uow:
+        sbom_id = uow.repository_refs.get(head).manifest_sbom_id
+    assert sbom_id is not None
+    ref = scanned_before_the_go_rule(engine, service, head, sbom_id, probe="4")
+    [group] = service.impact(X_NET.identifier).repositories
+    [row] = group.branches
+    assert (row.state, row.gap) == (ImpactState.COVERAGE_UNKNOWN, ImpactGap.SCAN)
+    assert service.manifest_scan_due([ref]) == {head}
 
 
 def test_an_sbom_given_as_a_document_is_never_due_and_no_order_closes_it(
