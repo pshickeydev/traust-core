@@ -609,3 +609,13 @@ def test_a_keep_of_no_identifiers_or_from_an_unregistered_source_is_refused(worl
         world.svc.keep_documents("cve-list", [])
     with pytest.raises(NotFoundError, match="feed source nvd: not registered"):
         world.svc.keep_documents("nvd", [A])
+
+
+def test_a_keep_never_logs_a_token_the_sources_refusal_repeats(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    token = "ghp_" + "a1B2" * 9  # a GitHub token's shape, pasted where an id belongs
+    [failure] = world.svc.keep_documents("cve-list", [token]).failed
+    assert token not in caplog.text and token not in failure.error

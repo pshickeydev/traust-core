@@ -4261,7 +4261,7 @@ class ExposureService:
                 try:
                     fetched[identifier] = self._fetch_document(source, provider, identifier)
                 except (ServiceError, ValidationError) as e:
-                    errors[identifier] = _redacted(str(e))
+                    errors[identifier] = _log_safe(str(e))
                     shown = _log_safe(identifier)
                     log.warning("%s: %s not kept: %s", source, shown, errors[identifier])
             # bytes the store lost, fetched again unchanged, keep their first fetch time
@@ -4368,13 +4368,19 @@ class ExposureService:
         insert, which serializes writers of the kind, so concurrent refreshes see each other.
         Says whether it recorded them, a retry found them recorded, or a newer order holds.
         `onto`: merged bytes, recorded only while that snapshot is latest and stamped just after."""
+        if onto is not None and not self._still_latest(feed, onto):
+            return SnapshotOutcome.MOVED  # stores nothing for a merge already outdated
+        # stored before the transaction (never under the feed lock), so a retry repairs them
+        ref = self._objects.put(key, raw)
         with self._uow as uow:
             artifact = record_artifact(
-                uow, Artifact(digest=sha256_hex(raw), kind=FEED_ARTIFACT_KIND, uri=str(key))
+                uow, Artifact(digest=ref.sha256, kind=FEED_ARTIFACT_KIND, uri=str(ref.key))
             )
             assert artifact.id is not None
             latest = uow.feed_snapshots.latest(feed)
             if onto is not None and (latest is None or latest.id != onto.snapshot_id):
+                # NEED(artifacts: orphaned object GC): a refresh that landed since the check
+                # above leaves this merge's bytes unreferenced
                 return SnapshotOutcome.MOVED  # rolled back: the caller merges onto the new one
             if run_order_id is not None and latest is not None:
                 if latest.run_order_id == run_order_id and latest.artifact_id == artifact.id:
@@ -4384,8 +4390,6 @@ class ExposureService:
                 ):
                     # a late retry of an order a newer one has superseded
                     return SnapshotOutcome.SUPERSEDED
-            # stored only once the snapshot naming them will be recorded: a refused one leaves none
-            self._objects.put(key, raw)
             now = self._clock.now()
             if onto is not None and latest is not None:
                 now = latest.retrieved_at
@@ -4399,6 +4403,11 @@ class ExposureService:
             )
             uow.commit()
         return SnapshotOutcome.RECORDED
+
+    def _still_latest(self, feed: str, onto: _Onto) -> bool:
+        with self._uow as uow:
+            latest = uow.feed_snapshots.latest(feed)
+        return latest is not None and latest.id == onto.snapshot_id
 
     def _required_payload(self, feed: FeedName) -> bytes:
         payload = self.feed_payload(feed)

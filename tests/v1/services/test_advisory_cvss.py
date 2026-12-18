@@ -641,3 +641,24 @@ def test_the_daily_build_still_scores_every_linked_advisory_after_a_pre_scan_kee
             ids[0]: [Decimal("9.8")],
             ids[1]: [Decimal("7.5")],
         }, rebuild
+
+
+def test_a_retry_of_the_build_that_kept_the_same_scores_restores_its_lost_bytes(
+    world: World,
+) -> None:
+    canonical = advisory(world.engine, LOG4SHELL_GHSA, LOG4SHELL)
+    finding(world.engine, canonical.id)
+    world.serve_log4shell()
+    world.service().refresh_advisory_documents()
+    with SqlTraustUnitOfWork(world.engine) as uow:
+        order = Seed(uow).run_order(asset="feeds_cache", lane=None)
+        uow.commit()
+    world.service().refresh_advisory_cvss(order.id)
+    builds = world.builds()
+    with SqlTraustUnitOfWork(world.engine) as uow:
+        uri = uow.artifacts.get(builds[-1]).uri
+    world.objects._blobs.pop(ObjectKey.parse(uri))
+    world.service().refresh_advisory_cvss(order.id)  # the same scores: no new build
+    assert world.builds() == builds
+    assert canonical.id is not None
+    assert world.service().advisory_cvss([canonical.id]).scores[canonical.id]  # reads again
