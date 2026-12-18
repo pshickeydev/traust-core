@@ -115,7 +115,7 @@ def test_a_real_run_finds_the_advisorys_symbol_called_by_alias(tmp_path: Path) -
     runner = Runner(SAMPLE)
     found = govulncheck(runner).run(AnalysisRequest(query(), tmp_path), ())
     # only the package whose import chain reaches the module is scanned — not ./...
-    assert runner.argv == ["govulncheck", "-json", "-C", str(tmp_path), "example.test/sample"]
+    assert runner.argv == ["govulncheck", "-json", "-C", str(tmp_path), "--", "example.test/sample"]
     assert found.evidence.govulncheck == "symbol_reachable"
     assert found.evidence.govulncheck_trace is not None
     assert found.evidence.govulncheck_trace[0] == "example.test/sample.main"
@@ -140,7 +140,7 @@ def test_a_standard_library_advisory_scans_everything(tmp_path: Path) -> None:
     # stdlib is linked into every package: there is no smaller scope to scan
     assert runner.argvs == [
         ["go", "env", "GOOS", "GOARCH", "GOFLAGS", "CGO_ENABLED", "GOWORK"],
-        ["govulncheck", "-json", "-C", str(tmp_path), "./..."],
+        ["govulncheck", "-json", "-C", str(tmp_path), "--", "./..."],
     ]
     assert found.govulncheck is not None
 

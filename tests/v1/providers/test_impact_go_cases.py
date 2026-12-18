@@ -35,6 +35,8 @@ from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.impact import (
     GO_GRAPH,
     GovulncheckAnalyzer,
+    _build_guard,
+    _Toolchain,
     _unscanned_note,
     shown_note,
     source_files,
@@ -209,7 +211,8 @@ def test_a_scan_runs_only_over_the_packages_that_reach_the_module(tmp_path: Path
     found = analyzer(runner).run(AnalysisRequest(query(), tmp_path), ())
     assert found.evidence.govulncheck == ImpactGovulncheck.SYMBOL_REACHABLE
     assert found.evidence.classification(Ecosystem.GO) is ImpactClassification.AFFECTED
-    assert runner.argv == ["govulncheck", "-json", "-C", str(tmp_path), "example.test/imported"]
+    imported = "example.test/imported"
+    assert runner.argv == ["govulncheck", "-json", "-C", str(tmp_path), "--", imported]
     assert tuple(GO_GRAPH) in runner.argvs
 
 
@@ -415,7 +418,8 @@ def test_files_excluded_by_build_tags_are_a_note_never_a_verdict(tmp_path: Path)
     )
     found = analysis(query(), recorded("imported-only"), tmp_path)
     assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
-    assert found.needs_manual_trace is True
+    # excluded code is the note's to say: needs_manual_trace means hidden call edges only
+    assert found.needs_manual_trace is None
     notes = found.notes or ""
     # the note names what the build left out; the build-config note names the build
     assert "not analyzed for calls" in notes and "guarded by acmetag" in notes
@@ -1103,3 +1107,39 @@ def test_source_files_never_follow_a_link_out_of_the_checkout(tmp_path: Path) ->
     (checkout / "linked.go").symlink_to(outside / "secret.go")
     (checkout / "linked-dir").symlink_to(outside, target_is_directory=True)
     assert [p.name for p in source_files(checkout, (".go",))] == ["main.go"]
+
+
+LINUX = _Toolchain(goos="linux", goarch="amd64", goflags="", cgo=True, gowork="")
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "guard"),
+    [
+        # the operand after && / || is read, not skipped
+        ("a.go", "//go:build linux && amd64\n\npackage p\n", None),
+        ("b.go", "//go:build !windows && !plan9\n\npackage p\n", None),
+        ("c.go", "//go:build windows || linux\n\npackage p\n", None),
+        ("d.go", "//go:build linux && arm64\n\npackage p\n", "linux && arm64"),
+        # Go reads constraints only before the package clause
+        ("e.go", "package p\n\nconst tmpl = `\n//go:build ignore\n`\n", None),
+        # only the last one or two name elements restrict a file
+        ("conn_windows_helper.go", "package p\n", None),
+        ("x_windows_amd64.go", "package p\n", "windows"),
+        ("x_linux_arm64_test.go", "package p\n", "arm64"),
+        ("x_plan9.go", "package p\n", "plan9"),
+    ],
+)
+def test_a_build_guard_reads_as_the_go_tool_does(
+    tmp_path: Path, name: str, text: str, guard: str | None
+) -> None:
+    path = tmp_path / name
+    path.write_text(text)
+    assert _build_guard(path, LINUX) == guard
+
+
+def test_a_build_guard_reads_only_a_capped_header(tmp_path: Path) -> None:
+    """A giant generated file is never read whole: the header stops at the package clause
+    and at a byte cap."""
+    path = tmp_path / "gen.go"
+    path.write_text("package p\n\nvar blob = `" + "x" * (1 << 21) + "`\n//go:build ignore\n")
+    assert _build_guard(path, LINUX) is None

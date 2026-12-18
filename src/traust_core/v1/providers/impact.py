@@ -232,8 +232,9 @@ def _go_build_satisfied(
 def _and_expression(tokens: list[str], at: int, toolchain: _Toolchain) -> tuple[bool | None, int]:
     value, at = _go_build_satisfied(tokens, at, toolchain)
     while at + 1 < len(tokens) and tokens[at] == "&&":
-        right, end = _go_build_satisfied(tokens, at + 2, toolchain)
-        value, at = _both(value, right), end if end else at + 2
+        # the operand starts right after the operator
+        right, at = _go_build_satisfied(tokens, at + 1, toolchain)
+        value = _both(value, right)
         if value is None:
             break
     return value, at
@@ -242,8 +243,8 @@ def _and_expression(tokens: list[str], at: int, toolchain: _Toolchain) -> tuple[
 def _or_expression(tokens: list[str], at: int, toolchain: _Toolchain) -> tuple[bool | None, int]:
     value, at = _and_expression(tokens, at, toolchain)
     while at + 1 < len(tokens) and tokens[at] == "||":
-        right, end = _and_expression(tokens, at + 2, toolchain)
-        value, at = _either(value, right), end if end else at + 2
+        right, at = _and_expression(tokens, at + 1, toolchain)
+        value = _either(value, right)
         if value is None:
             break
     return value, at
@@ -290,23 +291,46 @@ def _constraint_satisfied(kind: str, text: str, toolchain: _Toolchain) -> bool |
     return value if end == len(tokens) else None
 
 
+# Go reads build constraints only in a file's header, before its package clause; a header
+# past this many bytes is read no further (a giant generated file never fills memory).
+_HEADER_BYTES = 64 << 10
+
+
+def _go_header(path: Path) -> str:
+    """A Go file's header: its text before the package clause, at most _HEADER_BYTES."""
+    with path.open("rb") as handle:
+        text = handle.read(_HEADER_BYTES).decode("utf-8", errors="replace").lstrip("\ufeff")
+    found = _PACKAGE_CLAUSE.search(text)
+    return text[: found.start()] if found else text
+
+
+def _filename_guard(stem: str, toolchain: _Toolchain) -> str | None:
+    """The OS/arch a file name restricts it to, as the go tool reads it: after dropping
+    `_test`, only the last element (a GOOS or a GOARCH) or the last two (GOOS then GOARCH)."""
+    parts = stem.removesuffix("_test").split("_")[1:]
+    if len(parts) >= 2 and parts[-2] in _GOOS_TAGS and parts[-1] in _GOARCH_TAGS:
+        if parts[-2] != toolchain.goos:
+            return parts[-2]
+        return parts[-1] if parts[-1] != toolchain.goarch else None
+    if parts and parts[-1] in _GOOS_TAGS:
+        return parts[-1] if parts[-1] != toolchain.goos else None
+    if parts and parts[-1] in _GOARCH_TAGS:
+        return parts[-1] if parts[-1] != toolchain.goarch else None
+    return None
+
+
 def _build_guard(path: Path, toolchain: _Toolchain) -> str | None:
     """What kept this file out of the scan: a build constraint the configuration does not
     satisfy (named as written), or an OS/arch filename suffix the target does not match.
     Both mean the file was never analyzed, so its silence proves nothing."""
-    constraints = _BUILD_CONSTRAINT.findall(path.read_text(encoding="utf-8", errors="replace"))
+    constraints = _BUILD_CONSTRAINT.findall(_go_header(path))
     if any(kind.strip() == "go:build" for kind, _ in constraints):
         # a go:build line supersedes any +build lines, as the toolchain reads them
         constraints = [pair for pair in constraints if pair[0].strip() == "go:build"]
     for kind, text in constraints:
         if _constraint_satisfied(kind, text, toolchain) is not True:
             return " ".join(text.split())
-    for token in path.stem.split("_")[1:]:
-        if token in _GOOS_TAGS and token != toolchain.goos:
-            return token
-        if token in _GOARCH_TAGS and token != toolchain.goarch:
-            return token
-    return None
+    return _filename_guard(path.stem, toolchain)
 
 
 # A record's audit clauses start so; `shown_note` keeps them off the page.
@@ -328,7 +352,8 @@ def _unpacked_directories(root: Path) -> tuple[str, ...]:
         parts = path.relative_to(root).parts
         for index, part in enumerate(parts[:-1]):
             if part.startswith((".", "_")):
-                text = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+                with path.open("rb") as handle:
+                    text = handle.read(_HEADER_BYTES).decode("utf-8", errors="replace")
                 if _PACKAGE_CLAUSE.search(text):
                     skipped.add(str(Path(*parts[: index + 1])) + "/")
                 break
@@ -693,7 +718,7 @@ class GovulncheckAnalyzer:
         found = ImpactEvidence(l1_version_in_range=in_range, notes=note)
         return StepResult(evidence=found, level=found.observed_level(), decided=True, note=note)
 
-    def _go_env(self) -> _Toolchain:
+    def _go_env(self, workspace: Path) -> _Toolchain:
         """What the toolchain builds with here, from the toolchain itself; unknown where it
         cannot be asked (missing or not allowed in this runner) — an unknown target can
         prove nothing was scanned."""
@@ -701,6 +726,7 @@ class GovulncheckAnalyzer:
         try:
             run = self._process.run(
                 ["go", "env", "GOOS", "GOARCH", "GOFLAGS", "CGO_ENABLED", "GOWORK"],
+                cwd=workspace,
                 check=False,
             )
         except (ServiceError, ValidationError):
@@ -769,7 +795,7 @@ class GovulncheckAnalyzer:
 
     def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
         workspace, query = request.checkout, request.query
-        env = self._go_env()
+        env = self._go_env(workspace)
         scope, gap = self._scope(workspace, query.package.name)
         if gap:
             # the scope is unknown, so the scan was not run: its silence would be unattributable
@@ -782,7 +808,10 @@ class GovulncheckAnalyzer:
             build_config = _no_scan_note(workspace, request, env, query.package.name)
             return self._conclude(workspace, env, query, request, [], reach, (), build_config)
         try:
-            run = self._process.run([self.name, "-json", "-C", str(workspace), *scope], check=False)
+            # package paths are operands, never flags: `--` ends option parsing first
+            run = self._process.run(
+                [self.name, "-json", "-C", str(workspace), "--", *scope], check=False
+            )
         except ProcessMemoryCap as e:
             # a run the cap killed read nothing: a note naming the cap, never a clean absence
             return _unobserved(str(e))
@@ -895,7 +924,7 @@ class GovulncheckAnalyzer:
         evidence = ImpactEvidence(
             govulncheck=reach,
             govulncheck_trace=trace or None,
-            needs_manual_trace=(hidden or unanalyzed is not None) or None,
+            needs_manual_trace=hidden or None,
             notes=notes or None,
         )
         return StepResult(

@@ -644,6 +644,16 @@ def test_a_replace_naming_a_version_replaces_only_that_version(tmp_path: Path) -
     ]
 
 
+def test_a_replace_onto_the_same_module_only_moves_its_version(tmp_path: Path) -> None:
+    """`replace m => m v2` builds the same module at another version: no other code, so no
+    fork and nothing held for a scan of other code."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\nrequire golang.org/x/net v0.29.0\n\n"
+        "replace golang.org/x/net => golang.org/x/net v0.38.0\n"
+    )
+    assert go_replaced_pins(tmp_path) == []
+
+
 def test_go_replaced_pins_hold_a_go_work_replace_too(tmp_path: Path) -> None:
     """A workspace's go.work replaces with the same directive grammar, and its replace wins
     over a module's own: the declared pin holds like a go.mod's."""

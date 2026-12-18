@@ -559,6 +559,10 @@ def _go_replace_targets(text: str) -> GoReplaces:
                 continue
             if _local_replace_target(right[0]):
                 out[(module, version)] = None
+            elif right[0] == module:
+                # a replace onto the same module only moves its version: no other code builds,
+                # so it is neither a fork nor a scan of other code
+                continue
             elif (target := _go_replacement(right)) is not None:
                 out[(module, version)] = target
     return out
