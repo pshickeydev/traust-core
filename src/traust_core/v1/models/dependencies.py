@@ -197,6 +197,7 @@ _EVR_PART = re.compile(r"[A-Za-z0-9._+~^]+")
 _RPM_SKIPPED = re.compile(r"^[^A-Za-z0-9~^]+")
 _RPM_DIGITS = re.compile(r"[0-9]+")
 _RPM_LETTERS = re.compile(r"[A-Za-z]+")
+_PEP440_LOCAL = re.compile(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*")
 # ecosystems `version_key` orders whole (SemVer, PEP 440); the others by leading numbers only
 _FULLY_ORDERED = _SEMVER_ECOSYSTEMS | {Ecosystem.PYPI}
 
@@ -306,21 +307,24 @@ def installed_is_fixed(installed: str, fixed: str, ecosystem: Ecosystem) -> bool
         return None
     if have_key == fix_key and ecosystem not in _FULLY_ORDERED:
         return True if installed.strip() == fixed.strip() else None
-    if (
-        ecosystem is Ecosystem.PYPI
-        and have_key == fix_key
-        and _pep440_local(installed) != _pep440_local(fixed)
-    ):
-        return None  # `version_key` drops a PEP 440 local version (`+foo`)
+    if ecosystem is Ecosystem.PYPI:
+        locals_ = (_pep440_local(installed), _pep440_local(fixed))
+        if None in locals_ or (have_key == fix_key and locals_[0] != locals_[1]):
+            return (
+                None  # `version_key` drops a PEP 440 local version (`+foo`), even a malformed one
+            )
     return have_key >= fix_key
 
 
-def _pep440_local(version: str) -> tuple[str, ...]:
+def _pep440_local(version: str) -> tuple[str, ...] | None:
     """A PEP 440 local version's segments as PEP 440 compares them: case and separators folded,
-    a numeric segment's leading zeros dropped."""
-    local = version.strip().partition("+")[2].lower()
-    segments = re.split(r"[-_.]", local) if local else []
-    return tuple((s.lstrip("0") or "0") if s.isdigit() else s for s in segments)
+    a numeric segment's leading zeros dropped; None when its `+` names no valid local version."""
+    _, plus, local = version.strip().lower().partition("+")
+    if not plus:
+        return ()
+    if not _PEP440_LOCAL.fullmatch(local):
+        return None
+    return tuple((s.lstrip("0") or "0") if s.isdigit() else s for s in re.split(r"[-_.]", local))
 
 
 def _pep440_epoch(version: str) -> str:

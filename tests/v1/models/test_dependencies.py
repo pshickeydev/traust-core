@@ -869,6 +869,9 @@ def test_evrs_compare_epoch_then_version_then_release(a: str, b: str, order: int
         ("1.1", "1.0+vendor.1", Eco.PYPI, True),
         ("1.0+ABC.01", "1.0+abc.1", Eco.PYPI, True),  # PEP 440 folds case, separators, zeros
         ("1.0+abc-1", "1.0+abc.1", Eco.PYPI, True),
+        ("1.0+", "1.0", Eco.PYPI, None),  # a `+` naming no local version: malformed
+        ("1.0+abc..1", "1.0", Eco.PYPI, None),
+        ("2.0", "1.0+", Eco.PYPI, None),
         ("1.0.0+vendor.2", "1.0.0+vendor.1", Eco.NPM, True),  # SemVer build metadata: no order
         ("1.2.3", "1.2.3", Eco.MAVEN, True),
         ("1.2.3-SNAPSHOT", "1.2.3", Eco.MAVEN, None),  # only leading numbers are ordered
