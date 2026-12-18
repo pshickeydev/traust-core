@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
@@ -43,6 +43,11 @@ class OccurrenceRepository(RecordRepository[Occurrence], Protocol):
         """Whether a report other than `excluding` admitted the finding strictly after `at`."""
         ...
 
+    def newest_lead(self, assessment_id: UUID) -> timedelta | None:
+        """How far this assessment's newest occurrence is dated ahead of the database clock
+        (negative once the clock has passed it); None when it has none."""
+        ...
+
     def list_for_findings(
         self, finding_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Occurrence]: ...
@@ -75,6 +80,18 @@ class SqlOccurrenceRepository(SqlAppendOnlyRepository[Occurrence]):
 
     def list_for_finding(self, finding_id: UUID) -> list[Occurrence]:
         return self._many(f"list for finding {finding_id}", self.table.c.finding_id == finding_id)
+
+    def newest_lead(self, assessment_id: UUID) -> timedelta | None:
+        c = self.table.c
+        postgres = self._connection.dialect.name == "postgresql"
+        now = sa.literal_column(
+            "clock_timestamp()" if postgres else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        )
+        stmt = sa.select(sa.func.max(c.created_at), now).where(c.assessment_id == assessment_id)
+        newest, clock = self._execute(f"newest occurrence lead of {assessment_id}", stmt).one()
+        if newest is None:
+            return None
+        return newest - (clock if postgres else datetime.fromisoformat(clock))
 
     def admitted_after(self, finding_id: UUID, at: datetime, excluding: UUID) -> bool:
         c = self.table.c

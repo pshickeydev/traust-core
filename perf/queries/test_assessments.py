@@ -214,6 +214,30 @@ def test_original_audit_lock_uses_primary_key(engine: sa.Engine, explained: Prof
     fast(statement, "assessment_pkey", 5)
 
 
+@pytest.mark.parametrize("lock", ["lock_for_admission", "hold_admissions"])
+def test_an_admission_lock_uses_the_primary_key(
+    engine: sa.Engine, explained: Profile, lock: str
+) -> None:
+    """An admission (`FindingIntake.accept`) and a triage reading its audit
+    (`FindingDecisions._store_triage`) lock the audit's row by its key."""
+    with SqlTraustUnitOfWork(engine) as unit:
+        assessment_id = unit.connection.scalar(sa.select(unit.assessments.table.c.id).limit(1))
+    (statement,) = explained(lambda unit: getattr(unit.assessments, lock)(assessment_id))
+    assert any("LockRows" in line for line in statement.plan), statement.plan
+    fast(statement, "assessment_pkey", 5)
+
+
+def test_an_audits_newest_admission_lead_uses_its_index(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """Recording a triage waits past its audit's newest occurrence (`newest_lead`)."""
+    with SqlTraustUnitOfWork(engine) as unit:
+        table = unit.occurrences.table
+        assessment_id = unit.connection.scalar(sa.select(table.c.assessment_id).limit(1))
+    (statement,) = explained(lambda unit: unit.occurrences.newest_lead(assessment_id))
+    fast(statement, "idx_occurrence_assessment", 5)
+
+
 def test_the_census_latest_per_ref_and_kind_groups_by_index(
     engine: sa.Engine, explained: Profile
 ) -> None:

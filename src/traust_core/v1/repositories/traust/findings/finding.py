@@ -45,6 +45,10 @@ _PACKAGE_FACTS = ("package_id", "distribution", "fork")
 
 class FindingRepository(MutableRecordRepository[Finding], Protocol):
     def get_for_update(self, finding_id: UUID) -> Finding: ...
+    def lock_for_update(self, finding_ids: Collection[UUID]) -> None:
+        """Hold these findings against a change until the transaction ends, in id order
+        (PostgreSQL; SQLite's write intent keeps every other writer out already)."""
+        ...
 
     def find_by_fingerprint(
         self, repository_id: UUID, fingerprint_algo: str | None, fingerprint: str
@@ -198,6 +202,13 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
         if row is None:
             raise NotFoundError(f"finding {finding_id}")
         return self._to_record(row)
+
+    def lock_for_update(self, finding_ids: Collection[UUID]) -> None:
+        c = self.table.c
+        for batch in self._batches(sorted(finding_ids, key=str)):
+            # NO KEY UPDATE: a row inserted referencing a finding never waits on it
+            stmt = sa.select(c.id).where(c.id.in_(batch)).order_by(c.id)
+            self._execute(f"lock {len(batch)} findings", stmt.with_for_update(key_share=True)).all()
 
     def find_by_fingerprint(
         self, repository_id: UUID, fingerprint_algo: str | None, fingerprint: str

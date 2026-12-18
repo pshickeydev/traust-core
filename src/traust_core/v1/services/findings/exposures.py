@@ -5,7 +5,7 @@ repository is one finding, whichever records first."""
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -170,13 +170,19 @@ def wait_past_moves(uow: TraustUnitOfWork, finding_ids: Collection[UUID]) -> boo
     """Sleep until the database clock has passed these findings' newest recorded move, else
     refuse to retry (SQLite's clock is millisecond-grained, and either may be set back); whether
     they have one."""
-    for _ in range(2):  # sleep out the lead once, then check once more
-        lead = uow.decisions.newest_move_lead(finding_ids)
-        if lead is None or lead < timedelta(0):
-            return lead is not None
-        if lead > _CLOCK_WAIT:
-            break
-        time.sleep(lead.total_seconds() + 0.001)
-    raise ConflictError(
-        "the database clock is behind the newest recorded move; retry once it has passed it"
+    return wait_past(
+        lambda: uow.decisions.newest_move_lead(finding_ids), "the newest recorded move"
     )
+
+
+def wait_past(lead: Callable[[], timedelta | None], newest: str) -> bool:
+    """Sleep until the database clock has passed `newest` (`lead`: how far it is dated ahead),
+    a bounded time, else refuse to retry; whether there is one."""
+    for _ in range(2):  # sleep out the lead once, then check once more
+        ahead = lead()
+        if ahead is None or ahead < timedelta(0):
+            return ahead is not None
+        if ahead > _CLOCK_WAIT:
+            break
+        time.sleep(ahead.total_seconds() + 0.001)
+    raise ConflictError(f"the database clock is behind {newest}; retry once it has passed it")
