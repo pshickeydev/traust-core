@@ -533,3 +533,98 @@ def test_check_recording_server_collects_ledger_identity_and_salt_gaps_together(
     assert "ledger" in details
     assert "identity:" in details
     assert "MISSING_VALVE_SALT" in details
+
+
+def _countersign_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    triage_home: dict[str, object],
+    countersign: dict[str, object],
+) -> list[str]:
+    from traust_core.v1.context.preflight import preflight_findings
+
+    triage_home["review"] = {"valve_salt_env": "TEST_VALVE_SALT", "countersign": countersign}
+    ctx = _load_triage(tmp_path, monkeypatch, triage_home)
+    return [
+        line
+        for line in preflight_findings(ctx, [TRIAGE_REQUIREMENT])
+        if line.startswith("review: countersign")
+    ]
+
+
+@pytest.fixture
+def shipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, triage_home: dict[str, object]):
+    """A product whose release ships a repository, in the triage home's store."""
+    from tests.v1.repositories.tables.conftest import Seed
+
+    ctx = _load_triage(tmp_path, monkeypatch, triage_home)
+    with SqlTraustUnitOfWork(ctx.database) as uow:
+        seed = Seed(uow)
+        product, repository = seed.product(), seed.repository()
+        seed.component(seed.release(product), seed.repository_ref(repository))
+        uow.commit()
+    return str(product.id), str(repository.id)
+
+
+def test_preflight_names_each_unregistered_countersign_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, triage_home: dict[str, object]
+) -> None:
+    product, repository = (
+        "0" * 8 + "-0000-4000-8000-00000000000a",
+        "0" * 8 + "-0000-4000-8000-00000000000b",
+    )
+    assert _countersign_findings(
+        tmp_path,
+        monkeypatch,
+        triage_home,
+        {"products": {product: {"audit_one_in": 1}}, "repositories": {repository: {}}},
+    ) == [
+        f"review: countersign product {product} is not registered -- register it or remove "
+        "its policy",
+        f"review: countersign repository {repository} is not registered -- register it or "
+        "remove its policy",
+    ]
+
+
+def test_preflight_names_each_condition_a_repository_sets_looser_than_its_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    triage_home: dict[str, object],
+    shipped: tuple[str, str],
+) -> None:
+    product, repository = shipped
+    countersign = {
+        "products": {product: {"false_positive": {"auto_accept": False}}},
+        "repositories": {repository: {"false_positive": {"auto_accept": {"min_votes": 1}}}},
+    }
+    assert _countersign_findings(tmp_path, monkeypatch, triage_home, countersign) == [
+        f"review: countersign repository {repository} sets {condition} looser than its "
+        "floor (its products', else default) -- it never takes effect; tighten or remove it"
+        for condition in ("false_positive.auto_accept", "false_positive.auto_accept.min_votes")
+    ]
+
+
+def test_preflight_accepts_registered_uuids_and_a_repository_that_tightens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    triage_home: dict[str, object],
+    shipped: tuple[str, str],
+) -> None:
+    product, repository = shipped
+    assert (Path(str(triage_home["home"])) / "traust.db").exists()
+    countersign = {
+        "default": {"audit_one_in": 5},
+        "products": {product: {"audit_one_in": 3}},
+        "repositories": {repository: {"audit_one_in": 1}},
+    }
+    assert _countersign_findings(tmp_path, monkeypatch, triage_home, countersign) == []
+
+
+def test_a_default_only_countersign_policy_never_opens_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, triage_home: dict[str, object]
+) -> None:
+    findings = _countersign_findings(
+        tmp_path, monkeypatch, triage_home, {"default": {"audit_one_in": 5}}
+    )
+    assert findings == []
+    assert not (Path(str(triage_home["home"])) / "traust.db").exists()

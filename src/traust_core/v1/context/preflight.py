@@ -8,12 +8,14 @@ from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from traust_core.v1.context.home import config_completeness_audit
-from traust_core.v1.errors import ConfigError, PreflightError, ServiceError
+from traust_core.v1.errors import ConfigError, NotFoundError, PreflightError, ServiceError
 from traust_core.v1.models.artifacts import RECORDED_FACTS
 from traust_core.v1.models.operations import MODEL_REGISTRY, REMEDIATE_FINDING, Requirement
 from traust_core.v1.providers.tools.toolchain import preflight_failures
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.findings.review import ReviewPolicy
 from traust_core.v1.services.ledger import LedgerService
+from traust_core.v1.services.portfolio import PortfolioPolicy, PortfolioService
 
 if TYPE_CHECKING:
     from traust_core.v1.context.context import Context
@@ -118,6 +120,7 @@ def _decision_writing_findings(ctx: Context) -> list[str]:
             findings.append(str(error))
     if "review" in ctx.config.provided:
         findings.extend(_salt_findings(ctx))
+        findings.extend(_countersign_findings(ctx))
     return findings
 
 
@@ -143,6 +146,42 @@ def _salt_findings(ctx: Context) -> list[str]:
             "and export a nonblank secret"
         ]
     return []
+
+
+def _countersign_findings(ctx: Context) -> list[str]:
+    """Every policy UUID names a registered product or repository, and no repository policy
+    sets a condition looser than its floor (it would never take effect)."""
+    countersign = ctx.config.review.countersign
+    if not (countersign.products or countersign.repositories):
+        return []
+    portfolio = PortfolioService(
+        SqlTraustUnitOfWork(ctx.database), PortfolioPolicy(), clock=ctx.clock
+    )
+    findings = []
+    for product_id in sorted(countersign.products, key=str):
+        try:
+            portfolio.get_product(product_id)
+        except NotFoundError:
+            findings.append(
+                f"review: countersign product {product_id} is not registered -- register it "
+                "or remove its policy"
+            )
+    policy = ReviewPolicy(countersign=countersign)
+    for repository_id in sorted(countersign.repositories, key=str):
+        try:
+            products = portfolio.list_products_of(repository_id)
+        except NotFoundError:
+            findings.append(
+                f"review: countersign repository {repository_id} is not registered -- "
+                "register it or remove its policy"
+            )
+            continue
+        findings.extend(
+            f"review: countersign repository {repository_id} sets {condition} looser than its "
+            "floor (its products', else default) -- it never takes effect; tighten or remove it"
+            for condition in policy.loosened(repository_id, [p.id for p in products if p.id])
+        )
+    return findings
 
 
 def check_recording_server(ctx: Context, *, probe_remote: bool = True) -> None:

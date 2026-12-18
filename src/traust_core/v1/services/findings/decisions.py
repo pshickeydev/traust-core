@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
 import pydantic
@@ -43,7 +43,6 @@ from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.cvss import CvssSource
 from traust_core.v1.models.findings import (
     RATIONALE_MIN_LENGTH,
-    REFUTED_VALIDITY,
     AssessedJudgment,
     Decision,
     DecisionApprover,
@@ -67,7 +66,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
-from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS
+from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, Product
 from traust_core.v1.models.operations import REMEDIATE_FINDING, RecordKind, RunOrder
 from traust_core.v1.models.validation import (
     ValidationAttempt,
@@ -107,7 +106,12 @@ from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.findings.restatement import RestatementPolicy
-from traust_core.v1.services.findings.review import ReviewPolicy, request
+from traust_core.v1.services.findings.review import (
+    SHIPPED_TERMS,
+    CountersignTerms,
+    ReviewPolicy,
+    request,
+)
 from traust_core.v1.services.ledger import LedgerService
 from traust_core.v1.services.lint import Lint, LintContext, LintReport
 from traust_core.v1.services.portfolio import Inventory
@@ -158,6 +162,27 @@ _VALIDITY = {
 PRECEDENTS_PER_FINDING = 3
 
 
+_SIGNOFF_REASONS = frozenset({ReviewReason.ANALYST_REVIEW, ReviewReason.FP_AUDIT_VALVE})
+
+
+def _signoff_items(
+    uow: TraustUnitOfWork, finding_id: UUID, decision: Decision, known: tuple[UUID, ...]
+) -> tuple[UUID, ...]:
+    """The signoff items recorded for a decision when it was first written."""
+    return tuple(
+        item.id
+        for item in uow.review_items.list_for_finding(finding_id)
+        if item.id is not None
+        and item.id not in known
+        and item.decision_id == decision.id
+        and item.reason in _SIGNOFF_REASONS
+    )
+
+
+class RepositoryProducts(Protocol):
+    def list_products_of(self, repository_id: UUID) -> list[Product]: ...
+
+
 class FindingDecisions:
     """Decisions are the only writes to a finding's state; every read is a view over them."""
 
@@ -180,9 +205,13 @@ class FindingDecisions:
         cvss: AdvisoryCvssReader | None = None,
         intake: FindingIntake | None = None,
         advisories: StoredAdvisories | None = None,
+        products: RepositoryProducts | None = None,
     ) -> None:
+        if review.reads_products and products is None:
+            raise ConfigError("product countersign policies need the products of a repository")
         self._uow = uow
         self._cvss = cvss
+        self._products = products
         self._intake = intake  # binds a prepared item to its row (`_stated`)
         self._advisories = advisories
         self._inventory = Inventory(uow)
@@ -911,6 +940,11 @@ class FindingDecisions:
             verdicts = self._triage_findings(
                 uow, assessment_id, doc, triage.created_at, recording=new_triage
             )
+            # resolved before anything commits: a failed product read leaves no partial triage
+            terms = {
+                repository_id: self._countersign_terms(repository_id)
+                for repository_id in {finding.repository_id for _, finding in verdicts}
+            }
             if artifact is None:
                 ref = self._objects.put(ObjectKey.parse(f"{TRIAGE}/{digest}.json"), doc.payload)
                 artifact = record_artifact(
@@ -935,6 +969,7 @@ class FindingDecisions:
                     finding,
                     verdict,
                     verdict.id in lint_clean,
+                    terms[finding.repository_id],
                     triage.repository_ref_id,
                 )
                 uow.commit()
@@ -954,6 +989,14 @@ class FindingDecisions:
         return TriageRecordResult(
             assessment_id=triage.id, artifact_id=artifact.id, decisions=recorded
         )
+
+    def _countersign_terms(self, repository_id: UUID) -> CountersignTerms:
+        products = (
+            self._products.list_products_of(repository_id)
+            if self._products is not None and self._review.reads_products
+            else []
+        )
+        return self._review.terms(repository_id, [p.id for p in products if p.id])
 
     def _triage_assessment(
         self,
@@ -1130,6 +1173,7 @@ class FindingDecisions:
         finding: Finding,
         verdict: Any,
         lint_clean: bool,
+        terms: CountersignTerms,
         ref_id: UUID | None = None,
     ) -> Decision | None:
         """A verdict as a decision, or a review item when nothing was proven (undetermined, or a
@@ -1173,6 +1217,7 @@ class FindingDecisions:
             # false_positive, so every machine not_affected waits for a person
             auto_accept_tier=validity == Validity.FALSE_POSITIVE
             and self._review.auto_accepts(
+                terms,
                 {
                     k: getattr(votes, k, 0) or 0
                     for k in ("true_positive", "hardening", "false_positive", "not_affected")
@@ -1185,7 +1230,7 @@ class FindingDecisions:
             ),
             occurred_at=self._clock.now(),
         )
-        return self._state(uow, draft, finding.repository_id)[0]
+        return self._state(uow, draft, finding.repository_id, terms)[0]
 
     def record_assessed(
         self,
@@ -1294,7 +1339,11 @@ class FindingDecisions:
         return recorded
 
     def _state(
-        self, uow: TraustUnitOfWork, draft: Decision, repository_id: UUID
+        self,
+        uow: TraustUnitOfWork,
+        draft: Decision,
+        repository_id: UUID,
+        terms: CountersignTerms = SHIPPED_TERMS,
     ) -> tuple[Decision, bool]:
         self._validate_classifiers(draft)
         draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
@@ -1302,7 +1351,7 @@ class FindingDecisions:
             return normalize_decision(same), False
         draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
         saved = uow.decisions.add_statement(draft)
-        if (reason := self._review.needs_signoff(saved)) is not None:
+        if (reason := self._review.needs_signoff(saved, terms)) is not None:
             request(uow, saved.finding_id, reason, saved.id)
         if self._ledger is not None:
             self._ledger.append_decision(saved, repository_id, sign=False)
@@ -1373,6 +1422,11 @@ class FindingDecisions:
             sources, findings = self._validation_bindings(uow, doc, bindings)
             for finding_id in sorted(findings, key=str):
                 findings[finding_id] = uow.findings.get_for_update(finding_id)
+            # resolved before anything is written: a failed product read records nothing
+            terms = {
+                repository_id: self._countersign_terms(repository_id)
+                for repository_id in {finding.repository_id for finding in findings.values()}
+            }
             repositories = {
                 self._inventory.get_ref(source.repository_ref_id).repository_id
                 for _, source in sources
@@ -1412,20 +1466,23 @@ class FindingDecisions:
                         if (r.source_report, r.source_id)
                         == (outcome.source_report, outcome.source_id)
                     )
+                    held = terms[finding.repository_id]
                     decision, created = self._record_validation_outcome(
-                        uow, finding, assessment, artifact, outcome, row
+                        uow, finding, assessment, artifact, outcome, row, held
                     )
                     new_outcomes += created
                     reasons = list(outcome.review_reasons)
-                    if decision is not None:
-                        if decision.validity in REFUTED_VALIDITY:
-                            reasons.append(ReviewReason.ANALYST_REVIEW)
-                        if created:
-                            appended.add(finding.repository_id)
+                    if decision is not None and created:
+                        if (signoff := self._review.needs_signoff(decision, held)) is not None:
+                            reasons.append(signoff)
+                        appended.add(finding.repository_id)
                     reviews = tuple(
                         self._validation_review(uow, finding.id, reason, decision).id
                         for reason in reasons
                     )
+                    if decision is not None and not created:
+                        # a replay keeps the signoff its decision got, under any later policy
+                        reviews += _signoff_items(uow, finding.id, decision, reviews)
                     link = validation_link(companion.id, finding.id)  # type: ignore[arg-type]
                     if not uow.finding_external_refs.list_for_ref(VALIDATION_SYSTEM, link):
                         uow.finding_external_refs.add(
@@ -1691,6 +1748,7 @@ class FindingDecisions:
         artifact: Artifact,
         outcome: ValidationFindingOutcome,
         row: SchemaView,
+        terms: CountersignTerms,
     ) -> tuple[Decision | None, bool]:
         if (
             outcome.soundness_flag
@@ -1698,16 +1756,18 @@ class FindingDecisions:
             or any(reason != ReviewReason.SEVERITY_PROPOSAL for reason in outcome.review_reasons)
         ):
             return None, False
+        validity = (
+            Validity.CONFIRMED
+            if outcome.verdict == ValidationVerdict.CONFIRMED
+            else Validity.FALSE_POSITIVE
+        )
         draft = Decision(
             finding_id=finding.id,
             assessment_id=assessment.id,
             artifact_id=artifact.id,
             statement_key="pending",
-            validity=(
-                Validity.CONFIRMED
-                if outcome.verdict == ValidationVerdict.CONFIRMED
-                else Validity.FALSE_POSITIVE
-            ),
+            validity=validity,
+            auto_accept_tier=self._review.validation_auto_accepts(terms, validity),
             evidence_grade=outcome.evidence_grade,
             rationale=outcome.rationale,
             # a live run's challenged vector, each changed metric citing one of its own steps
