@@ -595,6 +595,28 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
   Freshness is per source, not per document: one advisory whose fetch keeps failing while the
   others succeed leaves the row fresh, and shows as each run's degraded `error` count and log.
 
+`exposure.keep_documents(source, identifiers)` adds documents to the source's latest manifest
+for advisories no finding names yet (the CVSS plan's step 3 pre-scan, Q1), so they can be read
+back with `stored_document` the same day:
+
+- **Additive.** It fetches only the identifiers the manifest doesn't hold (or whose bytes the
+  store lost) and writes the held entries plus the new ones; it never drops or replaces a held
+  document, and never withdraws one (a 404 is a failure); a held document fetched again
+  unchanged keeps its first fetch time. Nothing fetched writes nothing, and each failure is
+  named in `DocumentRefresh.failed`. A source with no manifest yet is refused (`NotFoundError`):
+  a first manifest would read fresh before the daily refresh ever ran.
+- **Never shrinks the daily build.** Calling `refresh_documents` with a subset would write a
+  manifest of only that subset, and the `advisory-cvss` build would score nothing else until the
+  next daily refresh. The daily refresh still keeps exactly the linked identifiers, so a kept
+  document no finding names by then drops out.
+- **Merged onto the latest.** The new manifest is recorded only while the snapshot it was merged
+  onto is still the latest (checked after the artifact insert, which serializes writers); when a
+  refresh landed in between, it merges onto that one instead, up to three times, then raises.
+- **No false freshness.** Its snapshot is stamped just after the one it merged onto, so a keep
+  never makes `<source>-documents` look refreshed: a daily refresh that stopped working still
+  goes stale. It is recorded under that snapshot's run order, so a retry of the refresh still
+  recognises the latest snapshot as its own.
+
 `exposure.stored_document(source, identifier)` reads the latest manifest's document back,
 checked against its digest (`IntegrityError` on a mismatch); `None` when the manifest doesn't
 name it. Reads never fetch.
