@@ -255,3 +255,29 @@ def test_a_product_whose_definitions_disagree_on_its_version_is_undecided(
         None,
         None,  # neither definition names 3.0.0: never read as versionless
     )
+
+
+def test_a_status_reached_by_two_urls_of_differing_versions_is_undecided(
+    engine: Engine,
+) -> None:
+    doc = json.loads(VEX.read_text())
+    [kit] = [
+        b["product"]
+        for b in doc["product_tree"]["branches"][0]["branches"]
+        if b.get("product", {}).get("product_id") == "parse-kit"
+    ]
+    kit["product_identification_helper"]["purl"] = "pkg:npm/%40acme/parse-kit@2.0.0"
+    [on_8] = [
+        r for r in doc["product_tree"]["relationships"]
+        if r["full_product_name"]["product_id"] == "EXP-8:parse-kit"
+    ]  # fmt: skip
+    on_8["full_product_name"]["product_identification_helper"] = {
+        "purl": "pkg:npm/%40acme/parse-kit@1.0.0"
+    }
+    service = keep(engine, doc, CVE)
+    assert said(service, PARSE_KIT, "1.0.0")[0] == (
+        "EXP-8:parse-kit",
+        VexStatus.NOT_AFFECTED,
+        None,
+        None,  # its own URL says 1.0.0, its component's 2.0.0: never the first one found
+    )

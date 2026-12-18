@@ -4016,21 +4016,25 @@ class ExposureService:
                     continue
                 if kept is None or read is None:
                     continue
-                via: dict[str, tuple[str, str]] = {}
-                for product_id, purl in matched_purls(read.scope, package).items():
-                    for listed in read.scope.scored_of([product_id]):
-                        via.setdefault(listed, (product_id, purl))
+                # every package URL that is the package, by the listed product it reaches
+                via: dict[str, list[tuple[str, str]]] = {}
+                for matched_id, purl in matched_purls(read.scope, package).items():
+                    for listed in read.scope.scored_of([matched_id]):
+                        via.setdefault(listed, []).append((matched_id, purl))
                 for stated in read.statuses:
-                    if (matched := via.get(stated.product_id)) is None:
+                    if not (paths := via.get(stated.product_id)):
                         continue
-                    component, purl = matched
-                    parsed = Purl.parse(purl)  # matched, so it parsed
-                    version = _stated_version(parsed)
-                    # a version stated but unreadable, or dropped by merging the product's
-                    # definitions, is undecided: never read as versionless
-                    unknown = component in read.versions_dropped or (
-                        parsed.version is not None and version is None
+                    purl = paths[0][1]
+                    parsed = [Purl.parse(p) for _, p in paths]  # matched, so they parsed
+                    versions = {_stated_version(p) for p in parsed}
+                    # versions that disagree, can't be read, or were dropped by merging the
+                    # product's definitions are undecided: never read as versionless
+                    unknown = (
+                        len(versions) > 1
+                        or any(m in read.versions_dropped for m, _ in paths)
+                        or (any(p.version is not None for p in parsed) and None in versions)
                     )
+                    version = None if unknown else versions.pop()
                     clears = (
                         None
                         if unknown

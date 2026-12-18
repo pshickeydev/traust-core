@@ -306,13 +306,21 @@ def installed_is_fixed(installed: str, fixed: str, ecosystem: Ecosystem) -> bool
         return None
     if have_key == fix_key and ecosystem not in _FULLY_ORDERED:
         return True if installed.strip() == fixed.strip() else None
-    if have_key == fix_key and _pep440_local(installed) != _pep440_local(fixed):
+    if (
+        ecosystem is Ecosystem.PYPI
+        and have_key == fix_key
+        and _pep440_local(installed) != _pep440_local(fixed)
+    ):
         return None  # `version_key` drops a PEP 440 local version (`+foo`)
     return have_key >= fix_key
 
 
-def _pep440_local(version: str) -> str:
-    return version.strip().partition("+")[2].lower()
+def _pep440_local(version: str) -> tuple[str, ...]:
+    """A PEP 440 local version's segments as PEP 440 compares them: case and separators folded,
+    a numeric segment's leading zeros dropped."""
+    local = version.strip().partition("+")[2].lower()
+    segments = re.split(r"[-_.]", local) if local else []
+    return tuple((s.lstrip("0") or "0") if s.isdigit() else s for s in segments)
 
 
 def _pep440_epoch(version: str) -> str:
