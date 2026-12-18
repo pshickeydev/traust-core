@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Collection, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -138,15 +138,21 @@ def reads_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) ->
     )
 
 
-def hold_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> bool:
-    """Whether recording `doc` reads stored links (`reads_links`), having slept until the
-    database clock passed the newest one, else refused to retry: every link the recording
-    reads is then dated before its audit. Under the recording lock, so no link is written."""
+def hold_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> datetime | None:
+    """When the newest stored link is dated, if recording `doc` reads links (`reads_links`):
+    once the database clock has passed it, else refused to retry, so every link the recording
+    reads is dated before its audit. Under the recording lock no link is written meanwhile, so
+    the recording compares its audit with it after (the clock may have gone back)."""
     if not reads_links(doc, advisories):
-        return False
+        return None
     assert advisories is not None
-    wait_past(advisories.links_lead, "the newest advisory link")
-    return True
+    newest = advisories.newest_link()
+    if newest is None:
+        return None
+    at, ahead = newest
+    if ahead >= timedelta(0):
+        wait_past(advisories.links_lead, "the newest advisory link")
+    return at
 
 
 def recorded_identities(

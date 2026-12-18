@@ -1227,14 +1227,18 @@ of their transaction: PostgreSQL's `pg_advisory_xact_lock`, and SQLite's write i
 still overlap one another; a settlement (`FindingService.settle_move`, and the answer to a
 rebaseline review before it locks the finding) and a feed's write of advisories and package links
 (`ExposureService`'s advisory keeping and provenance link) hold it alone, so neither runs during
-any recording. A leased recording takes it before its order's lock. A transaction sharing it
-can't take it alone. Its clock invariant: a recording whose rows read stored links waits until
-the database clock has passed the newest advisory and package link, and is refused, to retry, if
-a link is then dated at or after its audit; a feed's write waits until the clock has passed the
-newest audit recorded under the lock, and is refused if one is dated at or after a row it wrote.
-So every link a recording read is dated before its audit, and every link written since after it.
-A replay writes no audit and waits for no link. Two recordings of one document schema still
-queue on that schema's artifact stream lock (`lock_imported`) from publication to commit.
+any recording. A feed lookup whose advisory, aliases and links are all kept writes nothing and
+takes no lock. A leased recording takes it before its order's lock. A transaction sharing it
+can't take it alone, and on PostgreSQL a caller's open transaction that already wrote or locked a
+row can't take it at all (it could wait on a recording waiting on that row). Its clock
+invariant: a recording whose rows read stored links reads the newest advisory and package link,
+waits until the database clock has passed it, and is refused, to retry, if its audit is then
+dated at or before it; a feed's write waits until the clock has passed the newest audit recorded
+under the lock, and is refused if one is dated at or after a row it wrote. So every link a
+recording read is dated before its audit, and every link written since after it. A replay
+writes no audit and waits for no link. Neither link table is ordered by time, so a recording
+that reads links scans each once. Two recordings of one document schema still queue on that
+schema's artifact stream lock (`lock_imported`) from publication to commit.
 
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact

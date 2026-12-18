@@ -370,7 +370,8 @@ class SqlUnitOfWork:
     def write(self, lock: RecordingLock | None = None) -> Iterator[Self]:
         """Take SQLite write intent before admission reads; ordinary reads remain unchanged.
         With `lock`, the recording lock too (SQLite's write intent is it), held to the
-        transaction's end and taken first in a transaction this opens."""
+        transaction's end: first in a transaction this opens, and refused on PostgreSQL once the
+        caller's open transaction has written or locked a row."""
         with self:
             connection = self.connection
             held = connection.info.get(_RECORDING_LOCK)
@@ -392,6 +393,15 @@ class SqlUnitOfWork:
                         ) from error
                     connection.info[_WRITE_INTENT] = True
             elif lock is not None and held is None:
+                # a transaction that wrote or locked a row before waiting for the lock can wait on
+                # a recording that waits on that row: refused, never left to deadlock
+                if (
+                    connection.in_transaction()
+                    and connection.exec_driver_sql(
+                        "SELECT pg_current_xact_id_if_assigned() IS NOT NULL"
+                    ).scalar()
+                ):
+                    raise RepositoryError("the recording lock comes before any row this writes")
                 take = (
                     sa.func.pg_advisory_xact_lock_shared
                     if lock == RecordingLock.SHARED

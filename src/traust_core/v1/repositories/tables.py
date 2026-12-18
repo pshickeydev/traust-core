@@ -208,18 +208,36 @@ class SqlTableRepository(SqlRepository, Generic[R]):
         row = self._execute(operation, self._select().where(*where)).mappings().one_or_none()
         return None if row is None else self._to_record(row)
 
-    def _newest_lead(self, operation: str, *where: sa.ColumnElement[bool]) -> timedelta | None:
+    def _newest_lead(
+        self, operation: str, *where: sa.ColumnElement[bool], recent: bool = False
+    ) -> timedelta | None:
         """How far the newest row matching `where` is dated ahead of the database clock (negative
-        once the clock has passed it); None when there is none."""
+        once the clock has passed it); None when there is none. `recent` reads only rows dated
+        within the last minute (an index range on `created_at`): older ones the clock passed."""
+        newest = self._newest_at(operation, *where, recent=recent)
+        return None if newest is None else newest[1]
+
+    def _newest_at(
+        self, operation: str, *where: sa.ColumnElement[bool], recent: bool = False
+    ) -> tuple[datetime, timedelta] | None:
+        """When the newest row matching `where` is dated, and how far ahead of the database clock
+        (`_newest_lead`); None when there is none."""
         postgres = self._connection.dialect.name == "postgresql"
         now = sa.literal_column(
             "clock_timestamp()" if postgres else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
         )
+        if recent:
+            minute_ago = sa.literal_column(
+                "statement_timestamp() - interval '1 minute'"
+                if postgres
+                else "strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute')"
+            )
+            where = (*where, self.table.c.created_at >= minute_ago)
         stmt = sa.select(sa.func.max(self.table.c.created_at), now).where(*where)
         newest, clock = self._execute(operation, stmt).one()
         if newest is None:
             return None
-        return newest - (clock if postgres else datetime.fromisoformat(clock))
+        return newest, newest - (clock if postgres else datetime.fromisoformat(clock))
 
     def _any_since(self, operation: str, at: datetime, *where: sa.ColumnElement[bool]) -> bool:
         """Whether a row matching `where` is dated at or after `at`."""

@@ -607,3 +607,82 @@ def test_a_recording_right_after_a_feed_write_is_dated_after_every_link(
     assert all(
         row.created_at is not None and row.created_at < stored.created_at for row in (kept, *links)
     )
+
+
+def test_a_rebaseline_answer_composed_after_its_finding_is_locked_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """PostgreSQL: answering a held move's review inside a transaction that already locked the
+    finding would wait for the lock while a recording waits for that finding, so it is refused;
+    composed after plain reads, the answer settles."""
+    from traust_core.v1.errors import RepositoryError
+
+    _postgres_only(context)
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, CONTAINER).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, CONTAINER)
+    item = _review_of(context, old)
+    services = context.services()
+    uow = services.attestation._uow
+    with uow.write(), pytest.raises(RepositoryError, match="comes before any row"):
+        uow.findings.get_for_update(old)
+        _answer_with(services, item, old)
+    with uow:
+        uow.findings.get(old)
+        _answer_with(services, item, old)
+        uow.commit()
+    with SqlTraustUnitOfWork(context.database) as check:
+        assert len(check.decisions.list_moves([old])) == 1
+
+
+def _answer_with(services: Any, item_id: UUID, finding_id: UUID) -> None:
+    from tests.v1.services.test_assessment_reaudit_moves import PERSON
+
+    services.attestation.attest(
+        item_id,
+        PERSON,
+        AttestationDecision.CONFIRM,
+        RecordDecision(
+            finding_id=finding_id,
+            rationale="the same dependency finding at another manifest",
+            severity=Severity.HIGH,
+            reason="baseline_rewrite",
+            occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
+        ),
+    )
+
+
+def test_a_lookup_of_a_kept_advisory_never_waits_for_a_recording(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL: a feed lookup whose advisory, aliases and package links are all kept writes
+    nothing, so it takes no lock and answers while a recording holds it shared."""
+    _postgres_only(context)
+    service(context.database, FakeLookup(GRPC)).find_advisory(GRPC.identifier)
+    inside, go = threading.Event(), threading.Event()
+    real = FindingIntake.accept
+
+    def paused(
+        self: FindingIntake, assessment_id: UUID, candidates: Sequence[FindingCandidate]
+    ) -> IntakeResult:
+        if threading.current_thread().name == "first":
+            inside.set()
+            go.wait(20)
+        return real(self, assessment_id, candidates)
+
+    monkeypatch.setattr(FindingIntake, "accept", paused)
+    first = threading.Thread(
+        target=lambda: record(context, report(finding("A-1", "src/a.py")), ref, CONTAINER),
+        name="first",
+    )
+    first.start()
+    try:
+        assert inside.wait(10)
+        started = time.monotonic()
+        again = service(context.database, FakeLookup(GRPC)).find_advisory(GRPC.identifier)
+        assert again is not None and again.advisory_id is not None
+        assert time.monotonic() - started < 5 and first.is_alive()
+    finally:
+        go.set()
+        first.join(30)

@@ -1613,9 +1613,7 @@ class ExposureService:
             if record is None:
                 missing += 1
                 continue
-            with self._feed_write() as uow:
-                advisory = self._keep_advisory(uow, record)
-                uow.commit()
+            advisory = self._keep(record)
             records.append(record.model_copy(update={"advisory_id": advisory.id}))
         expanded = []
         for record in records:
@@ -1629,9 +1627,7 @@ class ExposureService:
                 )
                 missing += 1
                 continue
-            with self._feed_write() as uow:
-                advisory = self._keep_advisory(uow, combined)
-                uow.commit()
+            advisory = self._keep(combined)
             expanded.append(combined.model_copy(update={"advisory_id": advisory.id}))
         return expanded, missing, rejected
 
@@ -1731,6 +1727,14 @@ class ExposureService:
         """The advisory source's complete commit answer; failures never become a clean result."""
         self.require_commit_advisories()
         records = self._require_lookup().for_commit(commit).data
+        with self._uow as uow:
+            stored = [self._stored(uow, record) for record in records]
+        if all(stored):  # a known answer writes nothing, so it never waits for a recording
+            return tuple(
+                record.model_copy(update={"advisory_id": advisory.id})
+                for record, advisory in zip(records, stored, strict=True)
+                if advisory is not None
+            )
         with self._feed_write() as uow:
             kept = tuple(
                 record.model_copy(update={"advisory_id": self._keep_advisory(uow, record).id})
@@ -1747,10 +1751,7 @@ class ExposureService:
             return None
         if not record.withdrawn:
             record = self._with_alias_packages(record)
-        with self._feed_write() as uow:
-            advisory = self._keep_advisory(uow, record)
-            uow.commit()
-        return record.model_copy(update={"advisory_id": advisory.id})
+        return record.model_copy(update={"advisory_id": self._keep(record).id})
 
     def _known_advisory(self, identifier: AdvisoryIdentifier) -> AdvisoryRecord | None:
         """`find_advisory` without keeping anything: the advisory as its source states it, with
@@ -1841,6 +1842,36 @@ class ExposureService:
                 },
             }
         )
+
+    def _keep(self, record: AdvisoryRecord) -> Advisory:
+        """The record's canonical advisory (`_keep_advisory`); a record already kept whole is
+        read without the recording lock, so a lookup never waits for a recording."""
+        with self._uow as uow:
+            stored = self._stored(uow, record)
+        if stored is not None:
+            return stored
+        with self._feed_write() as uow:
+            advisory = self._keep_advisory(uow, record)
+            uow.commit()
+        return advisory
+
+    def _stored(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory | None:
+        """The record's canonical advisory when every name and package link it states is kept
+        already, so keeping it would write nothing; else None."""
+        known = [uow.advisories.find_by_identifier(n) for n in (record.identifier, *record.aliases)]
+        if not known or any(a is None for a in known):
+            return None
+        first = known[0]
+        assert first is not None
+        canonical = uow.advisories.get(first.alias_of_id) if first.alias_of_id else first
+        assert canonical.id is not None
+        for affected in record.affected:
+            package = uow.packages.find(affected.ecosystem, affected.name)
+            if package is None or package.id is None:
+                return None
+            if uow.advisory_packages.find(canonical.id, package.id) is None:
+                return None
+        return canonical
 
     @contextmanager
     def _feed_write(self) -> Iterator[TraustUnitOfWork]:
@@ -5054,17 +5085,17 @@ class StoredAdvisories:
     def __init__(self, uow: TraustUnitOfWork) -> None:
         self._uow = uow
 
-    def links_lead(self) -> timedelta | None:
-        """How far the newest advisory or package link is dated ahead of the database clock;
-        None when there is none."""
+    def newest_link(self) -> tuple[datetime, timedelta] | None:
+        """When the newest advisory or package link is dated, and how far ahead of the database
+        clock; None when there is none."""
         with self._uow as uow:
-            leads = (uow.advisories.newest_lead(), uow.advisory_packages.newest_lead())
-        return max((lead for lead in leads if lead is not None), default=None)
+            newest = (uow.advisories.newest_at(), uow.advisory_packages.newest_at())
+        return max((n for n in newest if n is not None), default=None)
 
-    def linked_since(self, at: datetime) -> bool:
-        """Whether an advisory or package link is dated at or after `at`."""
-        with self._uow as uow:
-            return uow.advisories.any_since(at) or uow.advisory_packages.any_since(at)
+    def links_lead(self) -> timedelta | None:
+        """How far the newest advisory or package link is dated ahead of the database clock."""
+        newest = self.newest_link()
+        return None if newest is None else newest[1]
 
     def canonical(self, identifier: str) -> Advisory | None:
         """The canonical advisory a stored identifier or alias names."""

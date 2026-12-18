@@ -863,7 +863,7 @@ class AssessmentService:
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
             # a replay writes no audit, so it waits for no link
-            reads = replayed is None and hold_links(doc, self._advisories)
+            newest_link = None if replayed else hold_links(doc, self._advisories)
             candidates = with_exposures(doc, candidates, self._advisories)
             self._intake.check(repository_id, candidates)
             if hold_moves:
@@ -878,7 +878,7 @@ class AssessmentService:
             assert recorded.id is not None and recorded.created_at is not None
             # the clock went back after the wait: a link this read would be dated at or after
             # its audit, which a read as of the audit wouldn't see
-            if reads and self._advisories and self._advisories.linked_since(recorded.created_at):
+            if newest_link is not None and newest_link >= recorded.created_at:
                 raise ConflictError(
                     f"assessment {recorded.id}: the database clock is behind an advisory link "
                     "this recording read; retry once it has passed it"

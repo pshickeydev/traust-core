@@ -28,13 +28,9 @@ class AdvisoryPackageRepository(RecordRepository[AdvisoryPackage], Protocol):
     def list_for_package(self, package_id: UUID) -> list[AdvisoryPackage]: ...
     def list_for_packages(self, package_ids: Collection[UUID]) -> list[AdvisoryPackage]: ...
     def get_or_add(self, record: AdvisoryPackage) -> AdvisoryPackage: ...
-    def newest_lead(self) -> timedelta | None:
-        """How far the newest package link is dated ahead of the database clock; None when
-        none."""
-        ...
-
-    def any_since(self, at: datetime) -> bool:
-        """Whether a package link is dated at or after `at`."""
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        """When the newest package link is dated, and how far ahead of the database clock; None when
+        there is none. No index orders the table by time, so it reads every row."""
         ...
 
 
@@ -73,8 +69,5 @@ class SqlAdvisoryPackageRepository(SqlTableRepository[AdvisoryPackage]):
             lambda: self.find(record.advisory_id, record.package_id),
         )
 
-    def newest_lead(self) -> timedelta | None:
-        return self._newest_lead("newest package link lead")
-
-    def any_since(self, at: datetime) -> bool:
-        return self._any_since("package link since", at)
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        return self._newest_at("newest package link")

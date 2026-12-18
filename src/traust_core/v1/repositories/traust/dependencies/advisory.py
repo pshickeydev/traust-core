@@ -38,12 +38,9 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
         ...
 
     def get_or_add(self, record: Advisory) -> Advisory: ...
-    def newest_lead(self) -> timedelta | None:
-        """How far the newest advisory is dated ahead of the database clock; None when none."""
-        ...
-
-    def any_since(self, at: datetime) -> bool:
-        """Whether an advisory is dated at or after `at`."""
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        """When the newest advisory is dated, and how far ahead of the database clock; None when
+        there is none. No index orders the table by time, so it reads every row."""
         ...
 
 
@@ -68,8 +65,5 @@ class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
             record, ("identifier",), lambda: self.find_by_identifier(record.identifier)
         )
 
-    def newest_lead(self) -> timedelta | None:
-        return self._newest_lead("newest advisory lead")
-
-    def any_since(self, at: datetime) -> bool:
-        return self._any_since("advisory since", at)
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        return self._newest_at("newest advisory")
