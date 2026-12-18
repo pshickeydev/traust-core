@@ -161,6 +161,23 @@ _VALIDITY = {
 PRECEDENTS_PER_FINDING = 3
 
 
+_SIGNOFF_REASONS = frozenset({ReviewReason.ANALYST_REVIEW, ReviewReason.FP_AUDIT_VALVE})
+
+
+def _signoff_items(
+    uow: TraustUnitOfWork, finding_id: UUID, decision: Decision, known: tuple[UUID, ...]
+) -> tuple[UUID, ...]:
+    """The signoff items recorded for a decision when it was first written."""
+    return tuple(
+        item.id
+        for item in uow.review_items.list_for_finding(finding_id)
+        if item.id is not None
+        and item.id not in known
+        and item.decision_id == decision.id
+        and item.reason in _SIGNOFF_REASONS
+    )
+
+
 class RepositoryProducts(Protocol):
     def list_products_of(self, repository_id: UUID) -> list[Product]: ...
 
@@ -1392,15 +1409,17 @@ class FindingDecisions:
                     )
                     new_outcomes += created
                     reasons = list(outcome.review_reasons)
-                    if decision is not None:
+                    if decision is not None and created:
                         if (signoff := self._review.needs_signoff(decision, held)) is not None:
                             reasons.append(signoff)
-                        if created:
-                            appended.add(finding.repository_id)
+                        appended.add(finding.repository_id)
                     reviews = tuple(
                         self._validation_review(uow, finding.id, reason, decision).id
                         for reason in reasons
                     )
+                    if decision is not None and not created:
+                        # a replay keeps the signoff its decision got, under any later policy
+                        reviews += _signoff_items(uow, finding.id, decision, reviews)
                     link = validation_link(companion.id, finding.id)  # type: ignore[arg-type]
                     if not uow.finding_external_refs.list_for_ref(VALIDATION_SYSTEM, link):
                         uow.finding_external_refs.add(

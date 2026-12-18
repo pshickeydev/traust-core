@@ -1876,6 +1876,25 @@ def test_a_policy_change_never_restamps_a_recorded_validation_refutation(
     assert off.decisions.get(first.findings[0].decision_id).auto_accept_tier
 
 
+@pytest.mark.parametrize(
+    ("first", "then", "expected"),
+    [(10**9, 1, []), (1, 10**9, [("fp_audit_valve", "pending")])],
+    ids=["unsampled-stays-unsampled", "sampled-keeps-its-item"],
+)
+def test_a_replay_keeps_the_audit_sample_its_decision_got(
+    harness: ValidationHarness, first: int, then: int, expected: list[tuple[str, str]]
+) -> None:
+    before = rewired(harness, "s3cret", default={**VALIDATION_ON, "audit_one_in": first})
+    doc = report(before, "refuted", finding={"steps": [probe()]})
+    recorded = before.validation.record(doc, PROVENANCE, before.bindings())
+    after = rewired(harness, "s3cret", default={**VALIDATION_ON, "audit_one_in": then})
+    assert after.validation.record(doc, PROVENANCE, after.bindings()) == recorded
+    (outcome,) = recorded.findings
+    items = [after.review.get(i) for i in outcome.review_item_ids]
+    assert [(str(i.reason), str(i.status)) for i in items] == expected
+    assert after.review.for_finding(saved_id(harness.findings[0])) == items
+
+
 class FailingProducts:
     def __init__(self, uow: SqlTraustUnitOfWork) -> None:
         pass
