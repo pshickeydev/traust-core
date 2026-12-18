@@ -26,6 +26,7 @@ from traust_core.v1.repositories.objects import ObjectKey
 from traust_core.v1.repositories.traust.findings.finding import SqlFindingRepository
 from traust_core.v1.services.findings import decisions as decisions_service
 from traust_core.v1.services.findings.decisions import FindingDecisions
+from traust_core.v1.services.findings.identity import EXPOSURE_ALGO
 
 world = triage.world
 keys = triage.keys
@@ -538,6 +539,26 @@ def test_reading_a_triage_reads_its_audits_findings_once(
     monkeypatch.setattr(SqlFindingRepository, "list_by_ids", counted)
     world.context.services().findings.decisions.intake_bindings(result.assessment_id)
     assert reads == [len(world.findings)]
+
+
+def test_a_verdict_on_an_advisory_keyed_finding_records_and_binds(
+    world: triage.TriageWorld,
+) -> None:
+    """Decision H: a verdict names an advisory-keyed finding by its `exposure-v1` identity, as
+    the prepared item gives it (traust-contracts#234). It records, and the triage reads it
+    back on that finding."""
+    keyed = world.findings[0].model_copy(update={"fingerprint_algo": EXPOSURE_ALGO})
+    with SqlTraustUnitOfWork(world.context.database) as uow:
+        uow.findings.update(keyed)
+        uow.commit()
+    document = json.loads(world.body["payload"])
+    document["findings"][0]["fingerprint_algo"] = EXPOSURE_ALGO
+    world.body = {**world.body, "payload": json.dumps(document)}
+    result = record(world)
+    assert keyed.id in {d.finding_id for d in result.decisions}
+    response = world.client.get(path(result.assessment_id), headers=bearer(world.context))
+    assert response.status_code == 200, response.text
+    assert response.json() == expected(world)
 
 
 @pytest.mark.parametrize(
