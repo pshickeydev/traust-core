@@ -10,12 +10,14 @@ from uuid import uuid4
 
 import pytest
 
-from traust_core.v1.errors import ValidationError
+from traust_core.v1.errors import DocumentError, ValidationError
+from traust_core.v1.models.artifacts import TriageArtifact
 from traust_core.v1.models.findings import ExposureKey
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput
 from traust_core.v1.services.findings.identity import (
     ALGO_LADDER,
     ALGO_VERSION,
+    EXPOSURE_ALGO,
     IdentityPolicy,
     ascii_lower,
     ascii_upper,
@@ -375,3 +377,23 @@ def test_a_package_name_holding_the_separator_never_reads_as_a_marker(marker: st
     plain = exposure_key(advisory, "rpm", "example-lib")
     bare = "|".join([canon_repo(url), "CVE-2099-0101", "rpm", "example-lib"])
     assert policy.exposure_key(url, plain).value == hashlib.sha256(bare.encode()).hexdigest()
+
+
+def _triage_naming(algo: str) -> bytes:
+    document = json.loads((FIXTURES / "triage" / "triage-report.json").read_text(encoding="utf-8"))
+    document["findings"][0] |= {"fingerprint": "e" * 64, "fingerprint_algo": algo}
+    return json.dumps(document).encode()
+
+
+def test_a_triage_verdict_names_every_identity_version_core_issues_and_no_other() -> None:
+    """A triage copies its finding's identity from the prepared item: the triage schema admits
+    exactly the recipe ladder and EXPOSURE_ALGO (traust-contracts#234), so a recipe Core adds
+    without the contract fails here, not at a runner's recording."""
+    issued = {algo for algo, _, _ in ALGO_LADDER} | {EXPOSURE_ALGO}
+    assert ALGO_VERSION in issued
+    for algo in sorted(issued):
+        TriageArtifact.parse(_triage_naming(algo))
+    following = int(ALGO_VERSION.removeprefix("v")) + 1
+    for algo in (f"v{following}", "exposure-v2"):
+        with pytest.raises(DocumentError, match="fingerprint_algo"):
+            TriageArtifact.parse(_triage_naming(algo))

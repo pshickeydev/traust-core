@@ -862,6 +862,74 @@ def test_a_triage_source_can_bind_occurrences_from_its_audit_baseline(
         assert uow.occurrences.list_for_assessment(assessment.id) == []
 
 
+def _triage_source(harness: ValidationHarness) -> ValidationRecordInput:
+    """The harness's triage document recorded as a triage of its audit."""
+    with SqlTraustUnitOfWork(harness.engine) as uow:
+        seed = Seed(uow)
+        ref = uow.repository_refs.get(harness.source.repository_ref_id)
+        triaged = seed.assessment(
+            ref, kind="triage", baseline_assessment_id=saved_id(harness.source)
+        )
+        artifact = seed.artifact(
+            triaged, kind="triage", digest=harness.artifact.digest, uri=harness.artifact.uri
+        )
+        uow.commit()
+    binding = (
+        harness.bindings()
+        .sources[0]
+        .model_copy(update={"assessment_id": saved_id(triaged), "artifact_id": saved_id(artifact)})
+    )
+    return ValidationRecordInput(sources=(binding,))
+
+
+def _moved(harness: ValidationHarness, *, recorded: bool) -> None:
+    """f001's finding onto a new identity after its triage, with or without the move record."""
+    finding = harness.findings[0]
+    with SqlTraustUnitOfWork(harness.engine) as uow:
+        uow.findings.update(finding.model_copy(update={"fingerprint": "9" * 64}))
+        if recorded:
+            Seed(uow).decision(
+                finding,
+                reason="baseline_rewrite",
+                validity=None,
+                actor="machine:traust-core-rebaseline",
+                from_fingerprint_algo=finding.fingerprint_algo,
+                from_fingerprint=finding.fingerprint,
+                to_fingerprint_algo=finding.fingerprint_algo,
+                to_fingerprint="9" * 64,
+                move_assessment_id=saved_id(harness.source),
+            )
+        uow.commit()
+
+
+def test_validation_citing_a_triage_verdict_whose_finding_moved_since_binds_it(
+    harness: ValidationHarness,
+) -> None:
+    """A triage source's verdict names its finding as of the triage's recording: a move
+    recorded since (contracts 0013) keeps the citation on that finding."""
+    bindings = _triage_source(harness)
+    _moved(harness, recorded=True)
+    result = harness.validation.record(
+        report(harness, finding={"evidence_grade": "E0"}), PROVENANCE, bindings
+    )
+    assert result.findings[0].decision_id is not None
+
+
+def test_validation_citing_a_triage_verdict_whose_finding_changed_unrecorded_is_refused(
+    harness: ValidationHarness,
+) -> None:
+    """The twin: an identity change with no move record names no finding the triage saw, so
+    the citation fails closed and nothing is written."""
+    bindings = _triage_source(harness)
+    _moved(harness, recorded=False)
+    before = snapshot(harness.engine)
+    with pytest.raises(ValidationError, match="didn't report: f001"):
+        harness.validation.record(
+            report(harness, finding={"evidence_grade": "E0"}), PROVENANCE, bindings
+        )
+    assert snapshot(harness.engine) == before
+
+
 @pytest.mark.parametrize(
     ("finding", "changes", "flag"),
     [

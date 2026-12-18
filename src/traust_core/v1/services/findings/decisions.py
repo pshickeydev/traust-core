@@ -100,7 +100,8 @@ from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog, record_artifact, stored_bytes
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
-from traust_core.v1.services.findings.intake import UnboundRowError
+from traust_core.v1.services.findings.exposures import wait_past, wait_past_moves
+from traust_core.v1.services.findings.intake import UnboundRowError, identities_at
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.records import FindingRecords
@@ -795,40 +796,87 @@ class FindingDecisions:
 
     def intake_bindings(self, assessment_id: UUID) -> AssessmentIntakeBindings:
         """Stored triage row labels joined only to findings reported by its baseline assessment."""
-        with self._uow:
+        with self._uow as uow:
             assessment = self._log.get(assessment_id)
             if assessment.kind != TRIAGE:
                 raise ValidationError(f"assessment {assessment_id} is not a triage assessment")
-            if assessment.baseline_assessment_id is None:
-                raise IntegrityError(
-                    f"triage assessment {assessment_id} has no baseline assessment"
-                )
-            baseline = self._log.get(assessment.baseline_assessment_id)
-            if baseline.repository_ref_id != assessment.repository_ref_id:
-                raise IntegrityError(
-                    f"triage assessment {assessment_id} has a baseline outside its repository ref"
-                )
             for _, artifact in self._log.documents([assessment], [TriageArtifact.schema]):
                 doc = TriageArtifact.parse(stored_bytes(self._objects, artifact))
                 bindings: dict[Label, UUID] = {}
-                for verdict, finding in self._triage_findings(
-                    assessment.baseline_assessment_id, doc
-                ):
+                for label, finding in self._triage_bindings(uow, assessment, doc).items():
                     assert finding.id is not None
-                    bindings[Label(verdict.id)] = finding.id
+                    bindings[label] = finding.id
                 return AssessmentIntakeBindings(findings=bindings)
             raise NotFoundError(f"triage assessment {assessment_id} has no triage artifact")
 
-    def _triage_findings(
-        self, assessment_id: UUID, doc: TriageArtifact
-    ) -> list[tuple[Any, Finding]]:
-        with self._uow as uow:
-            reported = uow.findings.list_by_ids(
-                {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
+    def _triage_bindings(
+        self, uow: TraustUnitOfWork, triage: Assessment, doc: TriageArtifact
+    ) -> dict[Label, Finding]:
+        """A stored triage's verdicts, each on its baseline finding as of its recording."""
+        if triage.baseline_assessment_id is None:
+            raise IntegrityError(f"triage assessment {triage.id} has no baseline assessment")
+        baseline = self._log.get(triage.baseline_assessment_id)
+        if baseline.repository_ref_id != triage.repository_ref_id:
+            raise IntegrityError(
+                f"triage assessment {triage.id} has a baseline outside its repository ref"
             )
-        by_identity = {(f.fingerprint_algo, f.fingerprint): f for f in reported}
+        assert triage.created_at is not None
+        verdicts = self._triage_findings(
+            uow, triage.baseline_assessment_id, doc, triage.created_at, recording=False
+        )
+        return {Label(verdict.id): finding for verdict, finding in verdicts}
+
+    def _triage_findings(
+        self,
+        uow: TraustUnitOfWork,
+        assessment_id: UUID,
+        doc: TriageArtifact,
+        as_of: datetime,
+        *,
+        recording: bool,
+    ) -> list[tuple[Any, Finding]]:
+        """Each verdict's finding among those `assessment_id` reported as of its triage's
+        recording (`as_of`): the one holding the verdict's identity then (`identities_at`), else
+        the one a move recorded before then gave it (contracts 0013). Recording refuses an
+        identity two of them have held; reading gives it to the finding holding it then, as
+        triages recorded before this rule were bound."""
+        occurrences = uow.occurrences.list_for_assessment(assessment_id)
+        before = [o for o in occurrences if o.created_at is not None and o.created_at < as_of]
+        finding_ids = sorted({o.finding_id for o in before}, key=str)
+        if recording:  # a move changes its finding's row before recording it, so it waits here
+            uow.findings.lock_for_update(finding_ids)
+        findings = uow.findings.list_by_ids(finding_ids)
+        reported = {f.id: f for f in findings}
+        moves = uow.decisions.list_moves(finding_ids)
+        if recording and any(
+            r.created_at is None or r.created_at >= as_of for r in (*occurrences, *moves)
+        ):
+            raise ConflictError(
+                f"triage of assessment {assessment_id}: the database clock is behind its newest "
+                "admission or recorded move; retry once it has passed it"
+            )
+        held = identities_at(
+            self._log, findings, dict.fromkeys(finding_ids, as_of), moves, own_assessment_id=None
+        )
+        owners: dict[tuple[str | None, str | None], set[UUID]] = {
+            identity: set(ids) for identity, ids in held.items()
+        }
+        for move in moves:
+            if move.created_at is not None and move.created_at < as_of:
+                for identity in (
+                    (move.from_fingerprint_algo, move.from_fingerprint),
+                    (move.to_fingerprint_algo, move.to_fingerprint),
+                ):
+                    owners.setdefault(identity, set()).add(move.finding_id)
+
+        def named(identity: tuple[str, str]) -> Finding | None:
+            found = owners.get(identity, set())
+            if len(found) != 1 and not recording:
+                found = held.get(identity, set())
+            return reported[next(iter(found))] if len(found) == 1 else None
+
         verdicts = [
-            (v, by_identity.get((v.fingerprint_algo, v.fingerprint)))
+            (v, named((v.fingerprint_algo, v.fingerprint)))
             for v in doc.findings
             if v.verdict != "duplicate"
         ]
@@ -867,17 +915,44 @@ class FindingDecisions:
     ) -> TriageRecordResult:
         assert triaged.id is not None
         assessment_id = triaged.id
-        with self._uow as uow:
-            verdicts = self._triage_findings(assessment_id, doc)
+        with self._uow.write() as uow:
+            digest = sha256_hex(doc.payload)
+            if recorded := self._log.find_recorded(
+                [triaged.repository_ref_id], TRIAGE, TRIAGE, digest, baseline_id=triaged.id
+            ):
+                (triage, artifact), new_triage = recorded[0], False
+                if triage.run_order_id != run_order_id:
+                    raise ConflictError("triage replay has a different run order binding")
+            else:
+                # nothing is admitted into the baseline until this triage commits, and every
+                # occurrence and move it reads is dated before the triage, never in its instant
+                # (which reads as after it); waited out before the triage's finding locks
+                self._log.hold_admissions(assessment_id)
+                reported = uow.occurrences.list_for_assessment(assessment_id)
+                wait_past_moves(uow, {o.finding_id for o in reported})
+                wait_past(
+                    lambda: uow.occurrences.newest_lead(assessment_id),
+                    f"assessment {assessment_id}'s newest admission",
+                )
+                triage = self._triage_assessment(triaged, doc, provenance, run_order_id)
+                artifact, new_triage = None, True
+            assert triage.created_at is not None
+            verdicts = self._triage_findings(
+                uow, assessment_id, doc, triage.created_at, recording=new_triage
+            )
             # resolved before anything commits: a failed product read leaves no partial triage
             terms = {
                 repository_id: self._countersign_terms(repository_id)
                 for repository_id in {finding.repository_id for _, finding in verdicts}
             }
-            triage, artifact, new_triage = self._triage_assessment(
-                uow, triaged, doc, provenance, run_order_id
-            )
-            if new_triage:
+            if artifact is None:
+                ref = self._objects.put(ObjectKey.parse(f"{TRIAGE}/{digest}.json"), doc.payload)
+                artifact = record_artifact(
+                    uow,
+                    Artifact(
+                        assessment_id=triage.id, digest=ref.sha256, kind=TRIAGE, uri=str(ref.key)
+                    ),
+                )
                 for verdict, finding in verdicts:
                     if verdict.kind is not None:
                         uow.findings.update(
@@ -925,21 +1000,14 @@ class FindingDecisions:
 
     def _triage_assessment(
         self,
-        uow: TraustUnitOfWork,
         triaged: Assessment,
         doc: TriageArtifact,
         provenance: Provenance,
         run_order_id: UUID | None,
-    ) -> tuple[Assessment, Artifact, bool]:
-        digest = sha256_hex(doc.payload)
-        if recorded := self._log.find_recorded(
-            [triaged.repository_ref_id], TRIAGE, TRIAGE, digest, baseline_id=triaged.id
-        ):
-            if recorded[0][0].run_order_id != run_order_id:
-                raise ConflictError("triage replay has a different run order binding")
-            return *recorded[0], False
+    ) -> Assessment:
+        """A new triage's assessment; its document is stored once its verdicts bind."""
         contracts.validate_json("triage#/$defs/canonical_write", doc.payload)
-        triage = self._log.open(
+        return self._log.open(
             Assessment(
                 repository_ref_id=triaged.repository_ref_id,
                 image_id=triaged.image_id,
@@ -952,11 +1020,6 @@ class FindingDecisions:
                 occurred_at=provenance.occurred_at,
             )
         )
-        ref = self._objects.put(ObjectKey.parse(f"{TRIAGE}/{digest}.json"), doc.payload)
-        artifact = record_artifact(
-            uow, Artifact(assessment_id=triage.id, digest=ref.sha256, kind=TRIAGE, uri=str(ref.key))
-        )
-        return triage, artifact, True
 
     def _challenged_base(self, uow: TraustUnitOfWork, finding: Finding) -> str | None:
         """The vector a challenge to `finding` is judged against: an advisory-backed finding's
@@ -1501,11 +1564,6 @@ class FindingDecisions:
             by_label = {row.id: row for row in labels}
             if len(by_label) != len(labels):
                 raise ValidationError("validation source artifact has ambiguous finding labels")
-            row_bound = (
-                self._audit_row_findings(source, document, artifact.id)
-                if report.kind == "security-audit"
-                else None
-            )
             membership = {
                 occurrence.finding_id
                 for occurrence in uow.occurrences.list_for_assessment(source.id)
@@ -1520,6 +1578,18 @@ class FindingDecisions:
                     occurrence.finding_id
                     for occurrence in uow.occurrences.list_for_assessment(baseline.id)
                 )
+            # a stored triage's verdict names its finding as of the triage's recording, so a move
+            # since keeps it there: no comparison with the finding's identity today
+            triaged = report.kind == "triage" and source.kind == TRIAGE
+            if report.kind == "security-audit":
+                row_bound = self._audit_row_findings(source, document, artifact.id)
+            elif triaged:
+                row_bound = {
+                    label: finding.id
+                    for label, finding in self._triage_bindings(uow, source, document).items()
+                }
+            else:
+                row_bound = None
             repository_id = self._inventory.get_ref(source.repository_ref_id).repository_id
             for binding_finding in binding.findings:
                 finding = uow.findings.get(binding_finding.finding_id)
@@ -1528,14 +1598,18 @@ class FindingDecisions:
                 if binding_finding.source_id not in by_label:
                     raise ValidationError("validation finding label is absent from source artifact")
                 reported = by_label[binding_finding.source_id]
-                if report.kind != "threat-model" and (
-                    (
-                        reported.fingerprint is not None
-                        and reported.fingerprint != finding.fingerprint
-                    )
-                    or (
-                        reported.fingerprint_algo is not None
-                        and reported.fingerprint_algo != finding.fingerprint_algo
+                if (
+                    report.kind != "threat-model"
+                    and not triaged
+                    and (
+                        (
+                            reported.fingerprint is not None
+                            and reported.fingerprint != finding.fingerprint
+                        )
+                        or (
+                            reported.fingerprint_algo is not None
+                            and reported.fingerprint_algo != finding.fingerprint_algo
+                        )
                     )
                 ):
                     raise ValidationError("validation finding fingerprint disagrees with source")

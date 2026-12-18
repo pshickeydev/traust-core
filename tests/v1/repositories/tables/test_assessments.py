@@ -11,9 +11,17 @@ from uuid import UUID, uuid4
 import pytest
 import sqlalchemy as sa
 
-from tests.v1.repositories.tables.conftest import T0, Seed, apart, repository_for, same_rows
-from traust_core.v1.errors import NotFoundError, ValidationError
+from tests.v1.repositories.tables.conftest import (
+    T0,
+    Seed,
+    apart,
+    contended,
+    repository_for,
+    same_rows,
+)
+from traust_core.v1.errors import NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.common import RecordBudget
+from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.tables import batches
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 
@@ -543,6 +551,71 @@ def test_assessment_lock_returns_the_exact_record_and_refuses_unknown_identity(s
     assert AssessmentLog(seed.uow).lock(assessment.id) == assessment
     with pytest.raises(NotFoundError):
         seed.uow.assessments.get_for_update(UUID(int=999))
+
+
+@pytest.mark.parametrize("lock", ["lock_for_admission", "hold_admissions"])
+def test_an_assessment_lock_refuses_an_unknown_assessment(seed: Seed, lock: str) -> None:
+    getattr(seed.uow.assessments, lock)(seed.assessment().id)
+    with pytest.raises(NotFoundError):
+        getattr(seed.uow.assessments, lock)(UUID(int=999))
+
+
+@pytest.mark.parametrize(
+    ("held", "taken", "waits"),
+    [
+        ("hold_admissions", "lock_for_admission", True),
+        ("lock_for_admission", "hold_admissions", True),
+        ("lock_for_admission", "lock_for_admission", True),
+        ("hold_admissions", "hold_admissions", False),  # two readers never wait on each other
+    ],
+)
+def test_an_admission_and_a_reader_holding_admissions_off_take_turns(
+    engine: sa.Engine, held: str, taken: str, waits: bool
+) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite's write intent keeps every other writer out")
+    with SqlTraustUnitOfWork(engine) as setup:
+        seed = Seed(setup)
+        assessment = seed.assessment()
+        setup.commit()
+    with SqlTraustUnitOfWork(engine) as holder:
+        getattr(holder.assessments, held)(assessment.id)
+        contender = contended(engine)
+        try:
+            Seed(contender).artifact(assessment)  # a row referencing it never waits
+            if waits:
+                with pytest.raises(RepositoryError):
+                    getattr(contender.assessments, taken)(assessment.id)
+            else:
+                getattr(contender.assessments, taken)(assessment.id)
+        finally:
+            contender.__exit__(None, None, None)
+
+
+def test_an_admission_lock_on_sqlite_is_its_transactions_write_intent(engine: sa.Engine) -> None:
+    if engine.dialect.name != "sqlite":
+        pytest.skip("PostgreSQL's row lock is the test above")
+    with SqlTraustUnitOfWork(engine) as setup:
+        assessment = Seed(setup).assessment()
+        setup.commit()
+    with SqlTraustUnitOfWork(engine).write() as holder:
+        holder.assessments.lock_for_admission(assessment.id)
+        contender = contended(engine)
+        try:
+            contender.assessments.hold_admissions(assessment.id)  # a read
+            with pytest.raises(RepositoryError):
+                Seed(contender).artifact(assessment)
+        finally:
+            contender.__exit__(None, None, None)
+
+
+def test_an_assessments_newest_occurrence_lead(seed: Seed) -> None:
+    assessment = seed.assessment()
+    assert seed.uow.occurrences.newest_lead(assessment.id) is None
+    seed.occurrence(seed.finding(), assessment)
+    lead = seed.uow.occurrences.newest_lead(assessment.id)
+    assert lead is not None and lead <= timedelta(0)
+    assert seed.uow.occurrences.newest_lead(seed.assessment().id) is None
 
 
 def test_census_by_ids_carries_the_line_columns(seed: Seed) -> None:

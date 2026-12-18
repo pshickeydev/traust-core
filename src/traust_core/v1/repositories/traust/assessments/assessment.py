@@ -53,6 +53,16 @@ def _newest(a: Assessment) -> tuple[datetime, UUID | None]:
 
 class AssessmentRepository(RecordRepository[Assessment], Protocol):
     def get_for_update(self, assessment_id: UUID) -> Assessment: ...
+    def lock_for_admission(self, assessment_id: UUID) -> None:
+        """Admit findings into this assessment, one admission at a time, until the transaction
+        ends; a reader holding it off (`hold_admissions`) is waited for (PostgreSQL; SQLite's
+        write intent keeps every other writer out already)."""
+        ...
+
+    def hold_admissions(self, assessment_id: UUID) -> None:
+        """Hold off any admission into this assessment until the transaction ends."""
+        ...
+
     def find_at(self, assessment_id: UUID, occurred_at: datetime) -> Assessment | None: ...
     def list_at(self, timestamps: Mapping[UUID, datetime]) -> list[Assessment]: ...
     def find_scan(
@@ -144,6 +154,20 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         if row is None:
             raise NotFoundError(f"assessment {assessment_id}")
         return self._to_record(row)
+
+    def lock_for_admission(self, assessment_id: UUID) -> None:
+        # NO KEY UPDATE: a row referencing the assessment never waits on it
+        self._lock(assessment_id, self._ids(assessment_id).with_for_update(key_share=True))
+
+    def hold_admissions(self, assessment_id: UUID) -> None:
+        self._lock(assessment_id, self._ids(assessment_id).with_for_update(read=True))
+
+    def _ids(self, assessment_id: UUID) -> sa.Select[tuple[UUID]]:
+        return sa.select(self.table.c.id).where(self.table.c.id == assessment_id)
+
+    def _lock(self, assessment_id: UUID, stmt: sa.Select[tuple[UUID]]) -> None:
+        if self._execute(f"lock assessment {assessment_id}", stmt).one_or_none() is None:
+            raise NotFoundError(f"assessment {assessment_id}")
 
     def find_at(self, assessment_id: UUID, occurred_at: datetime) -> Assessment | None:
         c = self.table.c
