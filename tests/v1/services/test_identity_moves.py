@@ -798,7 +798,12 @@ def test_an_audit_holding_two_moves_of_one_finding_settles_one_step_onto_its_las
     with SqlTraustUnitOfWork(context.database) as uow:
         intake = context.services().findings.intake
         admitted_at = intake._admitted_at(again)
-        assert intake._identities_at(uow, again, admitted_at) == {("v3", "0" * 64): {old}}
+        moves = uow.decisions.list_moves(list(admitted_at))
+        findings = uow.findings.list_by_ids(list(admitted_at))
+        held = intake_service.identities_at(
+            intake._log, findings, admitted_at, moves, own_assessment_id=again.id
+        )
+        assert held == {("v3", "0" * 64): {old}}
 
 
 def _direct_move(finding_id: UUID, fingerprint: str) -> IdentityMove:
@@ -1214,6 +1219,49 @@ def test_a_recording_holding_a_move_and_an_intake_admitting_its_finding_both_com
     assert errors == []
     assert _occurrences(context, mine.id) == {a}  # B held for its review
     assert _occurrences(context, theirs.id) == {a, b}
+
+
+def test_a_settlement_admitting_into_an_audit_a_triage_reads_never_waits_in_a_cycle(
+    context: Context, ref: UUID
+) -> None:
+    """A triage recording holds admissions into its audit off, then locks the findings the audit
+    reports; settling a held move locks the moved finding, then admits into that audit. The
+    moved finding is never one the audit reports (`_held`: an audit reporting it holds
+    nothing), so the settlement only waits for the triage, and both commit (PostgreSQL)."""
+    import threading
+
+    if context.database.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer")
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    wider = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    holding = record(context, report(wider, finding("P-1", "src/one.py")), ref, container)
+    assert holding.id is not None
+    errors: list[BaseException] = []
+
+    def settle() -> None:
+        try:
+            _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+        except BaseException as error:  # reported below, never lost in the thread
+            errors.append(error)
+
+    with SqlTraustUnitOfWork(context.database) as triage:  # as `_store_triage` takes them
+        triage.assessments.hold_admissions(holding.id)
+        reported = _occurrences(context, holding.id)
+        assert old not in reported
+        settling = threading.Thread(target=settle)
+        settling.start()
+        for _ in range(300):  # until the settlement waits on the triage's hold
+            if _waiting_on_a_lock(context, "SELECT traust.assessment.id"):
+                break
+            settling.join(0.01)
+        assert _waiting_on_a_lock(context, "SELECT traust.assessment.id") == 1
+        triage.findings.lock_for_update(reported)  # never the moved finding: no cycle
+        triage.commit()
+    settling.join(10)
+    assert errors == []
+    assert old in _occurrences(context, holding.id)
 
 
 def test_concurrent_intakes_queuing_one_findings_suppression_review_both_commit(

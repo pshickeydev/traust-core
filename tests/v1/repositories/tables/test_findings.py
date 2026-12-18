@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection, Engine, ExecutionContext
 
 from tests.v1.conftest import lift_append_only_guards
-from tests.v1.repositories.tables.conftest import T0, Seed, apart, same_rows
+from tests.v1.repositories.tables.conftest import T0, Seed, apart, contended, same_rows
 from traust_core.v1.errors import ConflictError, RepositoryError, ValidationError
 from traust_core.v1.models.findings import Finding
 from traust_core.v1.models.vocabulary import Validity
@@ -441,6 +441,33 @@ def test_findings_by_ids(seed: Seed) -> None:
     seed.finding()
     assert same_rows(seed.uow.findings.list_by_ids({f1.id, f2.id}), [f1, f2])
     assert seed.uow.findings.list_by_ids([]) == []
+
+
+def test_locked_findings_hold_off_a_change_but_never_a_row_referencing_them(
+    engine: Engine,
+) -> None:
+    """PostgreSQL: the lock alone holds a change off. SQLite: the locking transaction's write
+    intent does, so a row referencing the finding waits too (the one writer)."""
+    with SqlTraustUnitOfWork(engine) as setup:
+        seed = Seed(setup)
+        finding, other = seed.finding(), seed.finding()
+        setup.commit()
+    with SqlTraustUnitOfWork(engine).write() as holder:
+        holder.findings.lock_for_update([other.id, finding.id, uuid4()])
+        contender = contended(engine)
+        try:
+            label = Seed(contender).new_finding_label(finding)
+            if engine.dialect.name == "postgresql":
+                contender.finding_labels.add(label)
+            with pytest.raises(RepositoryError):
+                contender.findings.update(finding.model_copy(update={"title": "changed"}))
+        finally:
+            contender.__exit__(None, None, None)
+
+
+def test_locking_no_findings_reads_nothing(seed: Seed) -> None:
+    seed.uow.findings.lock_for_update([])
+    seed.uow.findings.lock_for_update([uuid4()])
 
 
 def test_read_by_ids_stays_in_creation_order_across_batches(

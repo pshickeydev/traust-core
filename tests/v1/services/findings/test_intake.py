@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
@@ -113,6 +115,42 @@ def rows(engine: Engine, finding_id: UUID) -> dict[str, Any]:
                 (fl.taxonomy, fl.label) for fl in uow.finding_labels.list_for_finding(finding_id)
             ],
         }
+
+
+def test_an_admission_waits_for_a_reader_holding_its_assessments_admissions_off(
+    engine: Engine, target: Target
+) -> None:
+    """A triage reading what an audit reported holds admissions into it off (PostgreSQL): an
+    admission waits until it commits, so it is dated after the triage, never in its reading."""
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite's write intent keeps every other writer out")
+    run = audit(engine, target)
+    admitted: list[UUID] = []
+
+    def admit() -> None:
+        admitted.append(intake(engine).accept(run, [candidate(target)]).created[0])
+
+    with SqlTraustUnitOfWork(engine) as reader:
+        reader.assessments.hold_admissions(run)
+        admitting = threading.Thread(target=admit)
+        admitting.start()
+        deadline = time.monotonic() + 5
+        while not _waiting(engine) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert _waiting(engine), "the admission never waited on the reader"
+        assert admitted == []
+        reader.commit()
+    admitting.join(10)
+    assert len(admitted) == 1
+
+
+def _waiting(engine: Engine) -> bool:
+    with engine.connect() as connection:
+        count = connection.exec_driver_sql(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND datname = current_database()"
+        )
+        return int(count.scalar_one()) > 0
 
 
 def test_a_new_finding_gets_its_occurrence_locations_cwes_and_category(
