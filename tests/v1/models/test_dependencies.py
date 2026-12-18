@@ -864,6 +864,9 @@ def test_evrs_compare_epoch_then_version_then_release(a: str, b: str, order: int
         ("2.0", "2.0.0", Eco.PYPI, True),
         ("2.0", "1!1.0", Eco.PYPI, None),  # an epoch `version_key` drops
         ("1!2.0", "01!1.0", Eco.PYPI, True),
+        ("1.0", "1.0+vendor.1", Eco.PYPI, None),  # a local version `version_key` drops
+        ("1.0+vendor.2", "1.0+vendor.1", Eco.PYPI, None),
+        ("1.1", "1.0+vendor.1", Eco.PYPI, True),
         ("1.2.3", "1.2.3", Eco.MAVEN, True),
         ("1.2.3-SNAPSHOT", "1.2.3", Eco.MAVEN, None),  # only leading numbers are ordered
         ("1.3.0", "1.2.3", Eco.MAVEN, True),

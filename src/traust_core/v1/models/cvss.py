@@ -1007,6 +1007,8 @@ class VexStatuses(Model):
     statuses: tuple[VexProductStatus, ...] = Field(min_length=1)
     scope: CvssProductScope
     acquired_at: datetime | None = None
+    # products whose several definitions state differing versions, which their merged URL drops
+    versions_dropped: frozenset[str] = frozenset()
 
 
 def csaf_statuses(
@@ -1046,12 +1048,32 @@ def csaf_statuses(
         for product_id, status in listed
     )
     tree = _csaf_products(document.product_tree)
+    scope = _csaf_scope(tree, [s.product_id for s in statuses], where)
     return VexStatuses(
         document=f"csaf:{document.meta.tracking.tracking_id or cve_id}",
         publisher=_csaf_publisher(document, where),
         statuses=statuses,
-        scope=_csaf_scope(tree, [s.product_id for s in statuses], where),
+        scope=scope,
         acquired_at=acquired_at,
+        versions_dropped=_versions_dropped(tree, scope),
+    )
+
+
+def _versions_dropped(
+    tree: Mapping[str, Sequence[_Definition]], scope: CvssProductScope
+) -> frozenset[str]:
+    from traust_core.v1.models.purl import Purl  # see `_one_package`
+
+    def version(purl: str | None) -> str | None:
+        parsed = Purl.try_parse(purl) if purl else None
+        return parsed.version if parsed is not None else None
+
+    return frozenset(
+        product_id
+        for product_id, product in scope.products.items()
+        if product.purl is not None
+        and version(product.purl) is None
+        and any(version(p) for d in tree[product_id] for p in d.purls)
     )
 
 

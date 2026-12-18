@@ -4016,19 +4016,24 @@ class ExposureService:
                     continue
                 if kept is None or read is None:
                     continue
-                via: dict[str, str] = {}
+                via: dict[str, tuple[str, str]] = {}
                 for product_id, purl in matched_purls(read.scope, package).items():
                     for listed in read.scope.scored_of([product_id]):
-                        via.setdefault(listed, purl)
+                        via.setdefault(listed, (product_id, purl))
                 for stated in read.statuses:
-                    if (purl := via.get(stated.product_id)) is None:
+                    if (matched := via.get(stated.product_id)) is None:
                         continue
+                    component, purl = matched
                     parsed = Purl.parse(purl)  # matched, so it parsed
                     version = _stated_version(parsed)
-                    # a version the URL states but can't be read is undecided, never versionless
+                    # a version stated but unreadable, or dropped by merging the product's
+                    # definitions, is undecided: never read as versionless
+                    unknown = component in read.versions_dropped or (
+                        parsed.version is not None and version is None
+                    )
                     clears = (
                         None
-                        if parsed.version is not None and version is None
+                        if unknown
                         else vendor_clears(stated.status, version, installed, package.ecosystem)
                     )
                     found.append(

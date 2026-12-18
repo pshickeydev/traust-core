@@ -306,7 +306,13 @@ def installed_is_fixed(installed: str, fixed: str, ecosystem: Ecosystem) -> bool
         return None
     if have_key == fix_key and ecosystem not in _FULLY_ORDERED:
         return True if installed.strip() == fixed.strip() else None
+    if have_key == fix_key and _pep440_local(installed) != _pep440_local(fixed):
+        return None  # `version_key` drops a PEP 440 local version (`+foo`)
     return have_key >= fix_key
+
+
+def _pep440_local(version: str) -> str:
+    return version.strip().partition("+")[2].lower()
 
 
 def _pep440_epoch(version: str) -> str:

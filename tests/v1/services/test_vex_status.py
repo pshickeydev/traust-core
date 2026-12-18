@@ -232,3 +232,26 @@ def test_an_unreadable_document_is_named_and_another_cves_statuses_still_read(
     assert [(s.product_id, s.status, s.clears) for s in read.statements] == [
         ("EXP-9:parse-kit", VexStatus.UNDER_INVESTIGATION, False)
     ]
+
+
+def test_a_product_whose_definitions_disagree_on_its_version_is_undecided(
+    engine: Engine,
+) -> None:
+    doc = json.loads(VEX.read_text())
+    [kit] = [
+        b["product"]
+        for b in doc["product_tree"]["branches"][0]["branches"]
+        if b.get("product", {}).get("product_id") == "parse-kit"
+    ]
+    kit["product_identification_helper"]["purl"] = "pkg:npm/%40acme/parse-kit@1.0.0"
+    again = {"purl": "pkg:npm/%40acme/parse-kit@2.0.0"}  # CSAF forbids it; vendors do it
+    doc["product_tree"]["full_product_names"] = [
+        {"name": "parse-kit", "product_id": "parse-kit", "product_identification_helper": again}
+    ]
+    service = keep(engine, doc, CVE)
+    assert said(service, PARSE_KIT, "3.0.0")[0] == (
+        "EXP-8:parse-kit",
+        VexStatus.NOT_AFFECTED,
+        None,
+        None,  # neither definition names 3.0.0: never read as versionless
+    )

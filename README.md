@@ -476,13 +476,15 @@ as the contract checks a publisher's namespace (RFC 3986). A score listing no
   statuses can't be read is named in `VexReading.unreadable`, never read as stating none.
   Not affected clears (a versioned product only its own version), affected and under
   investigation don't, a fix clears only at or before the installed version, and a product
-  URL's version that can't be read (two epochs that disagree) is undecided. Telling the
+  URL's version that can't be read (two epochs that disagree), or that the product's several
+  definitions disagree on (merging them drops it), is undecided. Telling the
   finding's platform from the vendor's other platforms is `NEED(cvss-platform)`; an
   elimination over several matching products is the caller's rule (D35 Q3: every one must
   clear). A fixed RPM compares by rpm's own EVR order (`Evr`,
   `rpmvercmp`; the epoch from the version or the package URL's `epoch` qualifier), never by
   `version_key`'s leading numbers, which still order ranges. A missing epoch or release that
-  could decide it, a deb or apk fix (no comparator), differing PEP 440 epochs, or a version
+  could decide it, a deb or apk fix (no comparator), differing PEP 440 epochs or local
+  versions, or a version
   `version_key` can't tell apart from the fix is undecided (`None`), never a clearance.
 - **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
   `red-hat` source as `vendor`, named by the publisher its document source declares; with none
