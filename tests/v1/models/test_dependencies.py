@@ -818,6 +818,7 @@ def test_rpm_versions_compare_as_rpmvercmp_does(a: str, b: str, order: int) -> N
         ("2.4 1-3", None, None),
         ("2.4.1-3-4", None, None),
         ("1:", None, None),
+        pytest.param("9" * 5000 + ":1.0-1", None, None, id="epoch-past-int-digit-limit"),
     ],
 )
 def test_an_evr_is_parsed_with_its_epoch_stated_in_text_or_apart(

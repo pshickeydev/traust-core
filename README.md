@@ -469,14 +469,17 @@ as the contract checks a publisher's namespace (RFC 3986). A score listing no
   6.1.6) makes the statuses unreadable, and the listed products resolve through the product
   tree as a score's do, with the same refusals. Statuses are parsed apart from scores, so a
   status a document gets wrong never costs it its scores. `exposure.vex_status(advisory,
-  package, installed)` reads the kept `vex` documents of the advisory's CVEs (never fetched; a
-  GHSA reaches its CVEs through the advisory lookup) and returns each status whose product is
-  the finding's package by its package URL identity (D33), with whether it clears the
-  installed version on that product (`VexStatement.clears`): not affected does (a versioned
-  product only for its own version), affected and under investigation don't, and a fix does
-  only at or before it. Telling the finding's platform from the vendor's other platforms is
-  `NEED(cvss-platform)`; an elimination over several matching products is the caller's rule
-  (D35 Q3: every one must clear). A fixed RPM compares by rpm's own EVR order (`Evr`,
+  package, installed)` reads the kept `vex` documents of the advisory's stored CVE names (a GHSA
+  through its stored CVE aliases; nothing is fetched or looked up) and returns each status
+  whose product is the finding's package by its package URL identity (D33), with whether it
+  clears the installed version on that product (`VexStatement.clears`); a document whose
+  statuses can't be read is named in `VexReading.unreadable`, never read as stating none.
+  Not affected clears (a versioned product only its own version), affected and under
+  investigation don't, a fix clears only at or before the installed version, and a product
+  URL's version that can't be read (two epochs that disagree) is undecided. Telling the
+  finding's platform from the vendor's other platforms is `NEED(cvss-platform)`; an
+  elimination over several matching products is the caller's rule (D35 Q3: every one must
+  clear). A fixed RPM compares by rpm's own EVR order (`Evr`,
   `rpmvercmp`; the epoch from the version or the package URL's `epoch` qualifier), never by
   `version_key`'s leading numbers, which still order ranges. A missing epoch or release that
   could decide it, a deb or apk fix (no comparator), differing PEP 440 epochs, or a version

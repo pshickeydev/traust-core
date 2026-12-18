@@ -50,6 +50,18 @@ class VexStatus(StrEnum):
     UNDER_INVESTIGATION = "under_investigation"
 
 
+class CsafFlagLabel(StrEnum):
+    """CSAF's flag labels: why a vendor's product is not affected."""
+
+    COMPONENT_NOT_PRESENT = "component_not_present"
+    INLINE_MITIGATIONS_ALREADY_EXIST = "inline_mitigations_already_exist"
+    VULNERABLE_CODE_CANNOT_BE_CONTROLLED_BY_ADVERSARY = (
+        "vulnerable_code_cannot_be_controlled_by_adversary"
+    )
+    VULNERABLE_CODE_NOT_IN_EXECUTE_PATH = "vulnerable_code_not_in_execute_path"
+    VULNERABLE_CODE_NOT_PRESENT = "vulnerable_code_not_present"
+
+
 log = logging.getLogger(__name__)
 
 # the vendor source's value before traust-contracts#214, in builds stored before it
@@ -96,14 +108,6 @@ _CSAF_STATUSES: dict[str, VexStatus] = {
     "last_affected": VexStatus.AFFECTED,
     "under_investigation": VexStatus.UNDER_INVESTIGATION,
 }
-# CSAF's flag labels: why a product is not affected
-CsafFlagLabel = Literal[
-    "component_not_present",
-    "inline_mitigations_already_exist",
-    "vulnerable_code_cannot_be_controlled_by_adversary",
-    "vulnerable_code_not_in_execute_path",
-    "vulnerable_code_not_present",
-]
 _D = TypeVar("_D", bound=Dto)
 
 

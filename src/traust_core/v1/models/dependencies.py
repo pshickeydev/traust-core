@@ -223,7 +223,11 @@ class Evr:
             or (dash and not _EVR_PART.fullmatch(release))
         ):
             return None
-        return cls(int(epochs.pop()) if epochs else None, version, release or None)
+        try:
+            stated_epoch = int(epochs.pop()) if epochs else None
+        except ValueError:  # past int()'s digit limit: unorderable, never a crash
+            return None
+        return cls(stated_epoch, version, release or None)
 
     def compare(self, other: Evr) -> int | None:
         """-1, 0 or 1 as rpm orders them; None when a missing epoch or release could decide it
@@ -650,6 +654,14 @@ class VexStatement(Model):
     version: str | None = None
     clears: bool | None
     acquired_at: datetime | None = None
+
+
+class VexReading(Model):
+    """`ExposureService.vex_status`'s answer; `unreadable`: kept documents (`source:CVE`) whose
+    statuses couldn't be read, so what they state is unknown, never none."""
+
+    statements: tuple[VexStatement, ...] = ()
+    unreadable: tuple[str, ...] = ()
 
 
 def vendor_clears(

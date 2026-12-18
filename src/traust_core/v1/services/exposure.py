@@ -144,6 +144,7 @@ from traust_core.v1.models.dependencies import (
     UnassignedImpact,
     UnresolvedManifest,
     Version,
+    VexReading,
     VexStatement,
     VulnerableSymbol,
     evidence_rank,
@@ -3993,21 +3994,27 @@ class ExposureService:
 
     def vex_status(
         self, advisory: AdvisoryIdentifier, package: FindingPackage, installed: Version
-    ) -> tuple[VexStatement, ...]:
+    ) -> VexReading:
         """Each vendor product status naming `package` (D33) in the kept VEX documents of the
-        advisory's CVEs, never fetched; whether it clears `installed` (README: Vendor statuses)."""
+        advisory's stored CVE names; nothing is fetched (README: Vendor statuses)."""
+        with self._uow as uow:
+            stored = uow.advisories.find_by_identifier(advisory)
+        named = [] if stored is None or stored.id is None else self._names_of([stored.id]).values()
+        cves = {_canonical(cve) for names in named for cve in names.cves}
         if _CVE_ID.fullmatch(advisory):
-            cves = [_canonical(advisory)]
-        else:
-            record = self._known_advisory(advisory)
-            names = advisory_ids(record) if record is not None else set()
-            cves = sorted({_canonical(n) for n in names if _CVE_ID.fullmatch(n)})
+            cves.add(_canonical(advisory))
         found: list[VexStatement] = []
+        unreadable: list[str] = []
         for source in _CSAF_SCORES_OF:
-            for cve in cves:
-                stored = self.stored_document(source, cve)
-                read = None if stored is None else csaf_statuses(stored.data, cve)
-                if stored is None or read is None:
+            for cve in sorted(cves):
+                try:
+                    kept = self.stored_document(source, cve)
+                    read = None if kept is None else csaf_statuses(kept.data, cve)
+                except (ValidationError, NotFoundError, IntegrityError) as e:
+                    log.warning("%s:%s statuses unreadable: %s", source, cve, e)
+                    unreadable.append(f"{source}:{cve}")
+                    continue
+                if kept is None or read is None:
                     continue
                 via: dict[str, str] = {}
                 for product_id, purl in matched_purls(read.scope, package).items():
@@ -4016,7 +4023,14 @@ class ExposureService:
                 for stated in read.statuses:
                     if (purl := via.get(stated.product_id)) is None:
                         continue
-                    version = _stated_version(purl)
+                    parsed = Purl.parse(purl)  # matched, so it parsed
+                    version = _stated_version(parsed)
+                    # a version the URL states but can't be read is undecided, never versionless
+                    clears = (
+                        None
+                        if parsed.version is not None and version is None
+                        else vendor_clears(stated.status, version, installed, package.ecosystem)
+                    )
                     found.append(
                         VexStatement(
                             document=read.document,
@@ -4026,13 +4040,11 @@ class ExposureService:
                             status=stated.status,
                             flags=stated.flags,
                             version=version,
-                            clears=vendor_clears(
-                                stated.status, version, installed, package.ecosystem
-                            ),
-                            acquired_at=stored.acquired_at,
+                            clears=clears,
+                            acquired_at=kept.acquired_at,
                         )
                     )
-        return tuple(found)
+        return VexReading(statements=tuple(found), unreadable=tuple(unreadable))
 
     def _require_findings(self) -> FindingService:
         if self._finding_service is None:
@@ -5528,10 +5540,10 @@ def _redacted(text: str) -> str:
     return _QUERY.sub(r"\1?…", _USERINFO.sub(r"\1", text))
 
 
-def _stated_version(purl: str) -> str | None:
-    """A package URL's version, an rpm's `epoch` qualifier joined as rpm writes it (`1:3.0-2`)."""
-    parsed = Purl.try_parse(purl)
-    if parsed is None or parsed.version is None:
+def _stated_version(parsed: Purl) -> str | None:
+    """A package URL's version, an rpm's `epoch` qualifier joined as rpm writes it (`1:3.0-2`);
+    None when it states none, or two epochs that disagree."""
+    if parsed.version is None:
         return None
     epoch = dict(parsed.qualifiers).get("epoch")
     if parsed.ecosystem is not Ecosystem.RPM or epoch is None:
