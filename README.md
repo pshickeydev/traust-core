@@ -1225,13 +1225,24 @@ still binds none: which one recording bound is computed from stored rows later (
 
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact
-and shares the recording path's exact fingerprint join against findings reported by
-its baseline assessment. The keys are the triage artifact's own row labels (`fNNN`),
-not rewritten `orig_id` values. All joined non-duplicate rows are included, including
-weakness and undetermined rows that produced no decision. Missing evidence, missing
-or out-of-scope baselines, and unmatched identities fail closed. No title, ordinal,
-or consumer-side matcher is used. Historical report and triage bytes remain unchanged.
-Current identity matching is exact; no alias resolver is invented for moved fingerprints.
+and shares the recording path's join against findings reported by its baseline assessment,
+read as of the triage's recording: the findings the baseline had reported by then, each verdict
+naming the one holding its identity then (`identities_at`: a move recorded after the triage, or
+in its instant, reads its `from`), else the one a move recorded before then gave it (contracts
+0013). So a settled rebaseline or a distribution's first claim (D37) after the triage keeps its
+verdicts on their findings, and a row settled onto another finding later adds none. Recording
+refuses an identity two of those findings have held; reading gives it to the finding holding it
+then, as triages recorded before this rule were bound. Recording a triage sleeps until the
+database clock has passed its findings' newest recorded move (refused at once, to retry, beyond
+the bound), opens its assessment, then locks those findings (`lock_for_update`: a move changes
+its finding's row before recording it, so one still committing is waited for and read) and
+resolves its verdicts as of the assessment's time; a move dated at or after it is refused, to
+retry. A validation citing a triage assessment binds its rows through the same read. The keys
+are the triage artifact's own row labels (`fNNN`), not rewritten `orig_id` values. All joined
+non-duplicate rows are included, including weakness and undetermined rows that produced no
+decision. Missing evidence, missing or out-of-scope baselines, and identities no finding held
+then (an identity changed with no move record) fail closed. No title, ordinal, or consumer-side
+matcher is used. Historical report and triage bytes remain unchanged.
 
 Authenticated artifact reads expose the existing publisher's native metadata and
 digest-verified bytes without reparsing the report through a consumer schema.

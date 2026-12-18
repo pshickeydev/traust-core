@@ -499,3 +499,15 @@ class Seed:
         self, layer: Layer | None = None, decision: Decision | None = None, **kw: Any
     ) -> Event:
         return self._add("events", self.new_events(layer, decision, **kw))
+
+
+def contended(engine: Engine) -> SqlTraustUnitOfWork:
+    """A second session that gives up on a lock at once: PostgreSQL's lock timeout, SQLite's busy
+    timeout (another connection's write intent excludes its write)."""
+    unit = SqlTraustUnitOfWork(engine)
+    unit.__enter__()
+    if engine.dialect.name == "postgresql":
+        unit.connection.exec_driver_sql("SET lock_timeout = '200ms'")
+    else:
+        unit.connection.exec_driver_sql("PRAGMA busy_timeout = 50")
+    return unit
