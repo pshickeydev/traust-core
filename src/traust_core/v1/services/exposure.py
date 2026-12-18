@@ -4262,7 +4262,8 @@ class ExposureService:
                     fetched[identifier] = self._fetch_document(source, provider, identifier)
                 except (ServiceError, ValidationError) as e:
                     errors[identifier] = _redacted(str(e))
-                    log.warning("%s: %s not kept: %s", source, identifier, errors[identifier])
+                    shown = _log_safe(identifier)
+                    log.warning("%s: %s not kept: %s", source, shown, errors[identifier])
             # bytes the store lost, fetched again unchanged, keep their first fetch time
             new = {
                 i: held[i] if i in held and held[i].digest == fetched[i].digest else fetched[i]
@@ -4367,10 +4368,9 @@ class ExposureService:
         insert, which serializes writers of the kind, so concurrent refreshes see each other.
         Says whether it recorded them, a retry found them recorded, or a newer order holds.
         `onto`: merged bytes, recorded only while that snapshot is latest and stamped just after."""
-        ref = self._objects.put(key, raw)
         with self._uow as uow:
             artifact = record_artifact(
-                uow, Artifact(digest=ref.sha256, kind=FEED_ARTIFACT_KIND, uri=str(ref.key))
+                uow, Artifact(digest=sha256_hex(raw), kind=FEED_ARTIFACT_KIND, uri=str(key))
             )
             assert artifact.id is not None
             latest = uow.feed_snapshots.latest(feed)
@@ -4384,6 +4384,8 @@ class ExposureService:
                 ):
                     # a late retry of an order a newer one has superseded
                     return SnapshotOutcome.SUPERSEDED
+            # stored only once the snapshot naming them will be recorded: a refused one leaves none
+            self._objects.put(key, raw)
             now = self._clock.now()
             if onto is not None and latest is not None:
                 now = latest.retrieved_at

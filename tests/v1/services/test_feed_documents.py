@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
@@ -563,6 +564,29 @@ def test_a_refresh_landing_during_a_keep_is_merged_onto_never_reverted(world: Wo
     kept = world.svc.keep_documents("cve-list", [C])
     assert kept.fetched == (C,) and asked_for(world, C) == 1  # merged again, never refetched
     assert manifest_of(world) == {A: doc(A), C: doc(C), D: doc(D)}  # B: the daily dropped it
+    # the refused merge stored no manifest: every stored one is a recorded snapshot's
+    with SqlTraustUnitOfWork(world.engine) as uow:
+        table = uow.feed_snapshots.table
+        recorded = {
+            uow.artifacts.get(a).uri
+            for a in uow.connection.scalars(
+                sa.select(table.c.artifact_id).where(table.c.feed == "cve-list-documents")
+            )
+        }
+    stored = {
+        str(k) for k in world.objects._blobs if str(k).startswith("feeds/cve-list/manifests/")
+    }
+    assert stored == recorded
+
+
+def test_a_keep_never_logs_an_identifiers_credentials(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    [failure] = world.svc.keep_documents("cve-list", ["https://user:s3cret@cve.test/x"]).failed
+    assert "not its kind of identifier" in failure.error  # refused, and logged
+    assert "s3cret" not in caplog.text
 
 
 def test_a_keep_gives_up_when_other_manifests_keep_landing(
