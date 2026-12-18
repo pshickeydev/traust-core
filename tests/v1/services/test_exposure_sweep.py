@@ -799,3 +799,20 @@ def test_sweep_fix_availability_distinguishes_stated_absent_and_unknown_package_
     )
     assert row.fix_available is available
     assert row.packages == ("npm/lodash",)
+
+
+def test_two_forks_of_one_pin_keep_the_first_as_the_analysis_does() -> None:
+    from traust_core.v1.models.dependencies import SbomContents, SbomEntry, Version
+    from traust_core.v1.services.exposure import _hold_replaced
+
+    held = _hold_replaced(
+        SbomContents(entries=()),
+        [
+            ("golang.org/x/net", Version("v0.29.0"), "example.test/fork-a v0.29.1", True),
+            ("golang.org/x/net", Version("v0.29.0"), "example.test/fork-b v0.29.2", True),
+        ],
+    )
+    assert [(e.name, e.replaced_by) for e in held.entries] == [
+        ("golang.org/x/net", "example.test/fork-a")
+    ]
+    assert isinstance(held.entries[0], SbomEntry)

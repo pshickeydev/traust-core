@@ -4959,7 +4959,9 @@ def _hold_replaced(
             None,
         )
         if at is not None:
-            entries[at] = entries[at].model_copy(update={"replaced_by": replacement})
+            # the first replace wins, as _analyze reads it, when two go.mods fork one pin
+            if entries[at].replaced_by is None:
+                entries[at] = entries[at].model_copy(update={"replaced_by": replacement})
             continue
         entries.append(
             SbomEntry(
