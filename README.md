@@ -461,6 +461,26 @@ as the contract checks a publisher's namespace (RFC 3986). A score listing no
   package only when one of their purls is covered by every other (the least qualified,
   versions dropped); purls no one covers, such as two architectures, name none, so the product
   never matches rather than matching wider. Each product is resolved once.
+- **Vendor statuses (CVSS plan step 3, D8).** `csaf_statuses` reads a CSAF document's
+  `product_status` for one CVE, per product: `known_not_affected` (with the flag labels set on
+  it, directly or through a `product_groups` entry), `fixed` and `first_fixed`, the three
+  affected categories, and `under_investigation`; `recommended` is no status. A product in two
+  of CSAF's exclusive groups (affected, not affected, fixed, under investigation: CSAF test
+  6.1.6) makes the statuses unreadable, and the listed products resolve through the product
+  tree as a score's do, with the same refusals. Statuses are parsed apart from scores, so a
+  status a document gets wrong never costs it its scores. `exposure.vex_status(advisory,
+  package, installed)` reads the kept `vex` documents of the advisory's CVEs (never fetched; a
+  GHSA reaches its CVEs through the advisory lookup) and returns each status whose product is
+  the finding's package by its package URL identity (D33), with whether it clears the
+  installed version on that product (`VexStatement.clears`): not affected does (a versioned
+  product only for its own version), affected and under investigation don't, and a fix does
+  only at or before it. Telling the finding's platform from the vendor's other platforms is
+  `NEED(cvss-platform)`; an elimination over several matching products is the caller's rule
+  (D35 Q3: every one must clear). A fixed RPM compares by rpm's own EVR order (`Evr`,
+  `rpmvercmp`; the epoch from the version or the package URL's `epoch` qualifier), never by
+  `version_key`'s leading numbers, which still order ranges. A missing epoch or release that
+  could decide it, a deb or apk fix (no comparator), differing PEP 440 epochs, or a version
+  `version_key` can't tell apart from the fix is undecided (`None`), never a clearance.
 - **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
   `red-hat` source as `vendor`, named by the publisher its document source declares; with none
   declared it is left out and the build reads stale (`unreadable`) until the next rebuild. Data

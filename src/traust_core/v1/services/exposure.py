@@ -55,6 +55,7 @@ from traust_core.v1.models.cvss import (
     CvssSource,
     FindingPackage,
     csaf_scores,
+    csaf_statuses,
     cve_list_scores,
     nvd_scores,
     osv_scores,
@@ -143,12 +144,13 @@ from traust_core.v1.models.dependencies import (
     UnassignedImpact,
     UnresolvedManifest,
     Version,
-    VexStatus,
+    VexStatement,
     VulnerableSymbol,
     evidence_rank,
     is_advisory_identifier,
     parse_advisory_identifier,
     repo_label,
+    vendor_clears,
     version_key,
 )
 from traust_core.v1.models.feed_documents import (
@@ -188,7 +190,7 @@ from traust_core.v1.models.operations import (
     RunOrder,
     WorkerId,
 )
-from traust_core.v1.models.purl import package_name
+from traust_core.v1.models.purl import Purl, package_name
 from traust_core.v1.models.sbom_formats import parse_sbom
 from traust_core.v1.models.values import CveId, GitSha, HttpsRepoUrl
 from traust_core.v1.models.vocabulary import (
@@ -239,7 +241,7 @@ from traust_core.v1.services.artifact_publishing import (
     record_artifact,
     stored_bytes,
 )
-from traust_core.v1.services.findings.cvss import authority_cvss, effective
+from traust_core.v1.services.findings.cvss import authority_cvss, effective, matched_purls
 from traust_core.v1.services.findings.exposures import exposure_key, stored_name
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
@@ -3989,13 +3991,48 @@ class ExposureService:
             )
         return rows
 
-    def vex_status(self, advisory: AdvisoryIdentifier, product_id: UUID) -> VexStatus | None:
-        """NEED(provider: per-advisory CSAF VEX documents; inventory: vendor product ids)."""
-        raise ConfigError(
-            "vex_status: NEED(provider: a per-advisory CSAF VEX document source; inventory: a "
-            f"product's vendor product ids) - neither is modelled, so {advisory} for product "
-            f"{product_id} can't be answered"
-        )
+    def vex_status(
+        self, advisory: AdvisoryIdentifier, package: FindingPackage, installed: Version
+    ) -> tuple[VexStatement, ...]:
+        """Each vendor product status naming `package` (D33) in the kept VEX documents of the
+        advisory's CVEs, never fetched; whether it clears `installed` (README: Vendor statuses)."""
+        if _CVE_ID.fullmatch(advisory):
+            cves = [_canonical(advisory)]
+        else:
+            record = self._known_advisory(advisory)
+            names = advisory_ids(record) if record is not None else set()
+            cves = sorted({_canonical(n) for n in names if _CVE_ID.fullmatch(n)})
+        found: list[VexStatement] = []
+        for source in _CSAF_SCORES_OF:
+            for cve in cves:
+                stored = self.stored_document(source, cve)
+                read = None if stored is None else csaf_statuses(stored.data, cve)
+                if stored is None or read is None:
+                    continue
+                via: dict[str, str] = {}
+                for product_id, purl in matched_purls(read.scope, package).items():
+                    for listed in read.scope.scored_of([product_id]):
+                        via.setdefault(listed, purl)
+                for stated in read.statuses:
+                    if (purl := via.get(stated.product_id)) is None:
+                        continue
+                    version = _stated_version(purl)
+                    found.append(
+                        VexStatement(
+                            document=read.document,
+                            publisher=read.publisher,
+                            product_id=stated.product_id,
+                            purl=purl,
+                            status=stated.status,
+                            flags=stated.flags,
+                            version=version,
+                            clears=vendor_clears(
+                                stated.status, version, installed, package.ecosystem
+                            ),
+                            acquired_at=stored.acquired_at,
+                        )
+                    )
+        return tuple(found)
 
     def _require_findings(self) -> FindingService:
         if self._finding_service is None:
@@ -5489,6 +5526,18 @@ def _redacted(text: str) -> str:
     """An error's text with any URL's credentials and query removed: either can carry a secret
     (`https://user:pass@host`, `?token=…`)."""
     return _QUERY.sub(r"\1?…", _USERINFO.sub(r"\1", text))
+
+
+def _stated_version(purl: str) -> str | None:
+    """A package URL's version, an rpm's `epoch` qualifier joined as rpm writes it (`1:3.0-2`)."""
+    parsed = Purl.try_parse(purl)
+    if parsed is None or parsed.version is None:
+        return None
+    epoch = dict(parsed.qualifiers).get("epoch")
+    if parsed.ecosystem is not Ecosystem.RPM or epoch is None:
+        return parsed.version
+    stated, _, version = parsed.version.rpartition(":")
+    return None if stated and stated != epoch else f"{epoch}:{version}"
 
 
 def _canonical(identifier: str) -> str:
