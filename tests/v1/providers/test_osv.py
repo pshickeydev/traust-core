@@ -106,18 +106,31 @@ def test_spans_follow_the_events() -> None:
     )
 
 
-def test_distro_ecosystems_map_and_unknown_ones_are_listed_not_dropped() -> None:
+def test_os_package_and_unknown_ecosystems_are_listed_unmodeled_not_dropped() -> None:
+    """An OS package's version means something only within its distribution, which a package
+    row doesn't carry: its ranges are never merged across distributions or compared, so an
+    answer over it reads not checked (unmodeled), never safe or affected."""
     record = parse_osv(
         osv(
             affected(name="openssl", ecosystem="Debian:12"),
+            affected(name="openssl", ecosystem="Ubuntu:22.04"),
             affected(name="openssl", ecosystem="Alpine:v3.18"),
+            affected(name="openssl", ecosystem="Red Hat:enterprise_linux:9::appstream"),
             affected(name="lib", ecosystem="Hackage"),
             {"package": {"ecosystem": "npm"}},
+            affected(name="example.test/mod", ecosystem="Go"),
         ),
         "src",
     )
-    assert [p.ecosystem for p in record.affected] == [Ecosystem.DEB, Ecosystem.APK]
-    assert record.unmodeled_ecosystems == ("Hackage", "npm")
+    assert [p.ecosystem for p in record.affected] == [Ecosystem.GO]
+    assert record.unmodeled_ecosystems == (
+        "Alpine:v3.18",
+        "Debian:12",
+        "Hackage",
+        "Red Hat:enterprise_linux:9::appstream",
+        "Ubuntu:22.04",
+        "npm",
+    )
 
 
 def test_severity_vectors_come_from_the_record_and_each_entry() -> None:

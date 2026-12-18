@@ -33,6 +33,7 @@ from traust_core.v1.providers.analysis import AnalysisRequest, Step, StepResult
 from traust_core.v1.providers.base import Readiness
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.clock import Clock
+from traust_core.v1.providers.package_source import go_replacement, go_replaces
 from traust_core.v1.providers.process import (
     ProcessMemoryCap,
     ProcessOutputLimit,
@@ -440,18 +441,6 @@ def _scanned_modules(records: list[Any]) -> set[str]:
     return out
 
 
-def _replaces_module(text: str, module: str) -> bool:
-    """Whether a go.mod or go.work body replaces `module` with other code, in any directive
-    form: single line, versioned left side, or parenthesized block."""
-    for directive in re.findall(r"(?m)^[ \t]*replace\s*(\([^)]*\)|[^\n(]+)", text):
-        for line in directive.replace("(", "\n").replace(")", "\n").splitlines():
-            fields = line.split()
-            # only the left side names what is replaced
-            if fields and fields[0] == module and "=>" in fields:
-                return True
-    return False
-
-
 def _shas(urls: tuple[str, ...]) -> list[str]:
     """The commit shas these URLs name, once each, sorted."""
     return sorted({c.sha for c in fix_commits(urls)[0]})
@@ -471,16 +460,17 @@ def _defines_module(workspace: Path, module: str) -> bool:
     return False
 
 
-def _replaced_in(workspace: Path, module: str, gowork: str = "") -> bool:
+def _replaced_in(workspace: Path, module: str, version: str | None, gowork: str = "") -> bool:
     """Whether the manifests the scan reads — every go.mod it covers, and the go.work it
-    uses (named by `go env GOWORK`, else the checkout's own) — replace `module`."""
+    uses (named by `go env GOWORK`, else the checkout's own) — replace module@version with
+    other code (a local path included)."""
     workspace_file = Path(gowork) if gowork else (workspace / "go.work")
     manifests = [*go_mods(workspace), workspace_file]
     return any(
-        (
-            manifest.is_file()
-            and _replaces_module(manifest.read_text(encoding="utf-8", errors="replace"), module)
-        )
+        manifest.is_file()
+        and go_replacement(
+            go_replaces(manifest.read_text(encoding="utf-8", errors="replace")), module, version
+        )[0]
         for manifest in manifests
     )
 
@@ -871,7 +861,7 @@ class GovulncheckAnalyzer:
                 # the repository is the advisory's package: its history against the advisory's
                 # fix commits decides, not whether it calls its own code
                 return history
-            if _replaced_in(workspace, query.package.name, toolchain.gowork):
+            if _replaced_in(workspace, query.package.name, query.version, toolchain.gowork):
                 # the scan read other code than the advisory's module: its silence has no
                 # author, so it cannot clear the module
                 degraded = (

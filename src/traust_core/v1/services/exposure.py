@@ -63,6 +63,7 @@ from traust_core.v1.models.cvss import (
     score_of,
 )
 from traust_core.v1.models.dependencies import (
+    FILING_RULE,
     Advisory,
     AdvisoryDependency,
     AdvisoryFacts,
@@ -356,8 +357,8 @@ _ABSENCE_UNPROVEN = "absence unproven: no manifest coverage rule for "
 # The skill's ceiling contract: manifest evidence caps at likely_affected; only a reachability
 # tier (govulncheck, joern) recorded at this head says affected.
 _CAVEAT_SURFACES = (
-    "based on manifest and recorded image SBOMs; vendored code, shaded JARs, static binaries "
-    "and unrecorded images are not checked"
+    "based on manifest and recorded image SBOMs; OS packages, vendored code, shaded JARs, "
+    "static binaries and unrecorded images are not checked"
 )
 _RECORDED_STATE = {
     ImpactClassification.AFFECTED: ImpactState.AFFECTED,
@@ -394,12 +395,14 @@ _JUDGED = frozenset(
         ImpactState.NOT_A_DEPENDENCY,
     }
 )
-# The safe answers: each holds only once every other advisory ecosystem's absence is covered.
 # The branch states that file a finding (FILING_RULE): the headline can't read not affected.
 _OPEN_FINDING = frozenset(
     {ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED, ImpactState.NOT_OBSERVED}
 )
-_SAFE = frozenset(
+# The answers that rest on an absence (out of range, no call seen, not imported): each holds only
+# once every other advisory ecosystem's absence is covered. not_observed still files a finding
+# (FILING_RULE): resting on an absence is not being safe.
+_ABSENCE_ANSWERS = frozenset(
     {ImpactState.VERSION_NOT_IN_RANGE, ImpactState.NOT_OBSERVED, ImpactState.NOT_IMPORTED}
 )
 # A row classification that would make the match not affected, were the evidence settled.
@@ -1224,8 +1227,17 @@ class ExposureService:
         update: dict[str, object] = {"evidence_level": level, "notes": joined}
         if query.package.ecosystem is Ecosystem.GO:
             # a replace onto another module builds that fork: its finding is keyed as one
-            targets = {module: target for module, _, target, _ in go_replaced_pins(checkout)}
-            update["replaced_by"] = targets.get(query.package.name)
+            # a replace naming a version applies to that version only
+            update["replaced_by"] = next(
+                (
+                    target
+                    for module, version, target, _ in go_replaced_pins(checkout)
+                    if module == query.package.name
+                    and query.version is not None
+                    and _same_version(version, query.version, Ecosystem.GO)
+                ),
+                None,
+            )
         log.info(
             "impact analysis of %s for %s@%s at %s: %s via %s%s",
             query.advisory.identifier,
@@ -2861,7 +2873,9 @@ class ExposureService:
                 evidence=_recorded_evidence(found, ImpactState.LIKELY_AFFECTED),
             )
         # a recorded safe verdict on an in-range pin is undecided (the fleet read accepts it)
-        if state == ImpactState.UNDETERMINED or state in _SAFE - {ImpactState.NOT_OBSERVED}:
+        if state == ImpactState.UNDETERMINED or state in _ABSENCE_ANSWERS - {
+            ImpactState.NOT_OBSERVED
+        }:
             return finding(
                 f"the recorded impact analysis says {classification.value}, but the "
                 f"manifest holds {version} in range: undecided",
@@ -3015,7 +3029,7 @@ class ExposureService:
                     recorded.get(ref.id, {}),
                     unprotected,
                 )
-                if row.state in _SAFE:
+                if row.state in _ABSENCE_ANSWERS:
                     unproven[ref.id] = row  # proven only once its coverage resolves
                 else:
                     answers.append(_Answer.of(row))
@@ -3484,7 +3498,7 @@ class ExposureService:
             unheld = _unproven(
                 unprotected, {Ecosystem(packages[d.package_id].ecosystem) for d, _ in held}
             )
-            if state in _SAFE and unheld:
+            if state in _ABSENCE_ANSWERS and unheld:
                 # the held pins are safe, but another of the advisory's ecosystems has no
                 # coverage rule: its absence is unproven, so the answer isn't safe either
                 state, reason, evidence, gap = (
@@ -4618,19 +4632,6 @@ def _worst(rows: Sequence[_Recorded]) -> list[_Recorded]:
 
 _POSITIVE_TIERS = (ImpactClassification.AFFECTED, ImpactClassification.LIKELY_AFFECTED)
 
-# The filing rule (CVSS D8/D8a), the one owner for every door: a recorded verdict files the
-# match as a finding with this advisory_match (confirmed = verified, probable = unverified),
-# or None - eliminated, a `not_affected` entry. `record` applies it as stated; `adjudicate`
-# applies it after its guards, which only ever keep a match filed.
-FILING_RULE: Mapping[ImpactClassification, AdvisoryMatch | None] = {
-    ImpactClassification.AFFECTED: AdvisoryMatch.CONFIRMED,
-    ImpactClassification.LIKELY_AFFECTED: AdvisoryMatch.PROBABLE,
-    ImpactClassification.NOT_OBSERVED: AdvisoryMatch.PROBABLE,
-    ImpactClassification.INCONCLUSIVE: AdvisoryMatch.PROBABLE,
-    ImpactClassification.VERSION_NOT_IN_RANGE: None,
-    ImpactClassification.NOT_IMPORTED: None,
-}
-
 
 @dataclass(frozen=True)
 class _Recorded:
@@ -5088,11 +5089,9 @@ def _scope_member_of(member: _ImpactMember) -> ImpactScopeMember:
 
 
 def _package_id(uow: TraustUnitOfWork, ecosystem: Ecosystem, module: str) -> UUID:
-    """The package row an impact pin names, kept when the advisory's packages weren't."""
-    name = package_name(ecosystem, module)
-    package = uow.packages.find(ecosystem, name) or uow.packages.add(
-        Package(ecosystem=ecosystem, name=name)
-    )
+    """The package row an impact pin names, kept when the advisory's packages weren't,
+    through the packages' one door (D28): get-or-add, so concurrent recorders never race."""
+    package = StoredPackages().file(uow, ecosystem, package_name(ecosystem, module))
     assert package.id is not None
     return package.id
 

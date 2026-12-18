@@ -648,9 +648,9 @@ def test_a_non_local_replace_holds_the_declared_module_at_its_declared_version(
     engine: Engine, tmp_path: Path
 ) -> None:
     """syft follows a go.mod replace to the replacement's path, so the declared module would
-    read absent from the scan (seen live: openshift/kubernetes release-4.19's SBOM held zero
-    golang.org/x/net rows); the ingest holds the declared pin — its identity never reads
-    absent, so a range check runs on the declared version."""
+    read absent from the scan (an SBOM then holds zero golang.org/x/net rows); the ingest
+    holds the declared pin — its identity never reads absent, so a range check runs on the
+    declared version."""
     with SqlTraustUnitOfWork(engine) as uow:
         ref = Seed(uow).repository_ref()
         uow.commit()
@@ -661,7 +661,7 @@ def test_a_non_local_replace_holds_the_declared_module_at_its_declared_version(
         "require (\n"
         "\tgolang.org/x/net v0.29.0\n"
         ")\n\n"
-        "replace golang.org/x/net => github.com/openshift-sustaining/net v0.35.0-sec.4\n"
+        "replace golang.org/x/net => example.test/sustaining-net v0.35.0-sec.4\n"
     )
     raw = json.dumps(
         {
@@ -669,7 +669,7 @@ def test_a_non_local_replace_holds_the_declared_module_at_its_declared_version(
             "components": [
                 {
                     "bom-ref": "f",
-                    "purl": "pkg:golang/github.com/openshift-sustaining/net@v0.35.0-sec.4",
+                    "purl": "pkg:golang/example.test/sustaining-net@v0.35.0-sec.4",
                 }
             ],
             "dependencies": [],
@@ -683,14 +683,14 @@ def test_a_non_local_replace_holds_the_declared_module_at_its_declared_version(
     }
     assert rows_ == {
         ("golang.org/x/net", "v0.29.0", True),  # held at the declared pin, not dropped
-        ("github.com/openshift-sustaining/net", "v0.35.0-sec.4", False),
+        ("example.test/sustaining-net", "v0.35.0-sec.4", False),
     }
 
 
 def test_a_local_path_replace_leaves_the_scanned_sbom_unchanged(
     engine: Engine, tmp_path: Path
 ) -> None:
-    """A replace to the checkout's own code (kubernetes' staging directories) builds the
+    """A replace to the checkout's own code (a monorepo's staging directories) builds the
     declared module, so nothing is held: the scan's rows stand as the tool read them."""
     with SqlTraustUnitOfWork(engine) as uow:
         ref = Seed(uow).repository_ref()

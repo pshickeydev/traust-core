@@ -1161,8 +1161,8 @@ def test_a_module_replaced_by_a_fork_reads_on_its_declared_pin(
     engine: Engine, tmp_path: Path
 ) -> None:
     """A go.mod replace to another module hides the declared module from the scan (syft follows
-    the replace; seen live: openshift/kubernetes release-4.19 read not_imported for
-    golang.org/x/net advisories while master read likely_affected on the declared module): the
+    the replace, so a released branch read not_imported for golang.org/x/net advisories while
+    its default branch read likely_affected on the declared module): the
     held declared pin reads in range where the replacement does not match the advisory."""
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
@@ -1240,6 +1240,51 @@ def test_a_replace_onto_another_module_files_the_forks_finding(
     with SqlTraustUnitOfWork(engine) as uow:
         finding = uow.findings.get(analysis.finding_id)
     assert finding.fork is fork
+
+
+def test_a_fork_and_an_import_of_one_pin_never_decide_each_other(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """One repository builds a fork of x/net@v0.29.0 (a replace onto another module), another
+    imports it plainly. Each commit's verdict is its own impact row, and each files its own
+    finding, the fork's keyed with its marker: neither row nor finding stands for the other."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        forked, imported = default_ref(uow, seed), default_ref(uow, seed)
+    tool.raw = json.dumps(
+        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:golang/golang.org/x/net@v0.29.0"}]}
+    ).encode()
+    service = exposure(engine, tool, objects, X_NET, findings=True)
+    require = "module example.test/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.29.0\n"
+    checkouts = {
+        forked: go_checkout(
+            tmp_path / "fork", require + "\nreplace golang.org/x/net => example.test/net v0.29.1\n"
+        ),
+        imported: go_checkout(tmp_path / "import", require),
+    }
+    for ref, checkout in checkouts.items():
+        service.ingest_dependencies(ref, checkout)
+    answer = service.impact(X_NET.identifier)
+    assert answer.advisory_id is not None
+    findings = {}
+    for ref, checkout in checkouts.items():
+        [item] = service.prepare(answer.advisory_id, ref, checkout)
+        reached = item.model_copy(
+            update={
+                "evidence": item.evidence.model_copy(
+                    update={"govulncheck": ImpactGovulncheck.SYMBOL_REACHABLE}
+                )
+            }
+        )
+        [analysis] = service.record_scope(ref, [reached], [reached.document("1")])
+        findings[ref] = analysis.finding_id
+    with SqlTraustUnitOfWork(engine) as uow:
+        rows = uow.assessment_impacts.list_for_advisory(answer.advisory_id)
+        filed = {ref: uow.findings.get(fid) for ref, fid in findings.items() if fid is not None}
+    assert len(rows) == 2 and len({r.assessment_id for r in rows}) == 2
+    assert len({f.id for f in filed.values()}) == 2
+    assert (filed[forked].fork, filed[imported].fork) == (True, False)
 
 
 def test_a_pass_leaves_its_decisions_in_the_log(
@@ -1450,7 +1495,7 @@ def test_a_likely_affected_verdict_files_a_probable_finding(engine: Engine, tmp_
 
 
 def test_a_degraded_run_names_its_gap_and_never_reads_clean(engine: Engine, tmp_path: Path) -> None:
-    """etcd-io/etcd's govulncheck fails every pass (exit 4): the run used to raise, record
+    """A repository whose govulncheck fails every pass (exit 4): the run used to raise, record
     nothing and leave the failure undiscoverable from the answer. The degraded analysis now
     records with its status, the row keeps the manifest's likely_affected ceiling with a
     reason naming the failure, and the head is never re-queued unchanged."""
@@ -1771,7 +1816,7 @@ def test_an_unorderable_pin_is_decided_only_by_a_reachability_verdict(
     engine: Engine, tmp_path: Path
 ) -> None:
     # a replaced local module reads UNKNOWN: no range can order it, but govulncheck reads the
-    # code, so its verdict at this head decides the pin (seen live: openshift/etcd)
+    # code, so its verdict at this head decides the pin
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         head = default_ref(uow, Seed(uow))

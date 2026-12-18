@@ -343,6 +343,27 @@ def test_the_classification_rubric(evidence: dict[str, object], expected: Impact
 
 
 @pytest.mark.parametrize(
+    "evidence",
+    [
+        {"l1_depends_on": False},
+        {"l1_version_in_range": False},
+        {"manifest_scan": M.MODULE_PINNED_OUT_OF_RANGE},
+    ],
+)
+def test_a_fork_is_never_eliminated(evidence: dict[str, object]) -> None:
+    """A replace onto another module ships the copy: the upstream's version and graph can't
+    clear it, so a verdict that would reads inconclusive (files probable)."""
+    assert ImpactEvidence.model_validate(evidence).classification() != C.INCONCLUSIVE
+    forked = {**evidence, "replaced_by": "example.test/forked v1.0.1"}
+    assert ImpactEvidence.model_validate(forked).classification() == C.INCONCLUSIVE
+
+
+def test_a_reachable_fork_is_affected() -> None:
+    forked = {"replaced_by": "example.test/forked v1.0.1", "govulncheck": G.SYMBOL_REACHABLE}
+    assert ImpactEvidence.model_validate(forked).classification() == C.AFFECTED
+
+
+@pytest.mark.parametrize(
     ("declared", "severity"),
     [
         ("CRITICAL", "critical"),

@@ -616,7 +616,7 @@ def test_go_replaced_pins_name_the_declared_require_behind_a_non_local_replace(
         "\tgithub.com/replaced/dep v1.0.0\n"
         ")\n\n"
         "replace (\n"
-        "\tgolang.org/x/net => github.com/openshift-sustaining/net v0.35.0-sec.4\n"
+        "\tgolang.org/x/net => example.test/sustaining-net v0.35.0-sec.4\n"
         "\tk8s.io/apimachinery => github.com/example/apimachinery\n"
         "\tgithub.com/local/dep => ./staging/local\n"
         ")\n\n"
@@ -625,8 +625,22 @@ def test_go_replaced_pins_name_the_declared_require_behind_a_non_local_replace(
     )
     assert sorted(go_replaced_pins(tmp_path)) == [
         ("github.com/replaced/dep", "v1.0.0", "github.com/example/forked-dep v1.0.1", True),
-        ("golang.org/x/net", "v0.29.0", "github.com/openshift-sustaining/net v0.35.0-sec.4", True),
+        ("golang.org/x/net", "v0.29.0", "example.test/sustaining-net v0.35.0-sec.4", True),
         ("k8s.io/apimachinery", "v0.31.0", "github.com/example/apimachinery", False),
+    ]
+
+
+def test_a_replace_naming_a_version_replaces_only_that_version(tmp_path: Path) -> None:
+    """Go applies a versioned left side to that version alone: another pin of the module is
+    the upstream's code, never the fork's."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\n"
+        "require (\n\tgolang.org/x/net v0.29.0\n\tgolang.org/x/sync v0.8.0\n)\n\n"
+        "replace golang.org/x/net v0.28.0 => example.test/forked-net v0.28.1\n"
+        "replace golang.org/x/sync v0.8.0 => example.test/forked-sync v0.8.1\n"
+    )
+    assert go_replaced_pins(tmp_path) == [
+        ("golang.org/x/sync", "v0.8.0", "example.test/forked-sync v0.8.1", True)
     ]
 
 

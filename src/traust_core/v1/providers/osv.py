@@ -52,13 +52,13 @@ _ECOSYSTEMS = {
     "openSUSE": Ecosystem.RPM,
     "SUSE": Ecosystem.RPM,
 }
-# The ecosystems OSV answers by package name and version; docker/helm have no by-name coverage
-# and distro ecosystems need a release ("Debian:12") a package row doesn't carry.
-OSV_NAMES = {
-    eco: name
-    for name, eco in _ECOSYSTEMS.items()
-    if eco not in (Ecosystem.DEB, Ecosystem.APK, Ecosystem.RPM)
-}
+# OS package ecosystems: a version means something only within its distribution (a backport
+# keeps the upstream number; "Debian:12" and "Ubuntu:22.04" range one name differently), and a
+# package row carries no distribution. Impact reads them as unmodeled: not checked, never safe
+# or affected, as OS packages stayed with grype before core held the scanners.
+DISTRO_ECOSYSTEMS = frozenset({Ecosystem.DEB, Ecosystem.APK, Ecosystem.RPM})
+# The ecosystems OSV answers by package name and version; docker/helm have no by-name coverage.
+OSV_NAMES = {eco: name for name, eco in _ECOSYSTEMS.items() if eco not in DISTRO_ECOSYSTEMS}
 BATCH_SIZE = 800
 _MALWARE = ("malware", "malicious")
 # Advisory records change over days; the hourly due pass and every answer read ask for the
@@ -407,7 +407,7 @@ def parse_osv(raw: bytes, source: str) -> AdvisoryRecord:
             osv_eco, name = str(pkg.get("ecosystem") or ""), pkg.get("name")
             severities += aff.get("severity") or ()
             eco = _ECOSYSTEMS.get(osv_eco.split(":", 1)[0])
-            if eco is None or not name:
+            if eco is None or eco in DISTRO_ECOSYSTEMS or not name:
                 unmodeled.add(osv_eco)
                 continue
             spans, versions, imports = merged.setdefault(

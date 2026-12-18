@@ -225,8 +225,8 @@ def test_timeline_preserves_history_while_complete_corrected_inventory_clears_ol
         (1, 1, 1, 4),
         (1, 1, 0, 4),
         (1, 1, 0, 4),
-        (1, 0, 0, 4),
-        (1, 0, 0, 0),
+        (1, 1, 0, 4),
+        (1, 1, 0, 0),
         (1, 0, 0, 2),
     ]
     assert [dict(row.by_classification) for row in points] == [

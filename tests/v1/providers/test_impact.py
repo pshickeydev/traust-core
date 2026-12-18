@@ -406,7 +406,7 @@ def test_a_listing_past_its_output_cap_is_a_gap_never_a_decision(
             max_output_bytes: int | None = None,
         ) -> ProcessResult:
             if argv[0] == "go" and "env" not in argv:
-                # a kubernetes-sized tree can write a listing no bounded worker should hold
+                # a very large tree can write a listing no bounded worker should hold
                 raise ProcessOutputLimit(
                     ProcessResult(tuple(argv), -9, b"", b"", 0.1), GO_LIST_MAX_OUTPUT_BYTES
                 )

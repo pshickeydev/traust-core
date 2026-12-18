@@ -588,6 +588,18 @@ class ImpactEvidence(Model):
         return max(graded, key=evidence_rank) if graded else None
 
     def classification(self, ecosystem: Ecosystem = Ecosystem.GO) -> ImpactClassification:
+        """The rubric's verdict. A fork (`replaced_by`) is never eliminated: its declared
+        version and dependency graph are the upstream's, not the copy's that ships, so a verdict
+        that would clear it reads `inconclusive` and files probable (contracts' fork rules)."""
+        verdict = self._rubric(ecosystem)
+        if self.replaced_by is not None and verdict in (
+            ImpactClassification.VERSION_NOT_IN_RANGE,
+            ImpactClassification.NOT_IMPORTED,
+        ):
+            return ImpactClassification.INCONCLUSIVE
+        return verdict
+
+    def _rubric(self, ecosystem: Ecosystem) -> ImpactClassification:
         """The rubric: reachability (govulncheck) decides `affected`; manifest, import and
         binary evidence never rise above `likely_affected`; SBOM evidence alone decides nothing."""
         c, g = ImpactClassification, ImpactGovulncheck
@@ -806,14 +818,21 @@ class ExposureDimension(StrEnum):
     CLASSIFICATION = "classification"
 
 
-# In range with a positive or undecided verdict; the rest are context, never exposure.
-EXPOSED = frozenset(
-    {
-        ImpactClassification.AFFECTED,
-        ImpactClassification.LIKELY_AFFECTED,
-        ImpactClassification.INCONCLUSIVE,
-    }
-)
+# The filing rule (CVSS D8/D8a), the one owner for every door: a recorded verdict files the
+# match as a finding with this advisory_match (confirmed = verified, probable = unverified),
+# or None - eliminated, a `not_affected` entry. `record` applies it as stated; `adjudicate`
+# applies it after its guards, which only ever keep a match filed.
+FILING_RULE: Mapping[ImpactClassification, AdvisoryMatch | None] = {
+    ImpactClassification.AFFECTED: AdvisoryMatch.CONFIRMED,
+    ImpactClassification.LIKELY_AFFECTED: AdvisoryMatch.PROBABLE,
+    ImpactClassification.NOT_OBSERVED: AdvisoryMatch.PROBABLE,
+    ImpactClassification.INCONCLUSIVE: AdvisoryMatch.PROBABLE,
+    ImpactClassification.VERSION_NOT_IN_RANGE: None,
+    ImpactClassification.NOT_IMPORTED: None,
+}
+
+# The verdicts that file a finding (FILING_RULE): open, verified or not (D8/D8a), never safe.
+EXPOSED = frozenset(c for c, match in FILING_RULE.items() if match is not None)
 
 
 class ExposureCounts(Model):
