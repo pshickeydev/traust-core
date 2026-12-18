@@ -468,3 +468,20 @@ def test_a_commits_link_reads_walk_both_indexes_in_one_pass(
     )
     assert not by_advisories.seq_scans(), by_advisories.plan
     assert by_advisories.execution_ms < 25, by_advisories.plan
+
+
+@pytest.mark.parametrize("table", ["advisories", "advisory_packages"])
+def test_a_recordings_clock_check_reads_the_newest_link(explained: Profile, table: str) -> None:
+    """A recording whose rows read links waits for the clock to pass the newest advisory and
+    package link (`StoredAdvisories.links_lead`). No index orders either table by time (a
+    contracts change), so each read scans its table: the budget is what one recording pays."""
+    (statement,) = explained(lambda uow: getattr(uow, table).newest_lead())
+    assert statement.execution_ms < 100, statement.plan
+
+
+@pytest.mark.parametrize("table", ["advisories", "advisory_packages"])
+def test_a_recordings_post_check_reads_links_since(explained: Profile, table: str) -> None:
+    """And refuses its audit when a link is dated at or after it (`linked_since`)."""
+    at = datetime.now(UTC)
+    (statement,) = explained(lambda uow: getattr(uow, table).any_since(at))
+    assert statement.execution_ms < 100, statement.plan

@@ -21,8 +21,10 @@ from sqlalchemy.pool import SingletonThreadPool, StaticPool
 from sqlalchemy.util import asbool
 
 from traust_core.v1.errors import ConfigError, ConflictError, NotFoundError, RepositoryError
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 
 _WRITE_INTENT = "traust_write_intent"
+_RECORDING_LOCK = "traust_recording_lock"
 _T = TypeVar("_T")
 
 
@@ -359,15 +361,22 @@ class SqlUnitOfWork:
                 raise RepositoryError(f"{name}: connect failed", operation=f"{name}.connect") from e
             self._open_repositories()
             self.connection.info[_WRITE_INTENT] = False
+            self.connection.info[_RECORDING_LOCK] = None
             self._rollback_only = False
         self._depth += 1
         return self
 
     @contextmanager
-    def write(self) -> Iterator[Self]:
-        """Take SQLite write intent before admission reads; ordinary reads remain unchanged."""
+    def write(self, lock: RecordingLock | None = None) -> Iterator[Self]:
+        """Take SQLite write intent before admission reads; ordinary reads remain unchanged.
+        With `lock`, the recording lock too (SQLite's write intent is it), held to the
+        transaction's end and taken first in a transaction this opens."""
         with self:
             connection = self.connection
+            held = connection.info.get(_RECORDING_LOCK)
+            if lock == RecordingLock.EXCLUSIVE and held == RecordingLock.SHARED:
+                # waiting for every other recording while holding its share never ends
+                raise RepositoryError("a recording sharing the lock can't hold it alone")
             if connection.dialect.name == "sqlite":
                 driver = connection.connection.driver_connection
                 if driver.in_transaction and not connection.info.get(_WRITE_INTENT):
@@ -382,6 +391,20 @@ class SqlUnitOfWork:
                             "cannot acquire SQLite write intent", operation="SqlUnitOfWork.write"
                         ) from error
                     connection.info[_WRITE_INTENT] = True
+            elif lock is not None and held is None:
+                take = (
+                    sa.func.pg_advisory_xact_lock_shared
+                    if lock == RecordingLock.SHARED
+                    else sa.func.pg_advisory_xact_lock
+                )
+                try:
+                    connection.execute(sa.select(take(sa.func.hashtext(_RECORDING_LOCK), 0)))
+                except SQLAlchemyError as error:
+                    raise RepositoryError(
+                        "cannot take the recording lock", operation="SqlUnitOfWork.write"
+                    ) from error
+            if lock is not None and held is None:
+                connection.info[_RECORDING_LOCK] = lock
             yield self
 
     def __exit__(
@@ -417,6 +440,7 @@ class SqlUnitOfWork:
                 raise RepositoryError("cannot commit a rollback-only transaction; roll back first")
             connection.commit()
             connection.info[_WRITE_INTENT] = False
+            connection.info[_RECORDING_LOCK] = None
             events, self._after_commit = self._after_commit, []
             for event in events:
                 event()
@@ -425,6 +449,7 @@ class SqlUnitOfWork:
         self._after_commit.clear()
         self.connection.rollback()
         self.connection.info[_WRITE_INTENT] = False
+        self.connection.info[_RECORDING_LOCK] = None
         self._rollback_only = False
 
     def in_memory(self) -> bool:

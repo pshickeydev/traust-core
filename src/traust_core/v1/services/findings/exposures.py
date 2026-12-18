@@ -100,14 +100,11 @@ def with_exposures(
     this, so a candidate has one identity in either. `candidates` are the document's findings,
     in row order: each is identified by its own row's dependency, never by another row sharing
     its label."""
-    if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
-        # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
+    if not reads_links(doc, advisories):
         return list(candidates)
-    rows = doc.findings
-    if all(e.dependency is None for e in rows):
-        return list(candidates)
+    assert advisories is not None and isinstance(doc, ReportArtifact | VulnFindingsArtifact)
     out = []
-    for entry, candidate in zip(rows, candidates, strict=True):
+    for entry, candidate in zip(doc.findings, candidates, strict=True):
         if str(entry.id) != str(candidate.label):
             raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
         dependency = entry.dependency
@@ -129,6 +126,27 @@ def with_exposures(
             continue
         out.append(_keyed(candidate, canonical, ecosystem, dependency.module))
     return out
+
+
+def reads_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> bool:
+    """Whether identifying `doc`'s findings reads stored advisory links (`with_exposures`): a
+    report's or vuln scan's row stating a `dependency` (traust-contracts#190)."""
+    return (
+        advisories is not None
+        and isinstance(doc, ReportArtifact | VulnFindingsArtifact)
+        and any(e.dependency is not None for e in doc.findings)
+    )
+
+
+def hold_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> bool:
+    """Whether recording `doc` reads stored links (`reads_links`), having slept until the
+    database clock passed the newest one, else refused to retry: every link the recording
+    reads is then dated before its audit. Under the recording lock, so no link is written."""
+    if not reads_links(doc, advisories):
+        return False
+    assert advisories is not None
+    wait_past(advisories.links_lead, "the newest advisory link")
+    return True
 
 
 def recorded_identities(

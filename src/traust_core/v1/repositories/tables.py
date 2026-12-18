@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import cache
 from typing import Any, ClassVar, Generic, Protocol, TypeVar
 from uuid import UUID
@@ -207,6 +207,24 @@ class SqlTableRepository(SqlRepository, Generic[R]):
     def _one(self, operation: str, *where: sa.ColumnElement[bool]) -> R | None:
         row = self._execute(operation, self._select().where(*where)).mappings().one_or_none()
         return None if row is None else self._to_record(row)
+
+    def _newest_lead(self, operation: str, *where: sa.ColumnElement[bool]) -> timedelta | None:
+        """How far the newest row matching `where` is dated ahead of the database clock (negative
+        once the clock has passed it); None when there is none."""
+        postgres = self._connection.dialect.name == "postgresql"
+        now = sa.literal_column(
+            "clock_timestamp()" if postgres else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        )
+        stmt = sa.select(sa.func.max(self.table.c.created_at), now).where(*where)
+        newest, clock = self._execute(operation, stmt).one()
+        if newest is None:
+            return None
+        return newest - (clock if postgres else datetime.fromisoformat(clock))
+
+    def _any_since(self, operation: str, at: datetime, *where: sa.ColumnElement[bool]) -> bool:
+        """Whether a row matching `where` is dated at or after `at`."""
+        stmt = sa.select(sa.literal(1)).where(self.table.c.created_at >= at, *where).limit(1)
+        return self._execute(operation, stmt).first() is not None
 
     def _many_in(
         self,

@@ -1211,10 +1211,7 @@ new finding. Settling goes audit by audit, oldest first: the finding takes each 
 identity (one step per audit, onto its last held move; a step repeating one its review and audit
 recorded is refused), then that audit's held rows are admitted, so it ends on the newest; an exposure
 identity links its own advisory, and leaving one for a path identity takes back the link the
-finding had on its path. Intake takes no lock of its own on the findings it admits; until PR-C's
-transaction lock serialises recordings and settlements (traust-core#592), a settlement committing
-a move between a recording's lookup and its admission on PostgreSQL leaves that report's row
-binding none (an interim gap; SQLite has one writer). Admitting a recorded finding, and each settlement step (before it
+finding had on its path. Admitting a recorded finding, and each settlement step (before it
 locks the finding), sleeps until the database clock has passed that finding's newest recorded
 move (SQLite's is millisecond-grained, and either may be set back); a move further ahead than
 the bound is refused at once, to retry. A replay admits nothing new and never waits, and another
@@ -1222,6 +1219,22 @@ finding's move never holds a recording. A recording whose finding would be dated
 move settled for it, a move dated before a report that already admitted its finding, and a step
 dated before the finding's earlier move, are refused, to retry. A row two admitted findings name
 still binds none: which one recording bound is computed from stored rows later (D31).
+
+**The recording lock (PR-C's C1).** Report intake's recordings, settlements and feed link writes
+take one transaction lock (`RecordingLock`, `SqlUnitOfWork.write(lock=...)`) as the first statement
+of their transaction: PostgreSQL's `pg_advisory_xact_lock`, and SQLite's write intent. Recordings
+(`AssessmentService` for the kinds whose findings it takes in, `LOCKED_KINDS`) share it, so they
+still overlap one another; a settlement (`FindingService.settle_move`, and the answer to a
+rebaseline review before it locks the finding) and a feed's write of advisories and package links
+(`ExposureService`'s advisory keeping and provenance link) hold it alone, so neither runs during
+any recording. A leased recording takes it before its order's lock. A transaction sharing it
+can't take it alone. Its clock invariant: a recording whose rows read stored links waits until
+the database clock has passed the newest advisory and package link, and is refused, to retry, if
+a link is then dated at or after its audit; a feed's write waits until the clock has passed the
+newest audit recorded under the lock, and is refused if one is dated at or after a row it wrote.
+So every link a recording read is dated before its audit, and every link written since after it.
+A replay writes no audit and waits for no link. Two recordings of one document schema still
+queue on that schema's artifact stream lock (`lock_imported`) from publication to commit.
 
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact
