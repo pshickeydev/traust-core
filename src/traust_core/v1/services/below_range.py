@@ -84,6 +84,7 @@ from traust_core.v1.providers.package_source import (
     importers,
     presence,
 )
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher, AssessmentLog
 from traust_core.v1.services.exposure import SUPPLY_CHAIN, ExposureService
 from traust_core.v1.services.findings.intake import FindingIntake
@@ -292,7 +293,11 @@ class BelowRangeService:
             for case, row in rows.items()
             if row.verdict == BelowRangeVerdict.APPLICABLE
         }
-        accepted = store.intake.accept(assessment.id, list(found.values())).findings
+        # filed as a recording files (intake's own transaction): the lock, shared, first; after
+        # `_finding`, whose advisory keeping is a feed write that holds it alone
+        with store.intake._uow.write(RecordingLock.SHARED) as uow:
+            accepted = store.intake.accept(assessment.id, list(found.values())).findings
+            uow.commit()
         if created:
             applicable = len(found)
             store.log.after_commit(
