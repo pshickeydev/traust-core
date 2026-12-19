@@ -55,6 +55,7 @@ from traust_core.v1.models.cvss import (
     CvssSource,
     FindingPackage,
     csaf_scores,
+    csaf_statuses,
     cve_list_scores,
     nvd_scores,
     osv_scores,
@@ -143,12 +144,14 @@ from traust_core.v1.models.dependencies import (
     UnassignedImpact,
     UnresolvedManifest,
     Version,
-    VexStatus,
+    VexReading,
+    VexStatement,
     VulnerableSymbol,
     evidence_rank,
     is_advisory_identifier,
     parse_advisory_identifier,
     repo_label,
+    vendor_clears,
     version_key,
 )
 from traust_core.v1.models.feed_documents import (
@@ -188,7 +191,7 @@ from traust_core.v1.models.operations import (
     RunOrder,
     WorkerId,
 )
-from traust_core.v1.models.purl import package_name
+from traust_core.v1.models.purl import Purl, package_name
 from traust_core.v1.models.sbom_formats import parse_sbom
 from traust_core.v1.models.values import CveId, GitSha, HttpsRepoUrl
 from traust_core.v1.models.vocabulary import (
@@ -240,7 +243,7 @@ from traust_core.v1.services.artifact_publishing import (
     record_artifact,
     stored_bytes,
 )
-from traust_core.v1.services.findings.cvss import authority_cvss, effective
+from traust_core.v1.services.findings.cvss import authority_cvss, effective, matched_purls
 from traust_core.v1.services.findings.exposures import exposure_key, stored_name, wait_past
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
@@ -4063,13 +4066,68 @@ class ExposureService:
             )
         return rows
 
-    def vex_status(self, advisory: AdvisoryIdentifier, product_id: UUID) -> VexStatus | None:
-        """NEED(provider: per-advisory CSAF VEX documents; inventory: vendor product ids)."""
-        raise ConfigError(
-            "vex_status: NEED(provider: a per-advisory CSAF VEX document source; inventory: a "
-            f"product's vendor product ids) - neither is modelled, so {advisory} for product "
-            f"{product_id} can't be answered"
-        )
+    def vex_status(
+        self, advisory: AdvisoryIdentifier, package: FindingPackage, installed: Version
+    ) -> VexReading:
+        """Each vendor product status naming `package` (D33) in the kept VEX documents of the
+        advisory's stored CVE names; nothing is fetched (README: Vendor statuses)."""
+        with self._uow as uow:
+            stored = uow.advisories.find_by_identifier(advisory)
+        named = [] if stored is None or stored.id is None else self._names_of([stored.id]).values()
+        cves = {_canonical(cve) for names in named for cve in names.cves}
+        if _CVE_ID.fullmatch(advisory):
+            cves.add(_canonical(advisory))
+        found: list[VexStatement] = []
+        unreadable: list[str] = []
+        for source in _CSAF_SCORES_OF:
+            for cve in sorted(cves):
+                try:
+                    kept = self.stored_document(source, cve)
+                    read = None if kept is None else csaf_statuses(kept.data, cve)
+                except (ValidationError, NotFoundError, IntegrityError) as e:
+                    log.warning("%s:%s statuses unreadable: %s", source, cve, e)
+                    unreadable.append(f"{source}:{cve}")
+                    continue
+                if kept is None or read is None:
+                    continue
+                # every package URL that is the package, by the listed product it reaches
+                via: dict[str, list[tuple[str, str]]] = {}
+                for matched_id, purl in matched_purls(read.scope, package).items():
+                    for listed in read.scope.scored_of([matched_id]):
+                        via.setdefault(listed, []).append((matched_id, purl))
+                for stated in read.statuses:
+                    if not (paths := via.get(stated.product_id)):
+                        continue
+                    purl = paths[0][1]
+                    parsed = [Purl.parse(p) for _, p in paths]  # matched, so they parsed
+                    versions = {_stated_version(p) for p in parsed}
+                    # versions that disagree, can't be read, or were dropped by merging the
+                    # product's definitions are undecided: never read as versionless
+                    unknown = (
+                        len(versions) > 1
+                        or any(m in read.versions_dropped for m, _ in paths)
+                        or (any(p.version is not None for p in parsed) and None in versions)
+                    )
+                    version = None if unknown else versions.pop()
+                    clears = (
+                        None
+                        if unknown
+                        else vendor_clears(stated.status, version, installed, package.ecosystem)
+                    )
+                    found.append(
+                        VexStatement(
+                            document=read.document,
+                            publisher=read.publisher,
+                            product_id=stated.product_id,
+                            purl=purl,
+                            status=stated.status,
+                            flags=stated.flags,
+                            version=version,
+                            clears=clears,
+                            acquired_at=kept.acquired_at,
+                        )
+                    )
+        return VexReading(statements=tuple(found), unreadable=tuple(unreadable))
 
     def _require_findings(self) -> FindingService:
         if self._finding_service is None:
@@ -5185,34 +5243,65 @@ class StoredAdvisories:
         newest = self.newest_link()
         return None if newest is None else newest[1]
 
-    def canonical(self, identifier: str) -> Advisory | None:
-        """The canonical advisory a stored identifier or alias names."""
+    def kept(self, identifier: str, module: str) -> KeptAdvisory | None:
+        """What the store keeps under `identifier` for `module`, to read as of a time (D31); None
+        when it keeps no advisory of that name."""
         with self._uow as uow:
-            found = uow.advisories.find_by_identifier(identifier)
-            if found is None or found.alias_of_id is None:
-                return found
-            return uow.advisories.get(found.alias_of_id)
-
-    def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
-        """The one ecosystem in which the stored advisory names `module`; None when it names
-        the module in none or in more than one, so an ecosystem is never guessed."""
-        ecosystems = self.ecosystems_of(advisory_id, module)
-        return next(iter(ecosystems)) if len(ecosystems) == 1 else None
-
-    def ecosystems_of(self, advisory_id: UUID, module: str) -> frozenset[str]:
-        """Every ecosystem in which the stored advisory names `module`."""
-        with self._uow as uow:
-            packages = (
-                uow.packages.get(link.package_id)
-                for link in uow.advisory_packages.list_for_advisory(advisory_id)
+            named = uow.advisories.find_by_identifier(identifier)
+            if named is None:
+                return None
+            canonical = (
+                named if named.alias_of_id is None else uow.advisories.get(named.alias_of_id)
             )
-            ecosystems = {
-                p.ecosystem
-                for p in packages
-                if p is not None
-                and stored_name(p.ecosystem, p.name) == stored_name(p.ecosystem, module)
-            }
-        return frozenset(ecosystems)
+            assert named.created_at is not None and canonical.id is not None
+            return KeptAdvisory(named.created_at, canonical, self._links(uow, canonical.id, module))
+
+    @staticmethod
+    def _links(
+        uow: TraustUnitOfWork, advisory_id: UUID, module: str
+    ) -> tuple[tuple[str, datetime], ...]:
+        """(ecosystem, when the link was kept) for each package of the advisory named `module`."""
+        links = uow.advisory_packages.list_for_advisory(advisory_id)
+        packages = {p.id: p for p in uow.packages.list_by_ids({k.package_id for k in links})}
+        found = []
+        for link in links:
+            package = packages[link.package_id]
+            if stored_name(package.ecosystem, package.name) == stored_name(
+                package.ecosystem, module
+            ):
+                assert link.created_at is not None
+                found.append((package.ecosystem, link.created_at))
+        return tuple(found)
+
+
+@dataclass(frozen=True, slots=True)
+class KeptAdvisory:
+    """An advisory as the store keeps it under one name, for one module: when that name was
+    kept, its canonical advisory, and when each link naming the module was kept. Advisories
+    and their links are append-only (contracts 0012), so what it held at a time is exact."""
+
+    named_at: datetime
+    canonical: Advisory
+    links: tuple[tuple[str, datetime], ...]
+
+    @property
+    def ecosystem(self) -> str | None:
+        """The one ecosystem its links name the module in; None for none or several, so an
+        ecosystem is never guessed."""
+        return _one_ecosystem(e for e, _ in self.links)
+
+    # strictly before `at`: every link a recording read is dated before its audit, and every
+    # link written since after it (the recording lock's clock invariant)
+    def canonical_as_of(self, at: datetime) -> Advisory | None:
+        return self.canonical if self.named_at < at else None
+
+    def ecosystem_as_of(self, at: datetime) -> str | None:
+        return _one_ecosystem(e for e, kept in self.links if kept < at)
+
+
+def _one_ecosystem(ecosystems: Iterable[str]) -> str | None:
+    found = set(ecosystems)
+    return found.pop() if len(found) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -5652,6 +5741,18 @@ def _redacted(text: str) -> str:
     """An error's text with any URL's credentials and query removed: either can carry a secret
     (`https://user:pass@host`, `?token=…`)."""
     return _QUERY.sub(r"\1?…", _USERINFO.sub(r"\1", text))
+
+
+def _stated_version(parsed: Purl) -> str | None:
+    """A package URL's version, an rpm's `epoch` qualifier joined as rpm writes it (`1:3.0-2`);
+    None when it states none, or two epochs that disagree."""
+    if parsed.version is None:
+        return None
+    epoch = dict(parsed.qualifiers).get("epoch")
+    if parsed.ecosystem is not Ecosystem.RPM or epoch is None:
+        return parsed.version
+    stated, _, version = parsed.version.rpartition(":")
+    return None if stated and stated != epoch else f"{epoch}:{version}"
 
 
 def _canonical(identifier: str) -> str:
