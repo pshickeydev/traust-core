@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -38,6 +39,7 @@ from traust_core.v1.models.findings import (
 from traust_core.v1.models.inventory import GoneReason, Repository, RepositoryDisposition
 from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.findings import exposures
 from traust_core.v1.services.findings import intake as intake_service
 
 engine, context, ref = recording.engine, recording.context, recording.ref
@@ -901,13 +903,18 @@ def test_a_no_op_move_from_another_repositorys_audit_is_refused(
         )
 
 
+def clock_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Every sleep the clock wait (`exposures.wait_past`) takes, recorded instead of slept."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(exposures, "time", SimpleNamespace(sleep=sleeps.append))
+    return sleeps
+
+
 def test_a_move_far_ahead_of_the_clock_refuses_a_recording_without_waiting(
-    context: Context, ref: UUID
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A move dated further ahead of the database clock than the bounded wait: the recording is
     refused at once, never holding its transaction open to poll."""
-    import time
-
     container = AssessmentKind.CONTAINER
     held = _widget("H-1", "package.json")
     (old,) = _occurrences(context, record(context, report(held), ref, container).id)
@@ -922,10 +929,10 @@ def test_a_move_far_ahead_of_the_clock_refuses_a_recording_without_waiting(
             table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
         )
         uow.commit()
-    started = time.monotonic()
+    sleeps = clock_sleeps(monkeypatch)
     with pytest.raises(ConflictError, match="behind the newest recorded move"):
         record(context, report(web | {"title": "reported at its new identity"}), ref, container)
-    assert time.monotonic() - started < 0.2
+    assert sleeps == []
 
 
 def test_intake_looks_each_identity_up_once_and_reads_no_moves_it_has_none_of(
