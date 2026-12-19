@@ -460,12 +460,23 @@ log = logging.getLogger(__name__)
 
 
 class SnapshotOutcome(StrEnum):
-    """What recording a feed snapshot did: recorded it, found a retry's already recorded, or
-    found the order superseded by a newer one."""
+    """What recording a feed snapshot did; `MOVED`: another landed after the one it merged onto."""
 
     RECORDED = "recorded"
     REPEATED = "repeated"
     SUPERSEDED = "superseded"
+    MOVED = "moved"
+
+
+@dataclass(frozen=True, slots=True)
+class _Onto:
+    """The latest snapshot a merged manifest was built on."""
+
+    snapshot_id: UUID
+
+
+# a keep merges onto the latest manifest; this many refreshes landing in between gives up
+_KEEP_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -4349,6 +4360,57 @@ class ExposureService:
             withdrawn=tuple(withdrawn),
         )
 
+    def keep_documents(self, source: str, identifiers: Sequence[str]) -> DocumentRefresh:
+        """Add documents for advisories no finding names yet to the source's latest manifest,
+        never dropping, replacing or refreshing what it holds (README: Kept documents)."""
+        provider = self._feed_source(source)
+        wanted = list(dict.fromkeys(map(_canonical, identifiers)))
+        if not wanted:
+            raise ValidationError(f"{source}: no identifiers to keep documents for")
+        fetched: dict[str, FeedDocument] = {}
+        errors: dict[str, str] = {}
+        for _ in range(_KEEP_ATTEMPTS):
+            snapshot, manifest = self._latest_manifest(source)
+            if snapshot is None or manifest is None:
+                # a first manifest would read fresh and hide that the daily refresh never ran
+                raise NotFoundError(f"{source}: no documents kept yet; {_REFRESH_DOCUMENTS} first")
+            held = manifest.documents
+            missing = [i for i in wanted if i not in held or not self._still_held(source, held[i])]
+            for identifier in missing:
+                if identifier in fetched or identifier in errors:
+                    continue  # fetched on an earlier attempt: a retry only merges again
+                try:
+                    fetched[identifier] = self._fetch_document(source, provider, identifier)
+                except (ServiceError, ValidationError) as e:
+                    errors[identifier] = _log_safe(str(e))
+                    shown = _log_safe(identifier)
+                    log.warning("%s: %s not kept: %s", source, shown, errors[identifier])
+            # bytes the store lost, fetched again unchanged, keep their first fetch time
+            new = {
+                i: held[i] if i in held and held[i].digest == fetched[i].digest else fetched[i]
+                for i in missing
+                if i in fetched
+            }
+            failed = tuple(
+                DocumentFailure(identifier=i, error=errors[i]) for i in missing if i in errors
+            )
+            kept = DocumentRefresh(source=source, fetched=tuple(new), failed=failed, carried=())
+            if not new:
+                return kept
+            raw = FeedDocumentManifest(source=source, documents={**held, **new}).to_bytes()
+            key = ObjectKey.parse(f"feeds/{source}/manifests/{sha256_hex(raw)}.json")
+            # under the refresh's own order, so that refresh's retries still recognise it as theirs
+            outcome = self._snapshot(
+                _documents_feed(source), key, raw, snapshot.run_order_id, onto=_Onto(snapshot.id)
+            )
+            if outcome is not SnapshotOutcome.MOVED:
+                return kept
+            log.info("%s: another manifest landed while keeping; merging again", source)
+        raise ServiceError(
+            f"{source}: {_KEEP_ATTEMPTS} other manifests landed while keeping documents; "
+            "nothing kept"
+        )
+
     def _states_record(self, source: str, identifier: str, entry: FeedDocument) -> bool:
         """Whether a fetched document is one the build reads whole: it states the record it was
         asked for and every score parses and is the one its vector computes (`_document_scores`,
@@ -4361,16 +4423,21 @@ class ExposureService:
 
     def document_manifest(self, source: str) -> FeedDocumentManifest | None:
         """The source's latest document manifest; None before its first refresh."""
+        return self._latest_manifest(source)[1]
+
+    def _latest_manifest(
+        self, source: str
+    ) -> tuple[FeedSnapshot, FeedDocumentManifest] | tuple[None, None]:
         with self._uow as uow:
             latest = uow.feed_snapshots.latest(_documents_feed(source))
         if latest is None:
-            return None
+            return None, None
         artifact = self._log.get_artifact(latest.artifact_id)
         manifest = FeedDocumentManifest.from_bytes(stored_bytes(self._objects, artifact))
         if manifest.source != source:
             feed = _documents_feed(source)
             raise ValidationError(f"{feed}: its manifest is {manifest.source}'s")
-        return manifest
+        return latest, manifest
 
     def stored_document(self, source: str, identifier: str) -> StoredDocument | None:
         """The identifier's document as the source's latest refresh kept it, checked against its
@@ -4410,11 +4477,21 @@ class ExposureService:
         return FeedDocument(digest=ref.sha256, acquired_at=result.acquisition.acquired_at)
 
     def _snapshot(
-        self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None
+        self,
+        feed: str,
+        key: ObjectKey,
+        raw: bytes,
+        run_order_id: UUID | None,
+        *,
+        onto: _Onto | None = None,
     ) -> SnapshotOutcome:
         """Record the bytes and the feed's snapshot; the retry checks run after the artifact
         insert, which serializes writers of the kind, so concurrent refreshes see each other.
-        Says whether it recorded them, a retry found them recorded, or a newer order holds."""
+        Says whether it recorded them, a retry found them recorded, or a newer order holds.
+        `onto`: merged bytes, recorded only while that snapshot is latest and stamped just after."""
+        if onto is not None and not self._still_latest(feed, onto):
+            return SnapshotOutcome.MOVED  # stores nothing for a merge already outdated
+        # stored before the transaction (never under the feed lock), so a retry repairs them
         ref = self._objects.put(key, raw)
         with self._uow as uow:
             artifact = record_artifact(
@@ -4422,6 +4499,10 @@ class ExposureService:
             )
             assert artifact.id is not None
             latest = uow.feed_snapshots.latest(feed)
+            if onto is not None and (latest is None or latest.id != onto.snapshot_id):
+                # NEED(artifacts: orphaned object GC): a refresh that landed since the check
+                # above leaves this merge's bytes unreferenced
+                return SnapshotOutcome.MOVED  # rolled back: the caller merges onto the new one
             if run_order_id is not None and latest is not None:
                 if latest.run_order_id == run_order_id and latest.artifact_id == artifact.id:
                     return SnapshotOutcome.REPEATED  # a retry that kept the same bytes
@@ -4431,6 +4512,8 @@ class ExposureService:
                     # a late retry of an order a newer one has superseded
                     return SnapshotOutcome.SUPERSEDED
             now = self._clock.now()
+            if onto is not None and latest is not None:
+                now = latest.retrieved_at
             # strictly after the latest, so a clock that stepped back can't hide this manifest
             if latest is not None and now <= latest.retrieved_at:
                 now = latest.retrieved_at + timedelta(milliseconds=1)  # SQLite keeps milliseconds
@@ -4441,6 +4524,11 @@ class ExposureService:
             )
             uow.commit()
         return SnapshotOutcome.RECORDED
+
+    def _still_latest(self, feed: str, onto: _Onto) -> bool:
+        with self._uow as uow:
+            latest = uow.feed_snapshots.latest(feed)
+        return latest is not None and latest.id == onto.snapshot_id
 
     def _required_payload(self, feed: FeedName) -> bytes:
         payload = self.feed_payload(feed)
