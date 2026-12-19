@@ -5,6 +5,7 @@ as a settlement does. Each takes it as its transaction's first statement."""
 
 from __future__ import annotations
 
+import ast
 import json
 import threading
 from collections.abc import Callable, Sequence
@@ -13,11 +14,13 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.services import test_assessment_record as recording
 from tests.v1.services import test_verification as verifying
 from tests.v1.services.findings.test_decisions import ADMIN
 from tests.v1.services.test_assessment_record import record
-from tests.v1.services.test_assessment_record_findings import finding, report
+from tests.v1.services.test_assessment_record_findings import _store_advisory, finding, report
+from tests.v1.services.test_assessment_record_packages import ADVISORY, _distro, _filed
 from tests.v1.services.test_below_range_lane import (
     CASE,
     PROVENANCE,
@@ -36,6 +39,7 @@ from tests.v1.services.test_recording_lock import (
     _until,
 )
 from traust_core.v1.context import Context
+from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.artifacts import BelowRangeVerdictsArtifact, ReportArtifact
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.attestation import AttestationDecision
@@ -45,6 +49,8 @@ from traust_core.v1.models.findings import CandidateFormat, FindingCandidate, In
 from traust_core.v1.models.remediation import Verification
 from traust_core.v1.models.vocabulary import SourceType
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock
+from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.ledger import LedgerConfig
 
@@ -483,3 +489,106 @@ def test_a_filer_overlaps_an_audit_recording_of_another_schema(
         audit.join(30)
     [filed] = [t for t in seen if "occurrence" in t.inserted]
     _first(filed, "ShareLock", True)
+
+
+# a distribution's claim (`FindingIntake._rekey`) moves a finding under its caller's lock
+
+
+def _legacy_claim(context: Context, ref: UUID) -> tuple[UUID, UUID, list[FindingCandidate]]:
+    """A finding filed before Core recorded a finding's package (as 0011 leaves one), an audit of
+    its repository, and a distro row whose intake claims it (D37): taking it in rekeys the
+    finding onto that distribution's key."""
+    _store_advisory(context, ADVISORY)
+    (legacy,) = _filed(context, ref, _distro("R-1", "Containerfile"))
+    claim = report(_distro("R-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1"))
+    with SqlTraustUnitOfWork(context.database) as uow:
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == legacy.id).values(package_id=None)
+        )
+        head = uow.repository_refs.get(ref)
+        audit = Seed(uow).assessment(head, kind=CONTAINER, occurred_at=recording.WHEN)
+        uow.commit()
+    assert legacy.id is not None and audit.id is not None
+    stated = FindingCandidate.of_report(claim.findings, head.repository_id)
+    advisories = context.services().findings._advisories
+    return legacy.id, audit.id, with_exposures(claim, stated, advisories)
+
+
+def _moves(context: Context, finding_id: UUID) -> int:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        return len(uow.decisions.list_moves([finding_id]))
+
+
+def test_a_distribution_claim_taken_in_with_no_recording_lock_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """Intake that would rekey a legacy finding without the recording lock held is refused
+    before anything moves: every door that takes findings in holds the lock."""
+    legacy, audit, candidates = _legacy_claim(context, ref)
+    intake = context.services().findings.intake
+    with pytest.raises(ConfigError, match="under the recording lock"):
+        intake.accept(audit, candidates)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.findings.get(legacy).distribution is None
+    assert _moves(context, legacy) == 0
+
+
+@pytest.mark.parametrize("mode", [RecordingLock.SHARED, RecordingLock.EXCLUSIVE])
+def test_a_distribution_claim_rekeys_under_its_callers_lock_shared_or_alone(
+    context: Context, ref: UUID, mode: RecordingLock
+) -> None:
+    """The claim runs under whichever lock its caller holds: shared in a recording, alone in a
+    settlement. It moves the legacy finding onto the distribution's key and records the move."""
+    legacy, audit, candidates = _legacy_claim(context, ref)
+    intake = context.services().findings.intake
+    with intake._uow.write(mode) as uow:
+        taken = intake.accept(audit, candidates)
+        uow.commit()
+    assert taken.findings[Label("R-1")] == legacy
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.findings.get(legacy).distribution == "example"
+    assert _moves(context, legacy) == 1
+
+
+# Every door that takes findings in, each taking the recording lock first (its lock-first test
+# above, #647's and #652's); a new caller of `FindingIntake.accept` is reviewed here first.
+_LOCKED_DOORS = frozenset(
+    {
+        ("assessment.py", "record_scan"),
+        ("assessment.py", "_record_findings"),
+        ("below_range.py", "record"),
+        ("exposure.py", "_record_impact_member"),
+        ("remediation.py", "_record"),
+        ("findings/service.py", "settle_move"),
+    }
+)
+
+
+def _named(receiver: ast.expr) -> str | None:
+    """The name a call's receiver goes by: `intake`, `self._intake`, `store.intake` alike."""
+    if isinstance(receiver, ast.Attribute):
+        return receiver.attr
+    return receiver.id if isinstance(receiver, ast.Name) else None
+
+
+def test_every_caller_of_intake_is_a_door_that_takes_the_recording_lock() -> None:
+    """Intake may rekey a finding, a move that needs the recording lock held (`_rekey` refuses
+    without it). Every function in `src` calling `FindingIntake.accept` is one of the doors that
+    take the lock first, so a new caller fails here until it takes the lock and is listed."""
+    services = Path(recording.__file__).parents[3] / "src" / "traust_core" / "v1" / "services"
+    callers = set()
+    for path in services.rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for call in ast.walk(function):
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "accept"
+                    and _named(call.func.value) in ("intake", "_intake")
+                ):
+                    callers.add((path.relative_to(services).as_posix(), function.name))
+    assert callers == _LOCKED_DOORS

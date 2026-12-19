@@ -1279,7 +1279,11 @@ verification's regressions (`VerificationService`). A settlement (`FindingServic
 and the answer to a rebaseline review before it locks the finding), a claim correction
 (`FindingService.correct_claim`), which moves a finding as a settlement does, and a feed's write
 of advisories and package links (`ExposureService`'s advisory keeping and provenance link) hold
-it alone, so none runs during any recording. A feed lookup whose advisory, aliases and links are all kept writes nothing and
+it alone, so none runs during any recording. A distribution's claim of a legacy finding (D37,
+`FindingIntake._rekey`) moves it under whichever lock its caller holds (shared in a recording,
+alone in a settlement) and is refused with none held. Two claims of one finding conflict through
+the rekey's compare-and-set; a recording may still admit the legacy finding by its old key while
+another recording rekeys it. A feed lookup whose advisory, aliases and links are all kept writes nothing and
 takes no lock. A leased recording takes it before its order's lock. A transaction sharing it
 can't take it alone, and on PostgreSQL a caller's open transaction that already wrote or locked a
 row can't take it at all (it could wait on a recording waiting on that row). Its clock
