@@ -1287,9 +1287,10 @@ under the lock, and is refused if one is dated at or after a row it wrote. So ev
 recording read is dated before its audit, and every link written since after it. A replay
 writes no audit and waits for no link. An impact filing's identity is its kept advisory and the
 package its document names, never a stored link, and no read binds an impact analysis as of its
-audit, so the clock invariant leaves it out (`LOCKED_KINDS` has no `impact`). Neither link table is ordered by time, so a recording
-that reads links scans each once. Two recordings of one document schema still queue on that
-schema's artifact stream lock (`lock_imported`) from publication to commit.
+audit, so the clock invariant leaves it out (`LOCKED_KINDS` has no `impact`). Each link table's
+newest row is one probe of its `created_at` index (contracts 0016). Two recordings of one
+document schema still queue on that schema's artifact stream lock (`lock_imported`) from
+publication to commit.
 
 **A row's finding (D31, PR-C's C2).** Which finding a recorded report or vuln-scan row names is
 computed from the stored document, never from today's feed (`FindingIntake.row_candidates`, the
