@@ -236,6 +236,7 @@ from traust_core.v1.providers.tools import osv as osv_tool
 from traust_core.v1.providers.tools.adapter import ScanOutput
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.artifact_publishing import (
     AssessmentLog,
     RedactionPolicy,
@@ -243,7 +244,7 @@ from traust_core.v1.services.artifact_publishing import (
     stored_bytes,
 )
 from traust_core.v1.services.findings.cvss import authority_cvss, effective, matched_purls
-from traust_core.v1.services.findings.exposures import exposure_key, stored_name
+from traust_core.v1.services.findings.exposures import exposure_key, stored_name, wait_past
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.operations import OpsService, PolicyDenied
@@ -1615,9 +1616,7 @@ class ExposureService:
             if record is None:
                 missing += 1
                 continue
-            with self._uow as uow:
-                advisory = self._keep_advisory(uow, record)
-                uow.commit()
+            advisory = self._keep(record)
             records.append(record.model_copy(update={"advisory_id": advisory.id}))
         expanded = []
         for record in records:
@@ -1631,9 +1630,7 @@ class ExposureService:
                 )
                 missing += 1
                 continue
-            with self._uow as uow:
-                advisory = self._keep_advisory(uow, combined)
-                uow.commit()
+            advisory = self._keep(combined)
             expanded.append(combined.model_copy(update={"advisory_id": advisory.id}))
         return expanded, missing, rejected
 
@@ -1701,13 +1698,16 @@ class ExposureService:
                 log.warning("finding %s names an unmatched advisory identifier", finding_id)
             return check.model_copy(update={"conflict": conflict})
         best = matches[0]
-        with self._uow as uow:
-            advisory = uow.advisories.find_by_identifier(best.identifier) or uow.advisories.add(
-                Advisory(
-                    identifier=best.identifier,
-                    published_at=datetime.combine(best.published, time(), UTC),
+        with self._feed_write() as uow:
+            advisory = uow.advisories.find_by_identifier(best.identifier)
+            if advisory is None:
+                advisory = uow.advisories.add(
+                    Advisory(
+                        identifier=best.identifier,
+                        published_at=datetime.combine(best.published, time(), UTC),
+                    )
                 )
-            )
+                self._after_recordings([advisory])
             assert advisory.id is not None
             self._findings.link_advisory(finding_id, advisory.id, best.match)
             uow.commit()
@@ -1731,6 +1731,14 @@ class ExposureService:
         self.require_commit_advisories()
         records = self._require_lookup().for_commit(commit).data
         with self._uow as uow:
+            stored = [self._stored(uow, record) for record in records]
+        if all(stored):  # a known answer writes nothing, so it never waits for a recording
+            return tuple(
+                record.model_copy(update={"advisory_id": advisory.id})
+                for record, advisory in zip(records, stored, strict=True)
+                if advisory is not None
+            )
+        with self._feed_write() as uow:
             kept = tuple(
                 record.model_copy(update={"advisory_id": self._keep_advisory(uow, record).id})
                 for record in records
@@ -1746,10 +1754,7 @@ class ExposureService:
             return None
         if not record.withdrawn:
             record = self._with_alias_packages(record)
-        with self._uow as uow:
-            advisory = self._keep_advisory(uow, record)
-            uow.commit()
-        return record.model_copy(update={"advisory_id": advisory.id})
+        return record.model_copy(update={"advisory_id": self._keep(record).id})
 
     def _known_advisory(self, identifier: AdvisoryIdentifier) -> AdvisoryRecord | None:
         """`find_advisory` without keeping anything: the advisory as its source states it, with
@@ -1841,7 +1846,58 @@ class ExposureService:
             }
         )
 
+    def _keep(self, record: AdvisoryRecord) -> Advisory:
+        """The record's canonical advisory (`_keep_advisory`); a record already kept whole is
+        read without the recording lock, so a lookup never waits for a recording."""
+        with self._uow as uow:
+            stored = self._stored(uow, record)
+        if stored is not None:
+            return stored
+        with self._feed_write() as uow:
+            advisory = self._keep_advisory(uow, record)
+            uow.commit()
+        return advisory
+
+    def _stored(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory | None:
+        """The record's canonical advisory when every name and package link it states is kept
+        already, so keeping it would write nothing; else None."""
+        known = [uow.advisories.find_by_identifier(n) for n in (record.identifier, *record.aliases)]
+        if not known or any(a is None for a in known):
+            return None
+        first = known[0]
+        assert first is not None
+        canonical = uow.advisories.get(first.alias_of_id) if first.alias_of_id else first
+        assert canonical.id is not None
+        for affected in record.affected:
+            package = uow.packages.find(affected.ecosystem, affected.name)
+            if package is None or package.id is None:
+                return None
+            if uow.advisory_packages.find(canonical.id, package.id) is None:
+                return None
+        return canonical
+
+    @contextmanager
+    def _feed_write(self) -> Iterator[TraustUnitOfWork]:
+        """A feed's write of advisories and links: under the recording lock, alone, once the
+        database clock has passed every audit recorded under it, so a row it writes is dated
+        after each of them and a read as of one never sees it."""
+        with self._uow.write(RecordingLock.EXCLUSIVE) as uow:
+            wait_past(self._log.recordings_lead, "the newest recorded assessment")
+            yield uow
+
+    def _after_recordings(self, written: Sequence[Advisory | AdvisoryPackage]) -> None:
+        """Refuse, to retry, rows stored at or before a recorded audit: the clock went back
+        after `_feed_write`'s wait, and that audit would read them as already kept."""
+        stored = [row.created_at for row in written if row.created_at is not None]
+        if stored and self._log.recorded_since(min(stored)):
+            raise ConflictError(
+                "the database clock is behind a recorded assessment; retry once it has passed it"
+            )
+
     def _keep_advisory(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory:
+        """The record's canonical advisory, keeping it, its aliases and package links; inside
+        `_feed_write`."""
+        written: list[Advisory | AdvisoryPackage] = []
         # Aliases join the first one already known, so one vulnerability keeps one canonical row.
         names = [record.identifier, *record.aliases]
         known = [a for a in map(uow.advisories.find_by_identifier, names) if a is not None]
@@ -1852,20 +1908,27 @@ class ExposureService:
             canonical = uow.advisories.get_or_add(
                 Advisory(identifier=record.identifier, published_at=record.published_at)
             )
+            written.append(canonical)
         assert canonical.id is not None
         for name in {n for n in names if n != canonical.identifier} - {a.identifier for a in known}:
             published = record.published_at if name == record.identifier else None
-            uow.advisories.get_or_add(
-                Advisory(alias_of_id=canonical.id, identifier=name, published_at=published)
+            written.append(
+                uow.advisories.get_or_add(
+                    Advisory(alias_of_id=canonical.id, identifier=name, published_at=published)
+                )
             )
         for affected in record.affected:
             package = uow.packages.get_or_add(
                 Package(ecosystem=affected.ecosystem, name=affected.name)
             )
             assert package.id is not None
-            uow.advisory_packages.get_or_add(
-                AdvisoryPackage(advisory_id=canonical.id, package_id=package.id)
-            )
+            if uow.advisory_packages.find(canonical.id, package.id) is None:
+                written.append(
+                    uow.advisory_packages.get_or_add(
+                        AdvisoryPackage(advisory_id=canonical.id, package_id=package.id)
+                    )
+                )
+        self._after_recordings(written)
         return canonical
 
     def advisory_names(self, finding_ids: Collection[UUID]) -> dict[UUID, AdvisoryNames]:
@@ -5079,6 +5142,18 @@ class StoredAdvisories:
 
     def __init__(self, uow: TraustUnitOfWork) -> None:
         self._uow = uow
+
+    def newest_link(self) -> tuple[datetime, timedelta] | None:
+        """When the newest advisory or package link is dated, and how far ahead of the database
+        clock; None when there is none."""
+        with self._uow as uow:
+            newest = (uow.advisories.newest_at(), uow.advisory_packages.newest_at())
+        return max((n for n in newest if n is not None), default=None)
+
+    def links_lead(self) -> timedelta | None:
+        """How far the newest advisory or package link is dated ahead of the database clock."""
+        newest = self.newest_link()
+        return None if newest is None else newest[1]
 
     def canonical(self, identifier: str) -> Advisory | None:
         """The canonical advisory a stored identifier or alias names."""

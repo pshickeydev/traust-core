@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Collection, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -100,14 +100,11 @@ def with_exposures(
     this, so a candidate has one identity in either. `candidates` are the document's findings,
     in row order: each is identified by its own row's dependency, never by another row sharing
     its label."""
-    if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
-        # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
+    if not reads_links(doc, advisories):
         return list(candidates)
-    rows = doc.findings
-    if all(e.dependency is None for e in rows):
-        return list(candidates)
+    assert advisories is not None and isinstance(doc, ReportArtifact | VulnFindingsArtifact)
     out = []
-    for entry, candidate in zip(rows, candidates, strict=True):
+    for entry, candidate in zip(doc.findings, candidates, strict=True):
         if str(entry.id) != str(candidate.label):
             raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
         dependency = entry.dependency
@@ -129,6 +126,33 @@ def with_exposures(
             continue
         out.append(_keyed(candidate, canonical, ecosystem, dependency.module))
     return out
+
+
+def reads_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> bool:
+    """Whether identifying `doc`'s findings reads stored advisory links (`with_exposures`): a
+    report's or vuln scan's row stating a `dependency` (traust-contracts#190)."""
+    return (
+        advisories is not None
+        and isinstance(doc, ReportArtifact | VulnFindingsArtifact)
+        and any(e.dependency is not None for e in doc.findings)
+    )
+
+
+def hold_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> datetime | None:
+    """When the newest stored link is dated, if recording `doc` reads links (`reads_links`):
+    once the database clock has passed it, else refused to retry, so every link the recording
+    reads is dated before its audit. Under the recording lock no link is written meanwhile, so
+    the recording compares its audit with it after (the clock may have gone back)."""
+    if not reads_links(doc, advisories):
+        return None
+    assert advisories is not None
+    newest = advisories.newest_link()
+    if newest is None:
+        return None
+    at, ahead = newest
+    if ahead >= timedelta(0):
+        wait_past(advisories.links_lead, "the newest advisory link")
+    return at
 
 
 def recorded_identities(
