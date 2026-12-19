@@ -809,9 +809,6 @@ class FindingIntake:
         identities: dict[tuple[str, str], Finding],
     ) -> dict[tuple[str, str], Finding | None]:
         """Each identity's recorded finding, looked up once for the clock wait and the take."""
-        # NEED(report-row-binding): a settlement committing a move between this lookup and the
-        # admission leaves the report naming the identity the finding left; PR-C's transaction
-        # lock serialises recordings and settlements (traust-core#592)
         return {
             (k.algo, k.value): self._match(uow, repository_id, (k.algo, k.value), identities)
             for k in keys
