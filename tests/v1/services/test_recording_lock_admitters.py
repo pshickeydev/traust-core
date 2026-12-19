@@ -9,7 +9,6 @@ import json
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -19,7 +18,14 @@ from tests.v1.services import test_verification as verifying
 from tests.v1.services.findings.test_decisions import ADMIN
 from tests.v1.services.test_assessment_record import record
 from tests.v1.services.test_assessment_record_findings import finding, report
-from tests.v1.services.test_below_range_lane import PROVENANCE, go_lane, review, verdicts
+from tests.v1.services.test_below_range_lane import (
+    CASE,
+    PROVENANCE,
+    Lane,
+    go_lane,
+    review,
+    verdicts,
+)
 from tests.v1.services.test_identity_moves import _answer, _occurrences, _review_of
 from tests.v1.services.test_recording_lock import (
     _advisory_waiters,
@@ -30,12 +36,13 @@ from tests.v1.services.test_recording_lock import (
     _until,
 )
 from traust_core.v1.context import Context
-from traust_core.v1.models.artifacts import ReportArtifact
+from traust_core.v1.models.artifacts import BelowRangeVerdictsArtifact, ReportArtifact
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.attestation import AttestationDecision
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.dependencies import AdvisoryIdentifier
 from traust_core.v1.models.findings import CandidateFormat, FindingCandidate, IntakeResult, Label
+from traust_core.v1.models.remediation import Verification
 from traust_core.v1.models.vocabulary import SourceType
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings.intake import FindingIntake
@@ -102,7 +109,7 @@ def _narrowing(context: Context, ref: UUID) -> tuple[UUID, UUID]:
     return old, _review_of(context, old)
 
 
-def _lib_row(label: str) -> dict[str, Any]:
+def _lib_row(label: str) -> dict[str, object]:
     """A report row stating the below-range lane's dependency (no ecosystem: filed by its path
     until its advisory is kept)."""
     return finding(
@@ -119,25 +126,24 @@ def _lib_row(label: str) -> dict[str, Any]:
     )
 
 
-def _below_range(context: Context, tmp_path: Path) -> tuple[Any, UUID, Callable[[], UUID]]:
-    """The below-range lane on the context's store, its repository's default ref, and its
-    applicable review's filing (the lane's one case); the advisory not kept yet."""
+def _below_range(context: Context, tmp_path: Path) -> tuple[Lane, UUID, BelowRangeVerdictsArtifact]:
+    """The below-range lane on the context's store, its repository's default ref, and the
+    applicable review of the lane's one case; the advisory not kept yet."""
     lane = go_lane(context.database)
     repository_id = lane.repository()
     with SqlTraustUnitOfWork(context.database) as uow:
         [head] = [r for r in uow.repository_refs.list_for(repository_id) if r.is_default]
     assert head.id is not None
     scan = lane.service().scan(repository_id, tmp_path)
-    doc = verdicts(scan.assessment_id, review())
-
-    def file() -> UUID:
-        [filed] = lane.service().record(doc, PROVENANCE).findings.values()
-        return filed
-
-    return lane, head.id, file
+    return lane, head.id, verdicts(scan.assessment_id, review())
 
 
-def _verifying(context: Context, tmp_path: Path) -> tuple[Context, Any]:
+def _file_review(lane: Lane, doc: BelowRangeVerdictsArtifact) -> UUID:
+    """The finding the review's one applicable case files."""
+    return lane.service().record(doc, PROVENANCE).findings[CASE]
+
+
+def _verifying(context: Context, tmp_path: Path) -> tuple[Context, verifying.World]:
     """A verification door on the context's store (its own context, as the verification tests
     wire it) and a world: confirmed findings on a default branch, a patched commit."""
     verifier = verifying.make_context(context.database, tmp_path / "verify")
@@ -158,9 +164,10 @@ REGRESSION = {
 }
 
 
-def _verify(verifier: Context, world: Any, **changes: Any) -> Any:
+def _verify(verifier: Context, world: verifying.World) -> Verification:
+    """A verification of the world's findings stating one regression (`REGRESSION`)."""
     return verifier.services().verification.record(
-        verifying.report(world, **changes), verifying.provenance()
+        verifying.report(world, regressions=[REGRESSION]), verifying.provenance()
     )
 
 
@@ -238,10 +245,11 @@ def test_each_door_takes_the_lock_as_its_first_statement(
     if door == "scanner":
         work = lambda: _scan(context, ref, _sarif("src/a.py"))  # noqa: E731
     elif door == "below-range":
-        _, _, work = _below_range(context, tmp_path)
+        lane, _, review_doc = _below_range(context, tmp_path)
+        work = lambda: _file_review(lane, review_doc)  # noqa: E731
     elif door == "verification":
         verifier, world = _verifying(context, tmp_path)
-        work = lambda: _verify(verifier, world, regressions=[REGRESSION])  # noqa: E731
+        work = lambda: _verify(verifier, world)  # noqa: E731
     elif door == "leased verification":
         verifier, world = _verifying(context, tmp_path)
         verifier.config = verifier.config.model_copy(update={"ledger": LedgerConfig()})
@@ -269,7 +277,7 @@ def test_each_door_takes_the_lock_as_its_first_statement(
 def _while_held(
     context: Context,
     holder: Callable[[], object],
-    pause: tuple[Any, str],
+    pause: tuple[type, str],
     racer: Callable[[], object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[bool, list[object], list[BaseException]]:
@@ -280,7 +288,7 @@ def _while_held(
     real = getattr(owner, name)
     inside, go = threading.Event(), threading.Event()
 
-    def paused(*args: Any, **kwargs: Any) -> Any:
+    def paused(*args: object, **kwargs: object) -> object:
         if threading.current_thread().name == "holder" and not inside.is_set():
             inside.set()
             go.wait(20)
@@ -317,7 +325,9 @@ def _while_held(
     return waited, results, failures
 
 
-def _settling(context: Context, old: UUID, item: UUID) -> tuple[Callable[[], object], Any]:
+def _settling(
+    context: Context, old: UUID, item: UUID
+) -> tuple[Callable[[], object], tuple[type, str]]:
     """A held move's settlement, paused once its move is written (at its own intake)."""
     return (lambda: _answer(context, item, old, AttestationDecision.CONFIRM)), (
         FindingIntake,
@@ -351,16 +361,35 @@ def test_a_below_range_finding_filed_while_a_held_move_settles_waits_and_files_i
     """PostgreSQL: a below-range review filing the exposure a held move is settling onto waits
     for the settlement's commit, then files the moved finding: never a second finding there."""
     _postgres_only(context)
-    lane, head, file = _below_range(context, tmp_path)
+    lane, head, review_doc = _below_range(context, tmp_path)
     (old,) = _occurrences(context, record(context, report(_lib_row("H-1")), head, CONTAINER).id)
     lane.service()._exposure.find_advisory(AdvisoryIdentifier(LIB_ADVISORY))
     again = _lib_row("H-1") | {"title": "re-audited once its advisory is kept"}
     record(context, report(again), head, CONTAINER)
     holder, pause = _settling(context, old, _review_of(context, old))
-    waited, results, failures = _while_held(context, holder, pause, file, monkeypatch)
+    waited, results, failures = _while_held(
+        context, holder, pause, lambda: _file_review(lane, review_doc), monkeypatch
+    )
     assert failures == []
     assert waited, "the below-range review never waited"
     assert old in results and _one_at_its_identity(context, old) == [old]
+
+
+def test_a_below_range_review_composed_into_a_callers_transaction_files(
+    context: Context, tmp_path: Path
+) -> None:
+    """A caller composing the review into its own open transaction: the review writes nothing
+    before the lock (its advisory keeping, then the lock, then its assessment and findings),
+    so the lock is never refused for a row the review itself wrote."""
+    lane, _, review_doc = _below_range(context, tmp_path)
+    service = lane.service()
+    uow = service._recording().intake._uow
+    with uow:
+        outcome = service.record(review_doc, PROVENANCE)
+        uow.commit()
+    assert list(outcome.findings) == [CASE]
+    with SqlTraustUnitOfWork(context.database) as check:
+        assert check.findings.get(outcome.findings[CASE]).fingerprint_algo == "exposure-v1"
 
 
 def test_a_regression_filed_while_a_held_move_settles_waits_and_files_the_moved_finding(
@@ -374,7 +403,7 @@ def test_a_regression_filed_while_a_held_move_settles_waits_and_files_the_moved_
     holder, pause = _settling(verifier, old, item)
 
     def regressions() -> object:
-        return _verify(verifier, world, regressions=[REGRESSION]).regression_ids
+        return _verify(verifier, world).regression_ids
 
     waited, results, failures = _while_held(context, holder, pause, regressions, monkeypatch)
     assert failures == []
@@ -420,12 +449,13 @@ def test_a_filer_overlaps_an_audit_recording_of_another_schema(
     if door == "scanner":
         work = lambda: _scan(context, ref, _sarif("src/a.py"))  # noqa: E731
     elif door == "below-range":
-        lane, _, work = _below_range(context, tmp_path)
+        lane, _, review_doc = _below_range(context, tmp_path)
+        work = lambda: _file_review(lane, review_doc)  # noqa: E731
         # kept first: keeping it is a feed write, which waits for every recording
         lane.service()._exposure.find_advisory(AdvisoryIdentifier(LIB_ADVISORY))
     else:
         verifier, world = _verifying(context, tmp_path)
-        work = lambda: _verify(verifier, world, regressions=[REGRESSION])  # noqa: E731
+        work = lambda: _verify(verifier, world)  # noqa: E731
     inside, go = threading.Event(), threading.Event()
     real = FindingIntake.accept
 
