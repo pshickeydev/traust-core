@@ -648,7 +648,7 @@ def test_a_prepared_item_binds_each_documents_own_rows(
     assessment = record(
         context, report(finding("CODE-1", "cmd/main.go")), ref, AssessmentKind.CONTAINER
     )
-    read: list[UUID | None] = []
+    read: list[tuple[UUID | None, bytes]] = []
     bound: list[bytes] = []
     documents = AssessmentLog.documents
     stored, candidates = decisions.stored_bytes, FindingIntake.row_candidates
@@ -660,8 +660,10 @@ def test_a_prepared_item_binds_each_documents_own_rows(
         return [(held, row), (held, row.model_copy(update={"id": uuid4()}))]
 
     def reading(objects: ObjectStore, artifact: Artifact) -> bytes:
-        read.append(artifact.id)
-        return stored(objects, artifact)
+        # each document's own bytes (trailing whitespace apart), so a binding names its source
+        payload = stored(objects, artifact) + b"\n" * (len(read) + 1)
+        read.append((artifact.id, payload))
+        return payload
 
     def binding(
         self: FindingIntake,
@@ -677,7 +679,8 @@ def test_a_prepared_item_binds_each_documents_own_rows(
     monkeypatch.setattr(decisions, "stored_bytes", reading)
     monkeypatch.setattr(FindingIntake, "row_candidates", binding)
     assert list(_prepared(context, assessment).values()) == [(StatedAdvisory(), StatedAdvisory())]
-    assert len(set(read)) == 2 and len(bound) == 2
+    assert len({artifact_id for artifact_id, _ in read}) == 2
+    assert bound == [payload for _, payload in read] and len(set(bound)) == 2
 
 
 def test_a_missing_document_leaves_the_items_unknown_not_the_request_failed(

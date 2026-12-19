@@ -5,7 +5,7 @@ at the audit, else its `v3` base. A replay is told apart before any feed is read
 from __future__ import annotations
 
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -21,7 +21,13 @@ from tests.v1.services.test_assessment_record_findings import (
     report,
 )
 from tests.v1.services.test_assessment_record_packages import ADVISORY, _widget
-from tests.v1.services.test_identity_moves import _answer, _occurrences, _review_of, _rows
+from tests.v1.services.test_identity_moves import (
+    _answer,
+    _clock,
+    _occurrences,
+    _review_of,
+    _rows,
+)
 from traust_core.v1.context import Context
 from traust_core.v1.models.assessment import Assessment, AssessmentKind
 from traust_core.v1.models.attestation import AttestationDecision
@@ -51,7 +57,9 @@ def _alias(context: Any, alias: str, of: UUID) -> None:
         uow.commit()
 
 
-def _held_beside(context: Any, ref: UUID, *rows: dict[str, Any]) -> tuple[Any, UUID, UUID]:
+def _held_beside(
+    context: Context, ref: UUID, *rows: dict[str, Any]
+) -> tuple[Assessment, UUID, UUID]:
     """A secure-code re-audit of `rows` beside a code row held for its rebaseline review (filed
     at one path, re-audited at a second too): the re-audit, the held finding and its review."""
     code = finding("C-1", "src/app.py")
@@ -63,7 +71,7 @@ def _held_beside(context: Any, ref: UUID, *rows: dict[str, Any]) -> tuple[Any, U
     return again, old, _review_of(context, old)
 
 
-def _every_read(context: Any, again: Any, rows: list[UUID | None]) -> None:
+def _every_read(context: Context, again: Assessment, rows: list[UUID | None]) -> None:
     """The rows bound the same by every production read: `row_findings`, the strict intake
     bindings door, each finding's page row and prepared triage items."""
     services = context.services()
@@ -287,7 +295,7 @@ def test_an_identical_retry_returns_its_receipt_while_the_clock_is_behind_a_link
     advisory_id = _store_advisory(context, ADVISORY)
     with SqlTraustUnitOfWork(context.database) as uow:
         table = uow.advisories.table
-        later = datetime.now(UTC) + timedelta(days=1)
+        later = _clock(uow) + timedelta(days=1)  # ahead of the database clock: one set back
         uow.connection.execute(
             table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=later)
         )
