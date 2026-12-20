@@ -7,8 +7,8 @@ too, reads its `from`. The move's audit is an assessment of the finding's own re
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -903,11 +903,23 @@ def test_a_no_op_move_from_another_repositorys_audit_is_refused(
         )
 
 
-def clock_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Every sleep the clock wait (`exposures.wait_past`) takes, recorded instead of slept."""
+def clock_waits(monkeypatch: pytest.MonkeyPatch) -> tuple[list[timedelta | None], list[float]]:
+    """Each lead the clock wait (`exposures.wait_past`) reads and each sleep it takes, recorded;
+    the sleeps are never slept."""
+    leads: list[timedelta | None] = []
     sleeps: list[float] = []
-    monkeypatch.setattr(exposures, "time", SimpleNamespace(sleep=sleeps.append))
-    return sleeps
+    real = exposures.wait_past
+
+    def recorded(lead: Callable[[], timedelta | None], newest: str) -> bool:
+        def read() -> timedelta | None:
+            leads.append(lead())
+            return leads[-1]
+
+        return real(read, newest)
+
+    monkeypatch.setattr(exposures, "wait_past", recorded)
+    monkeypatch.setattr(exposures.time, "sleep", sleeps.append)
+    return leads, sleeps
 
 
 def test_a_move_far_ahead_of_the_clock_refuses_a_recording_without_waiting(
@@ -929,10 +941,10 @@ def test_a_move_far_ahead_of_the_clock_refuses_a_recording_without_waiting(
             table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
         )
         uow.commit()
-    sleeps = clock_sleeps(monkeypatch)
+    leads, sleeps = clock_waits(monkeypatch)
     with pytest.raises(ConflictError, match="behind the newest recorded move"):
         record(context, report(web | {"title": "reported at its new identity"}), ref, container)
-    assert sleeps == []
+    assert (len(leads), sleeps) == (1, [])
 
 
 def test_intake_looks_each_identity_up_once_and_reads_no_moves_it_has_none_of(

@@ -39,7 +39,7 @@ from tests.v1.services.test_identity_moves import (
     _occurrences,
     _review_of,
     _widget,
-    clock_sleeps,
+    clock_waits,
 )
 from tests.v1.services.test_operations import LEASE, W1
 from traust_core.v1.context import Context
@@ -500,10 +500,10 @@ def test_a_clock_behind_the_newest_link_refuses_a_recording_promptly(
     """A link dated ahead of the database clock (a clock set back since): a recording reading
     links is refused at once, to retry, and stores nothing."""
     _link_ahead(context)
-    sleeps = clock_sleeps(monkeypatch)
+    leads, sleeps = clock_waits(monkeypatch)
     with pytest.raises(ConflictError, match="behind the newest advisory link"):
         record(context, report(_widget("A-1", "src/package.json")), ref, CONTAINER)
-    assert sleeps == []
+    assert (len(leads), sleeps) == (1, [])
     with SqlTraustUnitOfWork(context.database) as uow:
         assert uow.assessments.list_for_ref(ref) == []
 
@@ -972,7 +972,7 @@ def test_an_impact_filing_reads_no_link_so_one_ahead_of_the_clock_never_holds_it
     refuses it."""
     _link_ahead(context)
     exposure, prepared = _impact_door(context, ref)
-    sleeps = clock_sleeps(monkeypatch)
+    _, sleeps = clock_waits(monkeypatch)
     filed = _file_scope(exposure, ref, prepared)
     assert sleeps == []
     with SqlTraustUnitOfWork(context.database) as uow:
