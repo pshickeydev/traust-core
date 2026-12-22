@@ -33,7 +33,11 @@ from traust_core.v1.providers.provenance import (
     TrustedProvenanceKey,
     dsse_pae,
 )
-from traust_core.v1.services.component_target import ComponentTargetResolver
+from traust_core.v1.services.component_target import (
+    ComponentTargetConfig,
+    ComponentTargetResolver,
+    ReleaseRefPrefixConfig,
+)
 
 _GIT = ProcessRunner(("git",))
 # The runtime's seam: its keep-list env means a git hook's GIT_DIR never reaches fixture git.
@@ -75,11 +79,16 @@ def _init_repo(
     return sha
 
 
-def _resolver(verifier: DsseProvenanceVerifier | None = None) -> ComponentTargetResolver:
+def _resolver(
+    verifier: DsseProvenanceVerifier | None = None,
+    *,
+    config: ComponentTargetConfig | None = None,
+) -> ComponentTargetResolver:
     return ComponentTargetResolver(
         GitCheckout(ProcessRunner(allowed=("git",))),
         PackageManifestScanner(yaml_documents),
         provenance_verifier=verifier,
+        config=config,
     )
 
 
@@ -800,6 +809,322 @@ def test_project_prefixed_shared_release_tags_resolve(
     )
     assert resolved.module_path == "core"
     assert resolved.release_ref == tag
+    assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+
+def test_a_verified_release_ref_names_the_purl_version_as_a_segment(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "mirror-reactor"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>reactor-parent</artifactId>"
+                "<version>4.1.13.Final</version><packaging>pom</packaging>"
+                "<modules><module>all</module><module>codec</module></modules></project>\n"
+            ),
+            "all/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>reactor-parent</artifactId><version>4.1.13.Final</version></parent>"
+                "<artifactId>reactor-all</artifactId></project>\n"
+            ),
+            "codec/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>reactor-parent</artifactId><version>4.1.13.Final</version></parent>"
+                "<artifactId>reactor-codec</artifactId></project>\n"
+            ),
+        },
+        tags=(
+            "reactor-4.1.13.Final",
+            "rel/codec-4.1.13.Final",
+            "r4.1.13.Final",
+            "stream/4.1.13.Final",
+            "edge/4.1.13.Final",
+            "channel/4.1.13.Final/0123456789abcdef0123456789abcdef01234567",
+        ),
+    )
+    resolver = _resolver()
+    repository = "https://git.example.invalid/mirrors/example-reactor.git"
+
+    for release_ref in (
+        "reactor-4.1.13.Final",
+        "rel/codec-4.1.13.Final",
+        "r4.1.13.Final",
+        "stream/4.1.13.Final",
+        "edge/4.1.13.Final",
+        "channel/4.1.13.Final/0123456789abcdef0123456789abcdef01234567",
+    ):
+        resolved = resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha,
+                release_ref=release_ref,
+            ),
+            repo,
+        )
+        assert resolved.commit == sha
+        assert resolved.module_path == "all"
+        assert resolved.release_ref == release_ref
+        assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+    with pytest.raises(UnresolvedTargetError) as unverified:
+        resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha,
+            ),
+            repo,
+        )
+    assert unverified.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_verified_underscore_release_ref_matches_a_dotted_version(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "mirror-lang"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>lang-parent</artifactId>"
+                "<version>2.6</version><packaging>pom</packaging>"
+                "<modules><module>core</module></modules></project>\n"
+            ),
+            "core/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>lang-parent</artifactId><version>2.6</version></parent>"
+                "<artifactId>lang-core</artifactId></project>\n"
+            ),
+        },
+        tags=("LANG_2_6",),
+    )
+    resolved = _resolver().resolve(
+        ComponentTargetRequest(
+            purl="pkg:maven/org.example/lang-core@2.6",
+            repository="https://git.example.invalid/mirrors/github.com-example-lang.git",
+            commit=sha,
+            release_ref="LANG_2_6",
+        ),
+        repo,
+    )
+    assert resolved.module_path == "core"
+    assert resolved.release_ref == "LANG_2_6"
+    assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+
+def test_a_verified_release_ref_that_names_no_version_fails_closed(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "suffixed-version"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>reactor</artifactId>"
+                "<version>1.0.0</version><packaging>pom</packaging>"
+                "<modules><module>foo</module></modules></project>\n"
+            ),
+            "foo/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>reactor</artifactId><version>1.0.0</version></parent>"
+                "<artifactId>foo</artifactId></project>\n"
+            ),
+        },
+        tags=("v1.0.0-rc.1", "v1.0.0.1", "v11.0.0", "build-ref/1.0.0-rebuild-1"),
+    )
+    for release_ref in ("v1.0.0-rc.1", "v1.0.0.1", "v11.0.0", "build-ref/1.0.0-rebuild-1"):
+        with pytest.raises(UnresolvedTargetError) as exc:
+            _resolver().resolve(
+                ComponentTargetRequest(
+                    purl="pkg:maven/org.example/foo@1.0.0",
+                    repository="https://github.com/example/suffixed-version",
+                    commit=sha,
+                    release_ref=release_ref,
+                ),
+                repo,
+            )
+        assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_verified_sibling_package_tag_is_no_release_ref_for_this_package(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "sibling-ref"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/pkg-a/package.json": json.dumps({"name": "pkg-a", "version": "1.0.0"}),
+            "packages/pkg-b/package.json": json.dumps({"name": "pkg-b", "version": "1.0.0"}),
+        },
+        tags=(
+            "pkg-b-1.0.0",
+            "rel/pkg-b-1.0.0",
+            "releases/pkg-b/1.0.0",
+            "releases/pkg-b/v1.0.0",
+            "releases/@acme/pkg-b/1.0.0/meta",
+            "rel/pkg-b_1_0_0",
+        ),
+    )
+    for release_ref in (
+        "pkg-b-1.0.0",
+        "rel/pkg-b-1.0.0",
+        "releases/pkg-b/1.0.0",
+        "releases/pkg-b/v1.0.0",
+        "releases/@acme/pkg-b/1.0.0/meta",
+        "rel/pkg-b_1_0_0",
+    ):
+        with pytest.raises(UnresolvedTargetError) as exc:
+            _resolver().resolve(
+                ComponentTargetRequest(
+                    purl="pkg:npm/pkg-a@1.0.0",
+                    repository="https://github.com/acme/sibling-ref",
+                    commit=sha,
+                    release_ref=release_ref,
+                ),
+                repo,
+            )
+        assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_verified_pypi_sibling_tag_in_another_spelling_is_no_release_ref(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "pypi-sibling-ref"
+    sha = _init_repo(
+        repo,
+        {
+            "pyproject.toml": '[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+            "packages/pkg-a/pyproject.toml": ('[project]\nname = "pkg-a"\nversion = "1.0.0"\n'),
+            "packages/pkg_b/pyproject.toml": ('[project]\nname = "pkg-b"\nversion = "1.0.0"\n'),
+        },
+        tags=(
+            "rel/pkg_b-1.0.0",
+            "rel/pkg.b-1.0.0",
+            "releases/pkg_b/v1.0.0",
+            "rel/Pkg_B-1.0.0",
+        ),
+    )
+    for release_ref in (
+        "rel/pkg_b-1.0.0",
+        "rel/pkg.b-1.0.0",
+        "releases/pkg_b/v1.0.0",
+        "rel/Pkg_B-1.0.0",
+    ):
+        with pytest.raises(UnresolvedTargetError) as exc:
+            _resolver().resolve(
+                ComponentTargetRequest(
+                    purl="pkg:pypi/pkg-a@1.0.0",
+                    repository="https://github.com/acme/pypi-sibling-ref",
+                    commit=sha,
+                    release_ref=release_ref,
+                ),
+                repo,
+            )
+        assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_verified_release_ref_still_loses_to_a_conflicting_package_tag(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "conflicting-tag"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/pkg/package.json": json.dumps({"name": "@acme/pkg", "version": "1.0.0"}),
+        },
+        tags=("v1.0.0", "@acme/pkg-2.0.0"),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver().resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/%40acme/pkg@1.0.0",
+                repository="https://github.com/acme/conflicting-tag",
+                commit=sha,
+                release_ref="v1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+
+def test_a_rebuilt_manifest_needs_a_rebuilt_purl_or_provenance(
+    tmp_path: Path,
+) -> None:
+    ref = "rebuild/4.1.13.Final/4.1.13.Final-rebuild-00001"
+    repo = tmp_path / "rebuilt-manifest"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>reactor</artifactId>"
+                "<version>4.1.13.Final-rebuild-00001</version><packaging>pom</packaging>"
+                "<modules><module>all</module></modules></project>\n"
+            ),
+            "all/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>reactor</artifactId><version>4.1.13.Final-rebuild-00001</version></parent>"
+                "<artifactId>rebuilt-all</artifactId></project>\n"
+            ),
+        },
+        tags=(ref, "v4.1.13.Final"),
+    )
+    with pytest.raises(UnresolvedTargetError) as upstream:
+        _resolver().resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/rebuilt-all@4.1.13.Final",
+                repository="https://github.com/example/rebuilt-manifest",
+                commit=sha,
+                release_ref=ref,
+            ),
+            repo,
+        )
+    assert upstream.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+    rebuilt = _resolver().resolve(
+        ComponentTargetRequest(
+            purl="pkg:maven/org.example/rebuilt-all@4.1.13.Final-rebuild-00001",
+            repository="https://github.com/example/rebuilt-manifest",
+            commit=sha,
+            release_ref=ref,
+        ),
+        repo,
+    )
+    assert rebuilt.module_path == "all"
+    assert rebuilt.release_ref == ref
+    assert rebuilt.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+
+def test_a_verified_dynamic_version_release_ref_resolves(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "dynamic-stream"
+    sha = _init_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "dyn-root"\ndynamic = ["version"]\n',
+        },
+        tags=("stream/1.0.0",),
+    )
+    resolved = _resolver().resolve(
+        ComponentTargetRequest(
+            purl="pkg:pypi/dyn-root@1.0.0",
+            repository="https://git.example.invalid/mirrors/github.com-example-dyn.git",
+            commit=sha,
+            release_ref="stream/1.0.0",
+        ),
+        repo,
+    )
+    assert resolved.module_path == "."
+    assert resolved.release_ref == "stream/1.0.0"
     assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
 
 
@@ -1585,3 +1910,412 @@ def test_the_takeover_binding_compares_typed_targets() -> None:
     bound = _binding_form(target)
     assert isinstance(bound, ComponentTarget)
     assert bound != _binding_form(target.model_copy(update={"release_ref": "release-7.1.0"}))
+
+
+def test_configured_release_ref_prefixes_control_priority_order(tmp_path: Path) -> None:
+    repo = tmp_path / "priority-order"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>reactor-parent</artifactId>"
+                "<version>4.1.13.Final</version><packaging>pom</packaging>"
+                "<modules><module>all</module></modules></project>\n"
+            ),
+            "all/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>reactor-parent</artifactId><version>4.1.13.Final</version></parent>"
+                "<artifactId>reactor-all</artifactId></project>\n"
+            ),
+        },
+        tags=(
+            "v4.1.13.Final",
+            "mirror-release/4.1.13.Final",
+            "staging/4.1.13.Final",
+            "builds/4.1.13.Final/4.1.13.Final-vendor-00001",
+        ),
+    )
+    req = ComponentTargetRequest(
+        purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+        repository="https://git.example.invalid/mirrors/example-reactor.git",
+        commit=sha,
+    )
+
+    builds_first = ComponentTargetConfig(
+        release_ref_prefixes=(
+            ReleaseRefPrefixConfig(prefix="builds", allow_rebuild_suffix=True),
+            ReleaseRefPrefixConfig(prefix="staging", allow_rebuild_suffix=True),
+            ReleaseRefPrefixConfig(prefix="mirror-release"),
+        ),
+        rebuild_version_suffix=r"vendor-\d+(?:-[a-z0-9]+)*",
+    )
+    resolved_builds = _resolver(config=builds_first).resolve(req, repo)
+    assert resolved_builds.release_ref == "builds/4.1.13.Final/4.1.13.Final-vendor-00001"
+    assert resolved_builds.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+    staging_first = ComponentTargetConfig(
+        release_ref_prefixes=(
+            ReleaseRefPrefixConfig(prefix="staging"),
+            ReleaseRefPrefixConfig(prefix="builds"),
+            ReleaseRefPrefixConfig(prefix="mirror-release"),
+        ),
+    )
+    resolved_staging = _resolver(config=staging_first).resolve(req, repo)
+    assert resolved_staging.release_ref == "staging/4.1.13.Final"
+
+    mirror_first = ComponentTargetConfig(
+        release_ref_prefixes=(
+            ReleaseRefPrefixConfig(prefix="mirror-release"),
+            ReleaseRefPrefixConfig(prefix="staging"),
+            ReleaseRefPrefixConfig(prefix="builds"),
+        ),
+    )
+    resolved_mirror = _resolver(config=mirror_first).resolve(req, repo)
+    assert resolved_mirror.release_ref == "mirror-release/4.1.13.Final"
+
+
+def test_configured_release_ref_prefixes_reject_unlisted_slash_namespaces(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "pom.xml": (
+            "<project><groupId>org.example</groupId><artifactId>reactor-parent</artifactId>"
+            "<version>4.1.13.Final</version><packaging>pom</packaging>"
+            "<modules><module>all</module></modules></project>\n"
+        ),
+        "all/pom.xml": (
+            "<project><parent><groupId>org.example</groupId>"
+            "<artifactId>reactor-parent</artifactId><version>4.1.13.Final</version></parent>"
+            "<artifactId>reactor-all</artifactId></project>\n"
+        ),
+    }
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(
+            ReleaseRefPrefixConfig(prefix="builds", allow_rebuild_suffix=True),
+            ReleaseRefPrefixConfig(prefix="mirror-release"),
+        ),
+        rebuild_version_suffix=r"vendor-\d+(?:-[a-z0-9]+)*",
+    )
+    resolver = _resolver(config=policy)
+    repository = "https://git.example.invalid/mirrors/example-reactor.git"
+
+    # Unlisted slash ref alone fails closed even when it points at HEAD and carries the exact
+    # version segment.
+    repo_only = tmp_path / "unlisted-only"
+    sha_only = _init_repo(
+        repo_only,
+        files,
+        tags=("adjudication/TICKET-1/4.1.13.Final/run-9",),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc_only:
+        resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha_only,
+                release_ref="adjudication/TICKET-1/4.1.13.Final/run-9",
+            ),
+            repo_only,
+        )
+    assert exc_only.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+    # Unlisted slash ref also fails closed when a standard upstream tag sits on the same commit,
+    # while non-slash mirrored upstream tags and standard upstream tags still resolve.
+    repo_shared = tmp_path / "unlisted-with-upstream"
+    sha_shared = _init_repo(
+        repo_shared,
+        files,
+        tags=(
+            "adjudication/TICKET-1/4.1.13.Final/run-9",
+            "reactor-4.1.13.Final",
+            "v4.1.13.Final",
+        ),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc_shared:
+        resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha_shared,
+                release_ref="adjudication/TICKET-1/4.1.13.Final/run-9",
+            ),
+            repo_shared,
+        )
+    assert exc_shared.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+    for allowed_ref in ("reactor-4.1.13.Final", "v4.1.13.Final"):
+        resolved = resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha_shared,
+                release_ref=allowed_ref,
+            ),
+            repo_shared,
+        )
+        assert resolved.release_ref == allowed_ref
+        assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+
+def test_configured_rebuild_suffix_resolves_only_under_opted_in_prefixes(
+    tmp_path: Path,
+) -> None:
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(
+            ReleaseRefPrefixConfig(prefix="builds", allow_rebuild_suffix=True),
+            ReleaseRefPrefixConfig(prefix="staging", allow_rebuild_suffix=True),
+            ReleaseRefPrefixConfig(prefix="mirror-release"),
+        ),
+        rebuild_version_suffix=r"vendor-\d+(?:-[a-z0-9]+)*",
+    )
+    repository = "https://git.example.invalid/mirrors/example-reactor.git"
+
+    # Hyphen-separated rebuild manifest (`4.1.13.Final-vendor-00001`) on a commit carrying
+    # builds/, staging/, and mirror-release/ tags.
+    repo_hyphen = tmp_path / "rebuild-hyphen"
+    sha_hyphen = _init_repo(
+        repo_hyphen,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>reactor-parent</artifactId>"
+                "<version>4.1.13.Final-vendor-00001</version><packaging>pom</packaging>"
+                "<modules><module>all</module></modules></project>\n"
+            ),
+            "all/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>reactor-parent</artifactId>"
+                "<version>4.1.13.Final-vendor-00001</version></parent>"
+                "<artifactId>reactor-all</artifactId></project>\n"
+            ),
+        },
+        tags=(
+            "builds/4.1.13.Final/4.1.13.Final-vendor-00001",
+            "builds/4.1.13.Final/4.1.13.Final-vendor-00002",
+            "staging/4.1.13.Final",
+            "mirror-release/4.1.13.Final",
+            "reactor-all-4.1.13.Final-vendor-00001",
+        ),
+    )
+
+    # Upstream default resolver (no config) still fails closed with VERSION_MISMATCH.
+    with pytest.raises(UnresolvedTargetError) as upstream_default:
+        _resolver().resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha_hyphen,
+                release_ref="builds/4.1.13.Final/4.1.13.Final-vendor-00001",
+            ),
+            repo_hyphen,
+        )
+    assert upstream_default.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+    configured = _resolver(config=policy)
+
+    # Opted-in builds/ and staging/ refs resolve; commit-only prefers builds/ matching the exact
+    # manifest version over builds/...-00002.
+    for ref, expected_ref in (
+        (
+            "builds/4.1.13.Final/4.1.13.Final-vendor-00001",
+            "builds/4.1.13.Final/4.1.13.Final-vendor-00001",
+        ),
+        ("staging/4.1.13.Final", "staging/4.1.13.Final"),
+        (None, "builds/4.1.13.Final/4.1.13.Final-vendor-00001"),
+    ):
+        resolved = configured.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha_hyphen,
+                release_ref=ref,
+            ),
+            repo_hyphen,
+        )
+        assert resolved.module_path == "all"
+        assert resolved.release_ref == expected_ref
+        assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+    # Non-rebuild prefix (`mirror-release`) fails closed on a rebuilt manifest even when
+    # `builds/` is co-located on the same commit.
+    with pytest.raises(UnresolvedTargetError) as non_rebuild:
+        configured.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/reactor-all@4.1.13.Final",
+                repository=repository,
+                commit=sha_hyphen,
+                release_ref="mirror-release/4.1.13.Final",
+            ),
+            repo_hyphen,
+        )
+    assert non_rebuild.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+    # Dot-separated rebuild manifest (`3.2.2.vendor-00000-n-00012`) resolves under `builds/`.
+    repo_dot = tmp_path / "rebuild-dot"
+    sha_dot = _init_repo(
+        repo_dot,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>collections</artifactId>"
+                "<version>3.2.2.vendor-00000-n-00012</version></project>\n"
+            ),
+        },
+        tags=("builds/3.2.2/3.2.2.vendor-00000-n-00012",),
+    )
+    resolved_dot = configured.resolve(
+        ComponentTargetRequest(
+            purl="pkg:maven/org.example/collections@3.2.2",
+            repository=repository,
+            commit=sha_dot,
+            release_ref="builds/3.2.2/3.2.2.vendor-00000-n-00012",
+        ),
+        repo_dot,
+    )
+    assert resolved_dot.module_path == "."
+    assert resolved_dot.release_ref == "builds/3.2.2/3.2.2.vendor-00000-n-00012"
+
+    # Non-matching manifest suffix (prerelease / unknown qualifier) still fails closed.
+    repo_bad_suffix = tmp_path / "rebuild-bad-suffix"
+    sha_bad = _init_repo(
+        repo_bad_suffix,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>collections</artifactId>"
+                "<version>3.2.2-rc.1</version></project>\n"
+            ),
+        },
+        tags=("builds/3.2.2/3.2.2-rc.1",),
+    )
+    with pytest.raises(UnresolvedTargetError) as bad_suffix:
+        configured.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/collections@3.2.2",
+                repository=repository,
+                commit=sha_bad,
+                release_ref="builds/3.2.2/3.2.2-rc.1",
+            ),
+            repo_bad_suffix,
+        )
+    assert bad_suffix.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+    # Conflicting package tags still win even under an opted-in rebuild prefix — both a
+    # different base version (`collections-3.2.3`) and a different rebuild number
+    # (`collections-3.2.2.vendor-00002`) fail closed with VERSION_MISMATCH.
+    for slug, conflicting_tag in (
+        ("rebuild-conflict-base", "collections-3.2.3"),
+        ("rebuild-conflict-other-build", "collections-3.2.2.vendor-00002"),
+    ):
+        repo_conflict = tmp_path / slug
+        sha_conflict = _init_repo(
+            repo_conflict,
+            {
+                "pom.xml": (
+                    "<project><groupId>org.example</groupId><artifactId>collections</artifactId>"
+                    "<version>3.2.2.vendor-00001</version></project>\n"
+                ),
+            },
+            tags=("builds/3.2.2/3.2.2.vendor-00001", conflicting_tag),
+        )
+        with pytest.raises(UnresolvedTargetError) as conflict:
+            configured.resolve(
+                ComponentTargetRequest(
+                    purl="pkg:maven/org.example/collections@3.2.2",
+                    repository=repository,
+                    commit=sha_conflict,
+                    release_ref="builds/3.2.2/3.2.2.vendor-00001",
+                ),
+                repo_conflict,
+            )
+        assert conflict.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+    # An undeclared nested fixture declaring a rebuilt version must not exempt a conflicting
+    # package tag for an eligible root manifest declaring the upstream version.
+    repo_fixture = tmp_path / "rebuild-undeclared-fixture"
+    sha_fixture = _init_repo(
+        repo_fixture,
+        {
+            "package.json": json.dumps({"name": "widget", "version": "1.0.0"}),
+            "examples/package.json": json.dumps(
+                {"name": "widget", "version": "1.0.0-vendor-00002"}
+            ),
+        },
+        tags=("builds/1.0.0/1.0.0-vendor-00002", "widget-1.0.0-vendor-00002"),
+    )
+    with pytest.raises(UnresolvedTargetError) as fixture_conflict:
+        configured.resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/widget@1.0.0",
+                repository="https://git.example.invalid/mirrors/example-widget.git",
+                commit=sha_fixture,
+                release_ref="builds/1.0.0/1.0.0-vendor-00002",
+            ),
+            repo_fixture,
+        )
+    assert fixture_conflict.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+
+def test_configured_prefix_still_excludes_sibling_packages(tmp_path: Path) -> None:
+    repo = tmp_path / "configured-sibling"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/pkg-a/package.json": json.dumps({"name": "pkg-a", "version": "1.0.0"}),
+            "packages/pkg-b/package.json": json.dumps({"name": "pkg-b", "version": "1.0.0"}),
+        },
+        tags=("builds/pkg-b/1.0.0",),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver(config=policy).resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/pkg-a@1.0.0",
+                repository="https://git.example.invalid/mirrors/example-monorepo.git",
+                commit=sha,
+                release_ref="builds/pkg-b/1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_traust_yaml_drives_component_target_priority_and_rebuild_policy(tmp_path: Path) -> None:
+    from traust_core.v1.context import Config, Context
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "traust.yaml").write_text(
+        "component_target:\n"
+        "  release_ref_prefixes:\n"
+        "    - prefix: builds\n"
+        "      allow_rebuild_suffix: true\n"
+        "    - prefix: mirror-release\n"
+        '  rebuild_version_suffix: "vendor-\\\\d+"\n',
+        encoding="utf-8",
+    )
+    repo = tmp_path / "e2e-repo"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>widget</artifactId>"
+                "<version>2.0.0-vendor-00007</version></project>\n"
+            ),
+        },
+        tags=("mirror-release/2.0.0", "builds/2.0.0/2.0.0-vendor-00007"),
+    )
+    ctx = Context(Config.from_home(cfg_dir))
+    resolved = ctx.component_targets.resolve(
+        ComponentTargetRequest(
+            purl="pkg:maven/org.example/widget@2.0.0",
+            repository="https://git.example.invalid/mirrors/example-widget.git",
+            commit=sha,
+        ),
+        repo,
+    )
+    assert resolved.module_path == "."
+    assert resolved.release_ref == "builds/2.0.0/2.0.0-vendor-00007"
+    assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
