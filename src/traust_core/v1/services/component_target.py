@@ -142,35 +142,73 @@ def _version_ref_tokens(version: str) -> tuple[str, ...]:
 _HEX_DIGEST = re.compile(r"[0-9a-fA-F]{40}([0-9a-fA-F]{24})?")
 
 
+def _own_tag_names(purl: Purl) -> frozenset[str]:
+    """The requester's own package names spelled under its own ecosystem's rules."""
+    names = (*_package_tag_names(purl), purl.package_id)
+    return frozenset(package_name(purl.ecosystem, n) for n in names)
+
+
 def _sibling_prefix(
     prefix_parts: Sequence[str],
     siblings: Sequence[tuple[Ecosystem, tuple[str, ...]]],
-    purl_ecosystem: Ecosystem,
+    purl: Purl,
 ) -> bool:
-    """Whether any suffix of the ref prefix names one of the sibling packages.
+    """Whether any part or scoped slice of the ref prefix names one of the sibling packages.
 
     The tag carries no ecosystem, so both sides are spelled under the sibling's rules and
-    under the requester's. A scoped/grouped name spelled as separate path segments (an npm
-    scope, a maven group) is the same identity as its flat spelling under either."""
-    if not prefix_parts:
+    under the requester's. A part or multi-segment slice that spells the requester's own
+    package name under the requester's ecosystem rules stays eligible before applying a
+    foreign sibling's coarser normalization (e.g. npm `foo_bar` vs PyPI `foo-bar`, or Maven
+    `App` vs npm/PyPI `app`), while any sibling segment elsewhere in the prefix still rejects
+    the tag."""
+    parts = tuple(seg for part in prefix_parts for seg in part.split("/") if seg)
+    if not parts or not siblings:
         return False
-    for start in range(len(prefix_parts)):
-        tail = prefix_parts[start:]
-        for sibling_ecosystem, names in siblings:
-            for ecosystem in dict.fromkeys((sibling_ecosystem, purl_ecosystem)):
-                spelled_tail = tuple(package_name(ecosystem, part) for part in tail)
-                flat_tail = "/".join(spelled_tail)
-                for name in names:
-                    # flat name compared under the same ecosystem's rules
-                    if "/" not in name:
-                        spelled = package_name(ecosystem, name)
-                        if spelled == flat_tail or spelled in spelled_tail:
+
+    own_tuples = frozenset(tuple(name.split("/")) for name in _own_tag_names(purl))
+    own_parts = tuple(package_name(purl.ecosystem, part) for part in parts)
+    n_parts = len(parts)
+    own_covered: set[int] = set()
+    for span in {len(own_tuple) for own_tuple in own_tuples}:
+        if span > n_parts:
+            continue
+        for start in range(n_parts - span + 1):
+            end = start + span
+            if own_parts[start:end] in own_tuples:
+                own_covered.update(range(start, end))
+
+    spelled_by_eco: dict[Ecosystem, tuple[str, ...]] = {purl.ecosystem: own_parts}
+    for sibling_ecosystem, names in siblings:
+        ecosystems = tuple(dict.fromkeys((sibling_ecosystem, purl.ecosystem)))
+        for ecosystem in ecosystems:
+            if ecosystem not in spelled_by_eco:
+                spelled_by_eco[ecosystem] = tuple(package_name(ecosystem, part) for part in parts)
+        for name in names:
+            if "/" not in name:
+                for ecosystem in ecosystems:
+                    spelled = package_name(ecosystem, name)
+                    spelled_parts = spelled_by_eco[ecosystem]
+                    for idx, spelled_part in enumerate(spelled_parts):
+                        if idx in own_covered:
+                            continue
+                        if spelled_part == spelled:
                             return True
+                continue
+            # scoped/grouped: compare contiguous slices of the prefix against the sibling's
+            # segments under either ecosystem's spelling, skipping slices that spell the
+            # requester's own scoped/grouped identity under its own ecosystem.
+            name_parts = name.split("/")
+            span = len(name_parts)
+            if span > n_parts:
+                continue
+            for ecosystem in ecosystems:
+                scoped = tuple(package_name(ecosystem, part) for part in name_parts)
+                spelled_parts = spelled_by_eco[ecosystem]
+                for start in range(n_parts - span + 1):
+                    end = start + span
+                    if own_parts[start:end] in own_tuples:
                         continue
-                    # scoped/grouped: separate segments, or the flattened path under the same
-                    # ecosystem's separator rules (PyPI's squash runs over `- _ .`).
-                    scoped = tuple(package_name(ecosystem, part) for part in name.split("/"))
-                    if scoped == spelled_tail or "/".join(scoped) == flat_tail:
+                    if spelled_parts[start:end] == scoped:
                         return True
     return False
 
@@ -292,7 +330,7 @@ def _sibling_tag_names(
     package and stays a sibling. Names that spell the requester's own identity under the
     requesting ecosystem's rules are excluded so a shared name never blocks the requester's
     own tags."""
-    own_spelled = {package_name(purl.ecosystem, n) for n in _package_tag_names(purl)}
+    own_spelled = _own_tag_names(purl)
     found: list[tuple[Ecosystem, tuple[str, ...]]] = []
     for candidate in candidates:
         if candidate.is_workspace_root and candidate.ecosystem == purl.ecosystem:
@@ -325,16 +363,12 @@ def _project_prefixes(
     sibling_names: Sequence[tuple[Ecosystem, tuple[str, ...]]],
 ) -> tuple[str, ...]:
     names: list[str] = []
-    if (slug := _repo_slug(repository)) and not _sibling_prefix(
-        (slug,), sibling_names, purl.ecosystem
-    ):
+    if (slug := _repo_slug(repository)) and not _sibling_prefix((slug,), sibling_names, purl):
         names.append(slug)
     for cand in candidates:
         if cand.ecosystem != purl.ecosystem:
             continue
-        if cand.project_name and not _sibling_prefix(
-            (cand.project_name,), sibling_names, purl.ecosystem
-        ):
+        if cand.project_name and not _sibling_prefix((cand.project_name,), sibling_names, purl):
             names.append(cand.project_name)
     return tuple(dict.fromkeys(n for n in names if n))
 
@@ -465,7 +499,7 @@ def _release_ref_names_version(
     prefix_parts, trailing_kind, trailing = match
     if not _trailing_ok(trailing_kind, trailing, version, candidate_version, rebuild_pattern):
         return False
-    return not _sibling_prefix(prefix_parts, sibling_names, purl.ecosystem)
+    return not _sibling_prefix(prefix_parts, sibling_names, purl)
 
 
 def _match_configured_prefix(
@@ -494,7 +528,7 @@ def _match_configured_prefix(
         rebuild_pattern if rule.allow_rebuild_suffix else None,
     ):
         return False
-    return not _sibling_prefix(prefix_parts, sibling_names, purl.ecosystem)
+    return not _sibling_prefix(prefix_parts, sibling_names, purl)
 
 
 def _configured_prefix_match(

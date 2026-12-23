@@ -2513,6 +2513,190 @@ def test_own_tag_sibling_reserved_names_do_not_reject_own_release(tmp_path: Path
     assert resolved.release_ref == "builds/foo_bar/1.0.0"
 
 
+def test_npm_foo_underscore_bar_resolves_own_tag_with_pypi_foo_dash_bar_sibling(
+    tmp_path: Path,
+) -> None:
+    """A PyPI sibling normalized to `foo-bar` must not reject npm `foo_bar`'s own literal
+    `builds/foo_bar/1.0.0` tag (explicit or commit-only), while tags spelling the PyPI
+    sibling (`foo-bar`, `foo.bar`) or placing a sibling prefix elsewhere in the tag still fail
+    closed."""
+    repo = tmp_path / "npm-underscore-vs-pypi-dash"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/foo-underscore/package.json": json.dumps(
+                {"name": "foo_bar", "version": "1.0.0"}
+            ),
+            "packages/other/package.json": json.dumps({"name": "pkg-b", "version": "1.0.0"}),
+            "python/pyproject.toml": '[project]\nname = "foo-bar"\nversion = "1.0.0"\n',
+        },
+        tags=(
+            "builds/foo_bar/1.0.0",
+            "builds/packages/foo_bar/1.0.0",
+            "builds/foo-bar/1.0.0",
+            "builds/foo.bar/1.0.0",
+            "builds/foo-bar/foo_bar/1.0.0",
+            "builds/foo_bar/foo-bar/1.0.0",
+            "builds/pkg-b/foo_bar/1.0.0",
+        ),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    resolver = _resolver(config=policy)
+
+    for own_ref in ("builds/foo_bar/1.0.0", "builds/packages/foo_bar/1.0.0"):
+        resolved = resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/foo_bar@1.0.0",
+                repository="https://git.example.invalid/mirrors/npm-vs-pypi.git",
+                commit=sha,
+                release_ref=own_ref,
+            ),
+            repo,
+        )
+        assert resolved.module_path == "packages/foo-underscore"
+        assert resolved.release_ref == own_ref
+
+    for sibling_ref in (
+        "builds/foo-bar/1.0.0",
+        "builds/foo.bar/1.0.0",
+        "builds/foo-bar/foo_bar/1.0.0",
+        "builds/foo_bar/foo-bar/1.0.0",
+        "builds/pkg-b/foo_bar/1.0.0",
+    ):
+        with pytest.raises(UnresolvedTargetError) as exc:
+            resolver.resolve(
+                ComponentTargetRequest(
+                    purl="pkg:npm/foo_bar@1.0.0",
+                    repository="https://git.example.invalid/mirrors/npm-vs-pypi.git",
+                    commit=sha,
+                    release_ref=sibling_ref,
+                ),
+                repo,
+            )
+        assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+    # Commit-only co-located selection skips the PyPI sibling tag and picks npm's own tag.
+    repo_colocated = tmp_path / "npm-underscore-vs-pypi-dash-colocated"
+    sha_colocated = _init_repo(
+        repo_colocated,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/foo-underscore/package.json": json.dumps(
+                {"name": "foo_bar", "version": "1.0.0"}
+            ),
+            "python/pyproject.toml": '[project]\nname = "foo-bar"\nversion = "1.0.0"\n',
+        },
+        tags=("builds/foo-bar/1.0.0", "builds/foo_bar/1.0.0"),
+    )
+    resolved_colocated = resolver.resolve(
+        ComponentTargetRequest(
+            purl="pkg:npm/foo_bar@1.0.0",
+            repository="https://git.example.invalid/mirrors/npm-vs-pypi.git",
+            commit=sha_colocated,
+        ),
+        repo_colocated,
+    )
+    assert resolved_colocated.release_ref == "builds/foo_bar/1.0.0"
+
+
+def test_maven_case_sensitive_own_tag_survives_lowercase_npm_sibling(tmp_path: Path) -> None:
+    """Maven keeps case: an npm sibling `app` must not cause Maven `App`'s own
+    `builds/App/1.0.0` tag to be rejected, while `builds/app/1.0.0` still fails closed."""
+    repo = tmp_path / "maven-vs-npm-case"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>App</artifactId>"
+                "<version>1.0.0</version></project>\n"
+            ),
+            "web/package.json": json.dumps({"name": "app", "version": "1.0.0"}),
+        },
+        tags=("builds/App/1.0.0", "builds/app/1.0.0"),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    resolver = _resolver(config=policy)
+
+    resolved = resolver.resolve(
+        ComponentTargetRequest(
+            purl="pkg:maven/org.example/App@1.0.0",
+            repository="https://git.example.invalid/mirrors/maven-vs-npm.git",
+            commit=sha,
+            release_ref="builds/App/1.0.0",
+        ),
+        repo,
+    )
+    assert resolved.release_ref == "builds/App/1.0.0"
+
+    with pytest.raises(UnresolvedTargetError) as exc:
+        resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/App@1.0.0",
+                repository="https://git.example.invalid/mirrors/maven-vs-npm.git",
+                commit=sha,
+                release_ref="builds/app/1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_scoped_sibling_sharing_bare_name_still_rejects_its_scoped_tag(tmp_path: Path) -> None:
+    """Keeping the requester's own bare name `foo_bar` eligible must not allow a scoped
+    sibling's `@other/foo_bar` tag to verify unscoped `foo_bar`."""
+    repo = tmp_path / "scoped-sibling-shared-bare-name"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/unscoped/package.json": json.dumps({"name": "foo_bar", "version": "1.0.0"}),
+            "packages/scoped/package.json": json.dumps(
+                {"name": "@other/foo_bar", "version": "1.0.0"}
+            ),
+        },
+        tags=("builds/@other/foo_bar/1.0.0", "builds/foo_bar/1.0.0"),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    resolver = _resolver(config=policy)
+
+    with pytest.raises(UnresolvedTargetError) as exc:
+        resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/foo_bar@1.0.0",
+                repository="https://git.example.invalid/mirrors/scoped-shared-name.git",
+                commit=sha,
+                release_ref="builds/@other/foo_bar/1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+    resolved = resolver.resolve(
+        ComponentTargetRequest(
+            purl="pkg:npm/foo_bar@1.0.0",
+            repository="https://git.example.invalid/mirrors/scoped-shared-name.git",
+            commit=sha,
+            release_ref="builds/foo_bar/1.0.0",
+        ),
+        repo,
+    )
+    assert resolved.module_path == "packages/unscoped"
+    assert resolved.release_ref == "builds/foo_bar/1.0.0"
+
+
 def test_maven_case_distinct_sibling_tags_resolve_separately(tmp_path: Path) -> None:
     """maven keeps case: `App` and `app` are distinct modules, so an npm/PyPI spell fold must
     not let `app`'s released tag vouch for `App`."""
