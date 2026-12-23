@@ -694,6 +694,21 @@ def test_a_nan_min_confidence_in_traust_yaml_is_refused(tmp_path: Path) -> None:
         Config.from_home(home)
 
 
+def test_a_consumer_dialect_rebuild_suffix_loads_through_from_file(tmp_path: Path) -> None:
+    r"""The rebuild-suffix engine is `regex` (consumer's), not stdlib-`re`: a `\p{L}+`-class
+    pattern is legal there."""
+    home = _home(
+        tmp_path,
+        "component_target:\n"
+        "  release_ref_prefixes:\n"
+        "    - prefix: builds\n"
+        "      allow_rebuild_suffix: true\n"
+        '  rebuild_version_suffix: "vendor-\\\\p{L}+"',
+    )
+    config = Config.from_home(home)
+    assert config.component_target.rebuild_version_suffix == r"vendor-\p{L}+"
+
+
 def test_component_target_config_loads_and_wires_through_context(tmp_path: Path) -> None:
     home = _home(
         tmp_path,

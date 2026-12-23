@@ -2319,3 +2319,541 @@ def test_traust_yaml_drives_component_target_priority_and_rebuild_policy(tmp_pat
     assert resolved.module_path == "."
     assert resolved.release_ref == "builds/2.0.0/2.0.0-vendor-00007"
     assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+
+def test_a_trailing_or_different_rebuilt_release_ref_is_no_evidence(tmp_path: Path) -> None:
+    """A trailing that names another package — `builds/<version>/<pkg-b-x.y.z>` — is not
+    release evidence for npm pkg-a. The sibling's own manifest declares `1.0.0-vendor-00001`
+    and builds tags point at other packages; the resolver fails closed."""
+    repo = tmp_path / "trailing-escape"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/pkg-a/package.json": json.dumps({"name": "pkg-a", "version": "1.0.0"}),
+            "packages/pkg-b/package.json": json.dumps(
+                {"name": "pkg-b", "version": "1.0.0-vendor-00001"}
+            ),
+        },
+        tags=(
+            "builds/1.0.0/pkg-b-2.0.0",
+            "builds/1.0.0/1.0.0-vendor-00001",
+        ),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds", allow_rebuild_suffix=True),),
+        rebuild_version_suffix=r"vendor-\d+(?:-[a-z0-9]+)*",
+    )
+    resolver = _resolver(config=policy)
+
+    with pytest.raises(UnresolvedTargetError) as exc:
+        resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/pkg-a@1.0.0",
+                repository="https://git.example.invalid/mirrors/monorepo.git",
+                commit=sha,
+                release_ref="builds/1.0.0/pkg-b-2.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+    # Co-located selection without explicit release_ref also skips the trailing-sibling tag.
+    repo_only_sibling_tag = tmp_path / "trailing-escape-commit-only"
+    sha_only_sibling_tag = _init_repo(
+        repo_only_sibling_tag,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/pkg-a/package.json": json.dumps({"name": "pkg-a", "version": "1.0.0"}),
+            "packages/pkg-b/package.json": json.dumps({"name": "pkg-b", "version": "2.0.0"}),
+        },
+        tags=("builds/1.0.0/pkg-b-2.0.0",),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc_commit_only:
+        resolver.resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/pkg-a@1.0.0",
+                repository="https://git.example.invalid/mirrors/monorepo.git",
+                commit=sha_only_sibling_tag,
+            ),
+            repo_only_sibling_tag,
+        )
+    assert exc_commit_only.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_manifest_declaring_one_rebuilt_version_file_ignores_a_different_rebuild_ref(
+    tmp_path: Path,
+) -> None:
+    """`manifest: 3.2.2.vendor-00001` + explicit ref `builds/3.2.2/3.2.2.vendor-00002` fails
+    closed — two different builds of the same upstream version — and commit-only selection does
+    not fall back to a different rebuild tag when no matching rebuild tag is present."""
+    repo = tmp_path / "mismatched-rebuild"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>collections</artifactId>"
+                "<version>3.2.2.vendor-00001</version></project>\n"
+            ),
+        },
+        tags=("builds/3.2.2/3.2.2.vendor-00001", "builds/3.2.2/3.2.2.vendor-00002"),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds", allow_rebuild_suffix=True),),
+        rebuild_version_suffix=r"vendor-\d+(?:-[a-z0-9]+)*",
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver(config=policy).resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/collections@3.2.2",
+                repository="https://git.example.invalid/mirrors/collections.git",
+                commit=sha,
+                release_ref="builds/3.2.2/3.2.2.vendor-00002",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+    repo_only_other = tmp_path / "mismatched-rebuild-commit-only"
+    sha_only_other = _init_repo(
+        repo_only_other,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>collections</artifactId>"
+                "<version>3.2.2.vendor-00001</version></project>\n"
+            ),
+        },
+        tags=("builds/3.2.2/3.2.2.vendor-00002",),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc_commit_only:
+        _resolver(config=policy).resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/collections@3.2.2",
+                repository="https://git.example.invalid/mirrors/collections.git",
+                commit=sha_only_other,
+            ),
+            repo_only_other,
+        )
+    assert exc_commit_only.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_cross_ecosystem_sibling_tag_is_no_release_evidence_for_this_package(
+    tmp_path: Path,
+) -> None:
+    """A pypi `server-*` tag must not vouch for npm `client@1.0.0` in the same repo, and an
+    underscore/dot PyPI spelling of a scoped sibling tags must not either."""
+    repo = tmp_path / "polyglot-sibling"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps({"name": "client", "version": "1.0.0"}),
+            "server/pyproject.toml": ('[project]\nname = "server-pkg"\nversion = "1.0.0"\n'),
+            "server/nested/pyproject.toml": ('[project]\nname = "server.pkg"\nversion = "1.0.0"\n'),
+        },
+        tags=(
+            "server-pkg-1.0.0",
+            "builds/server_pkg-1.0.0",
+            "builds/server.pkg/1.0.0",
+            "server_pkg-1.0.0",
+        ),
+    )
+    for release_ref in (
+        "server-pkg-1.0.0",
+        "builds/server_pkg-1.0.0",
+        "builds/server.pkg/1.0.0",
+        "server_pkg-1.0.0",
+    ):
+        with pytest.raises(UnresolvedTargetError) as exc:
+            _resolver().resolve(
+                ComponentTargetRequest(
+                    purl="pkg:npm/client@1.0.0",
+                    repository="https://git.example.invalid/mirrors/polyglot.git",
+                    commit=sha,
+                    release_ref=release_ref,
+                ),
+                repo,
+            )
+        assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_own_tag_sibling_reserved_names_do_not_reject_own_release(tmp_path: Path) -> None:
+    """Own release evidence is never a conflict: the npm `foo_bar` request must resolve its own
+    `foo-bar`-spelled sibling-free tag even though that spelling collides with the sibling's
+    identity under PyPI's separators — the checker's ecosystem pairing must not erase it."""
+    repo = tmp_path / "own-vs-pypi-spell"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/foo-underscore/package.json": json.dumps(
+                {"name": "foo_bar", "version": "1.0.0"}
+            ),
+            "packages/foo-dash/package.json": json.dumps({"name": "foo-bar", "version": "1.0.0"}),
+        },
+        tags=("builds/foo_bar/1.0.0",),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    resolved = _resolver(config=policy).resolve(
+        ComponentTargetRequest(
+            purl="pkg:npm/foo_bar@1.0.0",
+            repository="https://git.example.invalid/mirrors/own-vs-pypi.git",
+            commit=sha,
+            release_ref="builds/foo_bar/1.0.0",
+        ),
+        repo,
+    )
+    assert resolved.release_ref == "builds/foo_bar/1.0.0"
+
+
+def test_maven_case_distinct_sibling_tags_resolve_separately(tmp_path: Path) -> None:
+    """maven keeps case: `App` and `app` are distinct modules, so an npm/PyPI spell fold must
+    not let `app`'s released tag vouch for `App`."""
+    repo = tmp_path / "maven-case-distinct"
+    sha = _init_repo(
+        repo,
+        {
+            "App/pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>App</artifactId>"
+                "<version>1.0.0</version></project>\n"
+            ),
+            "app/pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>app</artifactId>"
+                "<version>1.0.0</version></project>\n"
+            ),
+        },
+        tags=("builds/app/1.0.0",),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver(config=policy).resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/App@1.0.0",
+                repository="https://git.example.invalid/mirrors/maven-case.git",
+                commit=sha,
+                release_ref="builds/app/1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_cross_ecosystem_widget_does_not_vouch_for_own_release_tag(tmp_path: Path) -> None:
+    """A polyglot repo with pypi and npm both publishing `widget`: each side resolves on its own
+    `builds/widget/1.0.0`, and the unrelated ecosystem's tag is not release evidence for ours
+    when the requester already declares no such version — but the requester's own tag under the
+    requester's ecosystem spelling must resolve (npm `widget` vs pypi `widget` spelling)."""
+    repo = tmp_path / "polyglot-widget"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps({"name": "widget", "version": "1.0.0"}),
+            "widget-pypi/pyproject.toml": ('[project]\nname = "widget"\nversion = "1.0.0"\n'),
+        },
+        tags=("builds/widget/1.0.0",),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    resolved = _resolver(config=policy).resolve(
+        ComponentTargetRequest(
+            purl="pkg:npm/widget@1.0.0",
+            repository="https://git.example.invalid/mirrors/polyglot-widget.git",
+            commit=sha,
+            release_ref="builds/widget/1.0.0",
+        ),
+        repo,
+    )
+    assert resolved.release_ref == "builds/widget/1.0.0"
+
+
+def test_a_catastrophically_backtracking_opted_in_suffix_fails_fast(tmp_path: Path) -> None:
+    """The deployment controls the suffix regex; the repository controls the manifest version
+    it is matched against. A `(a+)+$`-class pattern must resolve in bounded time, not stall."""
+    import time
+
+    suffix = f"{'a' * 40}!"
+    # Case 1: the *straight* manifest version runs the bounded pattern on a 40-char ambiguous
+    # suffix — the match must time out rather than backtrack for seconds.
+    repo_manifest = tmp_path / "catastrophic-regex-manifest"
+    sha_manifest = _init_repo(
+        repo_manifest,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>pathological</artifactId>"
+                f"<version>1.0.0-{suffix}</version></project>\n"
+            ),
+        },
+        tags=("builds/1.0.0",),
+    )
+    # Case 2: the tag is `builds/1.0.0` (the manifest declares the pathological rebuild); the
+    # match on the tag's own suffix must fail closed under the bounded probe rather than
+    # backtrack for minutes.
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds", allow_rebuild_suffix=True),),
+        rebuild_version_suffix=r"(a|a)+$",
+    )
+    start = time.monotonic()
+    with pytest.raises(UnresolvedTargetError) as exc_manifest:
+        _resolver(config=policy).resolve(
+            ComponentTargetRequest(
+                purl="pkg:maven/org.example/pathological@1.0.0",
+                repository="https://git.example.invalid/mirrors/pathological.git",
+                commit=sha_manifest,
+                release_ref="builds/1.0.0",
+            ),
+            repo_manifest,
+        )
+    elapsed_manifest = time.monotonic() - start
+    assert elapsed_manifest < 1.0
+    assert exc_manifest.value.reason == UnresolvedTargetReason.VERSION_MISMATCH
+
+
+def test_npm_foo_bar_sibling_does_not_vouch_for_foo_underscore_bar(tmp_path: Path) -> None:
+    """npm's PEP-503-like separator squash does not exist: `foo_bar` and `foo-bar` are distinct
+    names in one manifest model. Requesting `foo_bar@1.0.0` must not let the sibling member
+    `foo-bar-1.0.0` act as release evidence via the fallback."""
+    repo = tmp_path / "npm-underscore-collision"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/foo-underscore/package.json": json.dumps(
+                {"name": "foo_bar", "version": "1.0.0"}
+            ),
+            "packages/foo-dash/package.json": json.dumps({"name": "foo-bar", "version": "1.0.0"}),
+        },
+        tags=("foo-bar-1.0.0",),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver().resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/foo_bar@1.0.0",
+                repository="https://git.example.invalid/mirrors/underscore-collision.git",
+                commit=sha,
+                release_ref="foo-bar-1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_dynamic_version_member_rejects_a_rebuild_qualified_trailing_tag(tmp_path: Path) -> None:
+    """A thin manifest with no resolvable version (`dynamic` + no version) cannot vouch for an
+    opted-in rebuild-qualified tag: no exactly-versioned trailing matches `<version>`-or-digest
+    unless the manifest declares it, and a bare versioned trailing is the only evidence."""
+    repo = tmp_path / "dynamic-rebuild-trailing"
+    sha = _init_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "dyn-root"\ndynamic = ["version"]\n',
+        },
+        tags=("builds/1.0.0/1.0.0-vendor-00001",),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds", allow_rebuild_suffix=True),),
+        rebuild_version_suffix=r"vendor-\d+(?:-[a-z0-9]+)*",
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver(config=policy).resolve(
+            ComponentTargetRequest(
+                purl="pkg:pypi/dyn-root@1.0.0",
+                repository="https://git.example.invalid/mirrors/dyn-rebuild.git",
+                commit=sha,
+                release_ref="builds/1.0.0/1.0.0-vendor-00001",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_fallback_unconfigured_prefixes_trailing_sibling_is_no_evidence(tmp_path: Path) -> None:
+    """The fallback path (no configured prefixes) rejects a trailing that names a sibling,
+    even though the ref carries the version and points at the pinned commit."""
+    repo = tmp_path / "fallback-trailing-escape"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps(
+                {"name": "root", "private": True, "workspaces": ["packages/*"]}
+            ),
+            "packages/pkg-a/package.json": json.dumps({"name": "pkg-a", "version": "1.0.0"}),
+            "packages/pkg-b/package.json": json.dumps(
+                {"name": "pkg-b", "version": "1.0.0-vendor-00001"}
+            ),
+        },
+        tags=("builds/1.0.0/pkg-b-2.0.0",),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver().resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/pkg-a@1.0.0",
+                repository="https://git.example.invalid/mirrors/fallback-trailing.git",
+                commit=sha,
+                release_ref="builds/1.0.0/pkg-b-2.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+@pytest.mark.parametrize("release_ref", ["builds/server/1.0.0", "builds/server-1.0.0"])
+def test_a_root_pyproject_server_does_not_vouch_for_npm_client_under_configured_prefix(
+    tmp_path: Path, release_ref: str
+) -> None:
+    """A root `pyproject.toml` (pypi, `is_workspace_root`) still names another package in a
+    polyglot repo: it must not vouch for npm `client@1.0.0` under a configured prefix."""
+    repo = tmp_path / "root-pyproject-sibling"
+    sha = _init_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "server"\nversion = "1.0.0"\n',
+            "package.json": json.dumps({"name": "client", "version": "1.0.0"}),
+        },
+        tags=(release_ref,),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver(config=policy).resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/client@1.0.0",
+                repository="https://git.example.invalid/mirrors/root-pyproject.git",
+                commit=sha,
+                release_ref=release_ref,
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_root_pyproject_server_does_not_vouch_for_npm_client_without_configured_policy(
+    tmp_path: Path,
+) -> None:
+    """No component_target policy in play: `server-1.0.0` names a PyPI root member, not the
+    requested npm client — it must not certify the npm member's fallback selection."""
+    repo = tmp_path / "root-pyproject-fallback"
+    sha = _init_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "server"\nversion = "1.0.0"\n',
+            "package.json": json.dumps({"name": "client", "version": "1.0.0"}),
+        },
+        tags=("server-1.0.0",),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver().resolve(
+            ComponentTargetRequest(
+                purl="pkg:npm/client@1.0.0",
+                repository="https://git.example.invalid/mirrors/root-pyproject-fallback.git",
+                commit=sha,
+                release_ref="server-1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_a_repo_slug_matching_a_cross_ecosystem_sibling_does_not_vouch_for_this_package(
+    tmp_path: Path,
+) -> None:
+    """When the repository slug matches a foreign-ecosystem sibling package's name, a tag
+    prefixed with that slug (`server-1.0.0`) names that sibling and must not certify the PyPI
+    `client` package via shared-release slug matching."""
+    repo = tmp_path / "server"
+    sha = _init_repo(
+        repo,
+        {
+            "package.json": json.dumps({"name": "server", "version": "1.0.0"}),
+            "pyproject.toml": '[project]\nname = "client"\nversion = "1.0.0"\n',
+        },
+        tags=("server-1.0.0",),
+    )
+    with pytest.raises(UnresolvedTargetError) as exc:
+        _resolver().resolve(
+            ComponentTargetRequest(
+                purl="pkg:pypi/client@1.0.0",
+                repository="https://git.example.invalid/mirrors/server.git",
+                commit=sha,
+                release_ref="server-1.0.0",
+            ),
+            repo,
+        )
+    assert exc.value.reason == UnresolvedTargetReason.NO_MANIFEST_MATCH
+
+
+def test_same_ecosystem_workspace_root_project_name_still_authorizes_shared_tag(
+    tmp_path: Path,
+) -> None:
+    """A same-ecosystem workspace root's `project_name` still authorizes a shared release tag
+    for its modules even when the repository slug differs."""
+    repo = tmp_path / "different-mirror-slug"
+    sha = _init_repo(
+        repo,
+        {
+            "pom.xml": (
+                "<project><groupId>org.example</groupId><artifactId>reactor-parent</artifactId>"
+                "<version>1.0.0</version><packaging>pom</packaging>"
+                "<modules><module>core</module></modules></project>\n"
+            ),
+            "core/pom.xml": (
+                "<project><parent><groupId>org.example</groupId>"
+                "<artifactId>reactor-parent</artifactId><version>1.0.0</version></parent>"
+                "<artifactId>core</artifactId></project>\n"
+            ),
+        },
+        tags=("reactor-parent-1.0.0",),
+    )
+    resolved = _resolver().resolve(
+        ComponentTargetRequest(
+            purl="pkg:maven/org.example/core@1.0.0",
+            repository="https://git.example.invalid/mirrors/different-mirror-slug.git",
+            commit=sha,
+        ),
+        repo,
+    )
+    assert resolved.module_path == "core"
+    assert resolved.release_ref == "reactor-parent-1.0.0"
+    assert resolved.verification.strategy is ComponentTargetStrategy.SHARED_RELEASE
+
+
+def test_pypi_underscore_package_keeps_its_own_tag_with_same_named_npm_sibling(
+    tmp_path: Path,
+) -> None:
+    """Under PyPI rules `foo_bar` and `foo-bar` are the same identity; an npm sibling also
+    named `foo_bar` must not cause PyPI `foo_bar`'s own `builds/foo_bar/1.0.0` tag to be
+    rejected as a sibling prefix."""
+    repo = tmp_path / "pypi-npm-same-underscore"
+    sha = _init_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "foo_bar"\nversion = "1.0.0"\n',
+            "package.json": json.dumps({"name": "foo_bar", "version": "1.0.0"}),
+        },
+        tags=("builds/foo_bar/1.0.0",),
+    )
+    policy = ComponentTargetConfig(
+        release_ref_prefixes=(ReleaseRefPrefixConfig(prefix="builds"),),
+    )
+    resolved = _resolver(config=policy).resolve(
+        ComponentTargetRequest(
+            purl="pkg:pypi/foo_bar@1.0.0",
+            repository="https://git.example.invalid/mirrors/same-underscore.git",
+            commit=sha,
+            release_ref="builds/foo_bar/1.0.0",
+        ),
+        repo,
+    )
+    assert resolved.release_ref == "builds/foo_bar/1.0.0"

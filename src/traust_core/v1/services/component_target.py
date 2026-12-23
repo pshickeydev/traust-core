@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pydantic
+import regex
 
 from traust_core.v1.errors import UnresolvedTargetError, ValidationError
 from traust_core.v1.models.base import Model
@@ -32,7 +33,7 @@ from traust_core.v1.models.component_target import (
     parse_component_purl,
 )
 from traust_core.v1.models.purl import Purl, package_name
-from traust_core.v1.models.vocabulary import RefKind
+from traust_core.v1.models.vocabulary import Ecosystem, RefKind
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.package_manifests import PackageManifestScanner
 from traust_core.v1.providers.provenance import DsseProvenanceVerifier
@@ -54,9 +55,16 @@ def _is_valid_prefix_segment(segment: str) -> bool:
     )
 
 
+# The match bound for the deployment-configured suffix regex, applied per call. An opted-in
+# deployment may configure a pattern that backtracks catastrophically; the candidate version
+# is repository-controlled, so a static pattern check is not enough. When the bound is hit the
+# engine raises `TimeoutError`, which the match site turns into a failed match (fail closed).
+_REBUILD_MATCH_TIMEOUT_SECONDS = 0.1
+
+
 @functools.lru_cache(maxsize=64)
-def _compile_rebuild_suffix(pattern: str) -> re.Pattern[str]:
-    return re.compile(pattern)
+def _compile_rebuild_suffix(pattern: str) -> regex.Pattern[str]:
+    return regex.compile(pattern)
 
 
 class ReleaseRefPrefixConfig(Model):
@@ -100,13 +108,16 @@ class ComponentTargetConfig(Model):
                 )
             try:
                 compiled = _compile_rebuild_suffix(self.rebuild_version_suffix)
-            except re.error as exc:
-                raise ValueError(f"invalid rebuild_version_suffix regex: {exc}") from exc
-            if compiled.fullmatch("") is not None:
-                raise ValueError("rebuild_version_suffix must not match an empty string")
+            except regex.error:
+                raise ValueError("invalid rebuild_version_suffix regex") from None
+            try:
+                if compiled.fullmatch("", timeout=_REBUILD_MATCH_TIMEOUT_SECONDS) is not None:
+                    raise ValueError("rebuild_version_suffix must not match an empty string")
+            except TimeoutError:
+                raise ValueError("rebuild_version_suffix match timed out") from None
         return self
 
-    def compiled_rebuild_suffix(self) -> re.Pattern[str] | None:
+    def compiled_rebuild_suffix(self) -> regex.Pattern[str] | None:
         return (
             _compile_rebuild_suffix(self.rebuild_version_suffix)
             if self.rebuild_version_suffix is not None
@@ -121,29 +132,122 @@ def _version_tokens(version: str) -> tuple[str, ...]:
     return tuple(f"{prefix}{version}" for prefix in _VERSION_PREFIXES)
 
 
-def _match_release_ref(ref: str, version: str) -> list[str] | None:
-    """The `/`-separated path before the part of `ref` that names `version`, or None."""
-    segments = ref.split("/")
+def _version_ref_tokens(version: str) -> tuple[str, ...]:
     tokens = _version_tokens(version)
     if "." in version:
         tokens = (*tokens, *_version_tokens(version.replace(".", "_")))
+    return tokens
+
+
+_HEX_DIGEST = re.compile(r"[0-9a-fA-F]{40}([0-9a-fA-F]{24})?")
+
+
+def _sibling_prefix(
+    prefix_parts: Sequence[str],
+    siblings: Sequence[tuple[Ecosystem, tuple[str, ...]]],
+    purl_ecosystem: Ecosystem,
+) -> bool:
+    """Whether any suffix of the ref prefix names one of the sibling packages.
+
+    The tag carries no ecosystem, so both sides are spelled under the sibling's rules and
+    under the requester's. A scoped/grouped name spelled as separate path segments (an npm
+    scope, a maven group) is the same identity as its flat spelling under either."""
+    if not prefix_parts:
+        return False
+    for start in range(len(prefix_parts)):
+        tail = prefix_parts[start:]
+        for sibling_ecosystem, names in siblings:
+            for ecosystem in dict.fromkeys((sibling_ecosystem, purl_ecosystem)):
+                spelled_tail = tuple(package_name(ecosystem, part) for part in tail)
+                flat_tail = "/".join(spelled_tail)
+                for name in names:
+                    # flat name compared under the same ecosystem's rules
+                    if "/" not in name:
+                        spelled = package_name(ecosystem, name)
+                        if spelled == flat_tail or spelled in spelled_tail:
+                            return True
+                        continue
+                    # scoped/grouped: separate segments, or the flattened path under the same
+                    # ecosystem's separator rules (PyPI's squash runs over `- _ .`).
+                    scoped = tuple(package_name(ecosystem, part) for part in name.split("/"))
+                    if scoped == spelled_tail or "/".join(scoped) == flat_tail:
+                        return True
+    return False
+
+
+def _match_release_ref(ref: str, version: str) -> tuple[list[str], str, tuple[str, ...]] | None:
+    """Split `ref` at the part naming `version`. Returns `(prefix, trailing_kind, trailing)`:
+
+    - `none`: the version part ends the tag (`builds/4.1.13.Final`, `LANG_2_6`).
+    - `digest`: exactly one hex commit id follows as its own segment
+      (`channel/4.1.13.Final/<40-hex>`); the repository the release was built from, not part
+      of the version at all.
+    - `tail`: the version part ends a `-` or `_`-separated last segment (`pkg-2.6`,
+      `LANG_2_6`); `prefix` is the name part before the version, and the trailing is the
+      sibling/commit-id guard's concern.
+    - `slash`: segments follow the version segment; `trailing` carries them.
+
+    `prefix` is the path before the version part, spelled as the tag spells it."""
+    segments = ref.split("/")
+    tokens = _version_ref_tokens(version)
     for index, segment in enumerate(segments):
         if segment in tokens:
-            return segments[:index]
+            rest = tuple(segments[index + 1 :])
+            if not rest:
+                return segments[:index], "none", ()
+            if len(rest) == 1 and _HEX_DIGEST.fullmatch(rest[0]):
+                return segments[:index], "digest", ()
+            return segments[:index], "slash", rest
     last = segments[-1]
     for sep in _REF_VERSION_SEPARATORS:
         for token in tokens:
-            suffix = f"{sep}{token}"
-            if last.endswith(suffix) and len(last) > len(suffix):
-                return [*segments[:-1], last[: -len(suffix)]]
+            marker = f"{sep}{token}"
+            if last.endswith(marker) and len(last) > len(marker):
+                name = last[: len(last) - len(marker)].rstrip("-_")
+                return ([*segments[:-1], name] if name else segments[:-1]), "tail", ()
     return None
 
 
-def _prefix_names_sibling(prefix_parts: Sequence[str], sibling_names: Sequence[str]) -> bool:
-    for start in range(len(prefix_parts)):
-        if "/".join(prefix_parts[start:]) in sibling_names:
-            return True
-    return False
+def _trailing_ok(
+    trailing_kind: str,
+    trailing: Sequence[str],
+    version: str,
+    candidate_version: str | None,
+    rebuild_pattern: regex.Pattern[str] | None,
+) -> bool:
+    """True when the ref's trailing is release evidence for a manifest bound to `version`.
+
+    A trailing segment names one of exactly three things: the candidate's own manifest version
+    (possibly a rebuild of `version`, which only an opted-in prefix may accept), a single hex
+    digest, or — for `slash` — exactly one trailing segment that itself matches the rebuild
+    qualifier rule. Everything else fails closed: `builds/1.0.0/pkg-b-2.0.0` names nothing the
+    candidate declared, and `.../3.2.2.vendor-00002` is a different build than the manifest
+    `3.2.2.vendor-00001`."""
+    if trailing_kind in ("none", "digest", "tail"):
+        # `none`: the version part ends the tag; `digest`: one hex commit id names the built
+        # repository; `tail`: the version ends a compound segment (`LANG_2_6`, `pkg-2.6`) whose
+        # leading name part is the sibling check's concern, not the version's
+        return True
+    if len(trailing) != 1:
+        return False
+    tail = trailing[0]
+    if candidate_version is not None:
+        # the manifest being classified binds the trailing: equality or an opted-in rebuild of
+        # its own version
+        if tail == candidate_version:
+            if candidate_version == version:
+                return True
+            return rebuild_pattern is not None and _matches_manifest_version(
+                candidate_version, version, rebuild_pattern
+            )
+        if candidate_version != version:
+            # the candidate is itself a rebuild; the trailing must name the same rebuild
+            return False
+        return rebuild_pattern is not None and _matches_manifest_version(
+            tail, version, rebuild_pattern
+        )
+    # selection only (no candidate yet): the trailing must be a valid rebuild of the version
+    return _matches_manifest_version(tail, version, rebuild_pattern)
 
 
 # what follows a package-tag separator when the tag names a release: a digit-led version
@@ -178,30 +282,59 @@ def _candidate_tag_names(candidate: PackageManifestCandidate) -> tuple[str, ...]
 
 def _sibling_tag_names(
     purl: Purl, candidates: Sequence[PackageManifestCandidate]
-) -> tuple[str, ...]:
-    """Names a sibling package's release tags carry, normalized as PURLs compare."""
-    package_names = {package_name(purl.ecosystem, n) for n in _package_tag_names(purl)}
-    return tuple(
-        dict.fromkeys(
-            package_name(purl.ecosystem, n)
-            for candidate in candidates
-            if candidate.ecosystem == purl.ecosystem
-            and not candidate.is_workspace_root
-            and candidate.package_id != purl.package_id
+) -> tuple[tuple[Ecosystem, tuple[str, ...]], ...]:
+    """Names sibling packages' release tags carry, one `(ecosystem, names)` pair per sibling.
+
+    `_sibling_prefix` compares the ref prefix against each sibling's names spelled under the
+    sibling's own ecosystem rules and under the requesting purl's: a tag carries no ecosystem
+    marker, so either may appear in a ref. A same-ecosystem workspace root names the shared
+    project rather than a sibling package; a foreign-ecosystem root names another ecosystem's
+    package and stays a sibling. Names that spell the requester's own identity under the
+    requesting ecosystem's rules are excluded so a shared name never blocks the requester's
+    own tags."""
+    own_spelled = {package_name(purl.ecosystem, n) for n in _package_tag_names(purl)}
+    found: list[tuple[Ecosystem, tuple[str, ...]]] = []
+    for candidate in candidates:
+        if candidate.is_workspace_root and candidate.ecosystem == purl.ecosystem:
+            continue
+        if candidate.package_id == purl.package_id and candidate.ecosystem == purl.ecosystem:
+            continue
+        names = [
+            n
             for n in _candidate_tag_names(candidate)
-            if package_name(purl.ecosystem, n) not in package_names
+            if package_name(purl.ecosystem, n) not in own_spelled
+        ]
+        if not names:
+            continue
+        sibling_names = tuple(
+            dict.fromkeys(
+                package_name(ecosystem, n)
+                for n in names
+                for ecosystem in dict.fromkeys((candidate.ecosystem, purl.ecosystem))
+            )
         )
-    )
+        if sibling_names:
+            found.append((candidate.ecosystem, sibling_names))
+    return tuple(dict.fromkeys(found))
 
 
 def _project_prefixes(
-    repository: str, candidates: Sequence[PackageManifestCandidate]
+    repository: str,
+    candidates: Sequence[PackageManifestCandidate],
+    purl: Purl,
+    sibling_names: Sequence[tuple[Ecosystem, tuple[str, ...]]],
 ) -> tuple[str, ...]:
     names: list[str] = []
-    if slug := _repo_slug(repository):
+    if (slug := _repo_slug(repository)) and not _sibling_prefix(
+        (slug,), sibling_names, purl.ecosystem
+    ):
         names.append(slug)
     for cand in candidates:
-        if cand.project_name:
+        if cand.ecosystem != purl.ecosystem:
+            continue
+        if cand.project_name and not _sibling_prefix(
+            (cand.project_name,), sibling_names, purl.ecosystem
+        ):
             names.append(cand.project_name)
     return tuple(dict.fromkeys(n for n in names if n))
 
@@ -248,10 +381,12 @@ def _released_version(tag: str, names: Sequence[str]) -> str | None:
 def _matches_manifest_version(
     candidate_version: str,
     purl_version: str,
-    rebuild_pattern: re.Pattern[str] | None,
+    rebuild_pattern: regex.Pattern[str] | None,
 ) -> bool:
     """True when `candidate_version` equals `purl_version`, or (when opted in via config)
-    appends `.` or `-` followed by a match for `rebuild_pattern`."""
+    appends `.` or `-` followed by a match for `rebuild_pattern`. An opted-in deployment's
+    pattern that would backtrack past the match bound is not a match — fail closed, never
+    stall resolution."""
     if candidate_version == purl_version:
         return True
     if (
@@ -263,7 +398,12 @@ def _matches_manifest_version(
     tail = candidate_version[len(purl_version) :]
     if len(tail) < 2 or tail[0] not in (".", "-"):
         return False
-    return rebuild_pattern.fullmatch(tail[1:]) is not None
+    try:
+        return (
+            rebuild_pattern.fullmatch(tail[1:], timeout=_REBUILD_MATCH_TIMEOUT_SECONDS) is not None
+        )
+    except TimeoutError:
+        return False
 
 
 def _conflicting_package_tag(
@@ -307,27 +447,34 @@ def _conflicting_package_tag(
 def _release_ref_names_version(
     ref: str | None,
     purl: Purl,
-    sibling_names: Sequence[str],
+    sibling_names: Sequence[tuple[Ecosystem, tuple[str, ...]]],
+    candidate_version: str | None,
+    rebuild_pattern: regex.Pattern[str] | None,
 ) -> bool:
     """`ref` was verified to point at the pinned commit; it is release evidence when it names
-    the PURL version as a delimited segment, not under a sibling package's name."""
+    the PURL version as a delimited segment, not under a sibling package's name, and only with
+    a trailing that matches the candidate's manifest."""
     if not ref:
         return False
     version = purl.version
     if not version:
         return False
-    prefix_parts = _match_release_ref(ref, version)
-    if prefix_parts is None:
+    match = _match_release_ref(ref, version)
+    if match is None:
         return False
-    normalized_prefix = [package_name(purl.ecosystem, part) for part in prefix_parts]
-    return not _prefix_names_sibling(normalized_prefix, sibling_names)
+    prefix_parts, trailing_kind, trailing = match
+    if not _trailing_ok(trailing_kind, trailing, version, candidate_version, rebuild_pattern):
+        return False
+    return not _sibling_prefix(prefix_parts, sibling_names, purl.ecosystem)
 
 
 def _match_configured_prefix(
     tag: str,
     rule: ReleaseRefPrefixConfig,
     purl: Purl,
-    sibling_names: Sequence[str],
+    sibling_names: Sequence[tuple[Ecosystem, tuple[str, ...]]],
+    candidate_version: str | None,
+    rebuild_pattern: regex.Pattern[str] | None,
 ) -> bool:
     prefix_head = f"{rule.prefix}/"
     if not tag.startswith(prefix_head):
@@ -335,41 +482,74 @@ def _match_configured_prefix(
     remainder = tag[len(prefix_head) :]
     if not remainder or not purl.version:
         return False
-    prefix_parts = _match_release_ref(remainder, purl.version)
-    if prefix_parts is None:
+    match = _match_release_ref(remainder, purl.version)
+    if match is None:
         return False
-    normalized_prefix = [package_name(purl.ecosystem, part) for part in prefix_parts]
-    return not _prefix_names_sibling(normalized_prefix, sibling_names)
+    prefix_parts, trailing_kind, trailing = match
+    if not _trailing_ok(
+        trailing_kind,
+        trailing,
+        purl.version,
+        candidate_version,
+        rebuild_pattern if rule.allow_rebuild_suffix else None,
+    ):
+        return False
+    return not _sibling_prefix(prefix_parts, sibling_names, purl.ecosystem)
 
 
 def _configured_prefix_match(
     tags: Sequence[str],
     requested_release_ref: str | None,
     purl: Purl,
-    sibling_names: Sequence[str],
+    sibling_names: Sequence[tuple[Ecosystem, tuple[str, ...]]],
     prefixes: Sequence[ReleaseRefPrefixConfig],
     *,
-    preferred_version: str | None = None,
+    candidate_version: str | None = None,
+    rebuild_pattern: regex.Pattern[str] | None = None,
 ) -> tuple[str, ReleaseRefPrefixConfig] | None:
     """Highest-priority `(tag, rule)` matching `prefixes`.
 
     An explicit `requested_release_ref` is checked against `prefixes` only — never escalated
     by another co-located tag at HEAD. When `requested_release_ref` is omitted, `tags` at
-    HEAD are searched in `prefixes` priority order (highest priority first).
-    """
+    HEAD are searched in `prefixes` priority order (highest priority first). The trailing after
+    the version is bound by the candidate's manifest when one is identified: a candidate
+    declaring the upstream version verifies only the bare or digest-qualified trailing, and a
+    rebuilt manifest declaring `<version>-<suffix>` additionally verifies the trailing that
+    names it. Anything else fails closed. With no candidate in hand (selection only), a valid
+    rebuild qualifier is enough to admit the rule so the caller can decide."""
     if not prefixes:
         return None
     if requested_release_ref:
         for rule in prefixes:
-            if _match_configured_prefix(requested_release_ref, rule, purl, sibling_names):
+            pattern = rebuild_pattern if rule.allow_rebuild_suffix else None
+            if _match_configured_prefix(
+                requested_release_ref,
+                rule,
+                purl,
+                sibling_names,
+                candidate_version,
+                pattern,
+            ):
                 return requested_release_ref, rule
         return None
     for rule in prefixes:
-        matches = [tag for tag in tags if _match_configured_prefix(tag, rule, purl, sibling_names)]
+        pattern = rebuild_pattern if rule.allow_rebuild_suffix else None
+        matches = [
+            tag
+            for tag in tags
+            if _match_configured_prefix(
+                tag,
+                rule,
+                purl,
+                sibling_names,
+                candidate_version,
+                pattern,
+            )
+        ]
         if matches:
-            if preferred_version is not None:
+            if candidate_version is not None:
                 for tag in matches:
-                    if preferred_version in tag.split("/"):
+                    if candidate_version in tag.split("/"):
                         return tag, rule
             return matches[0], rule
     return None
@@ -378,14 +558,18 @@ def _configured_prefix_match(
 def _allow_unconfigured_ref_fallback(
     requested_release_ref: str | None,
     purl: Purl,
-    sibling_names: Sequence[str],
+    sibling_names: Sequence[tuple[Ecosystem, tuple[str, ...]]],
     has_configured_prefixes: bool,
+    candidate_version: str | None,
+    rebuild_pattern: regex.Pattern[str] | None,
 ) -> bool:
     if not requested_release_ref:
         return False
     if has_configured_prefixes and "/" in requested_release_ref:
         return False
-    return _release_ref_names_version(requested_release_ref, purl, sibling_names)
+    return _release_ref_names_version(
+        requested_release_ref, purl, sibling_names, candidate_version, rebuild_pattern
+    )
 
 
 def _classify_candidate(
@@ -394,11 +578,11 @@ def _classify_candidate(
     tags: Sequence[str],
     requested_release_ref: str | None,
     project_names: Sequence[str] = (),
-    sibling_names: Sequence[str] = (),
+    sibling_names: Sequence[tuple[Ecosystem, tuple[str, ...]]] = (),
     *,
     config: ComponentTargetConfig = _DEFAULT_CONFIG,
     configured_match: tuple[str, ReleaseRefPrefixConfig] | None = None,
-    rebuild_pattern: re.Pattern[str] | None = None,
+    rebuild_pattern: regex.Pattern[str] | None = None,
 ) -> tuple[ComponentTargetStrategy, str | None] | None:
     """Determine which verified release strategy applies, or None when evidence is insufficient."""
     if candidate.is_private:
@@ -442,7 +626,12 @@ def _classify_candidate(
             (t for t in tags if _is_shared_release_tag(t, purl.version, project_names)), None
         )
         if shared_tag is None and _allow_unconfigured_ref_fallback(
-            requested_release_ref, purl, sibling_names, has_configured_prefixes
+            requested_release_ref,
+            purl,
+            sibling_names,
+            has_configured_prefixes,
+            None,
+            None,
         ):
             shared_tag = requested_release_ref
         if shared_tag is not None and (
@@ -475,7 +664,12 @@ def _classify_candidate(
         (t for t in tags if _is_shared_release_tag(t, purl.version, project_names)), None
     )
     if shared_tag is None and _allow_unconfigured_ref_fallback(
-        requested_release_ref, purl, sibling_names, has_configured_prefixes
+        requested_release_ref,
+        purl,
+        sibling_names,
+        has_configured_prefixes,
+        candidate.version,
+        rebuild_pattern,
     ):
         shared_tag = requested_release_ref
     if shared_tag is None or not workspace_eligible:
@@ -600,13 +794,19 @@ class ComponentTargetResolver:
             )
 
         tags = self._git.tags_at(checkout, commit)
-        project_names = _project_prefixes(request.repository, candidates)
         sibling_names = _sibling_tag_names(purl, candidates)
+        project_names = _project_prefixes(request.repository, candidates, purl, sibling_names)
+        configured_pattern = self._config.compiled_rebuild_suffix()
         base_configured = _configured_prefix_match(
-            tags, release_ref, purl, sibling_names, self._config.release_ref_prefixes
+            tags,
+            release_ref,
+            purl,
+            sibling_names,
+            self._config.release_ref_prefixes,
+            rebuild_pattern=configured_pattern,
         )
         allow_rebuild = base_configured is not None and base_configured[1].allow_rebuild_suffix
-        rebuild_pattern = self._config.compiled_rebuild_suffix() if allow_rebuild else None
+        rebuild_pattern = configured_pattern if allow_rebuild else None
 
         if not allow_rebuild and (conflict_tag := _conflicting_package_tag(tags, purl, same_eco)):
             raise UnresolvedTargetError(
@@ -630,15 +830,23 @@ class ComponentTargetResolver:
             cand_configured = (
                 _configured_prefix_match(
                     tags,
-                    None,
+                    release_ref,
                     purl,
                     sibling_names,
                     self._config.release_ref_prefixes,
-                    preferred_version=cand.version,
+                    candidate_version=cand.version,
+                    rebuild_pattern=rebuild_pattern if cand.version is not None else None,
                 )
-                if base_configured is not None and release_ref is None and cand.version is not None
+                if base_configured is not None
                 else base_configured
             )
+            if cand.version is None and cand_configured is not None:
+                match = _match_release_ref(cand_configured[0], purl.version)
+                if match is not None and match[1] == "slash" and len(match[2]) == 1:
+                    # dynamic manifest: a trailing qualifier after the version on the *tag*
+                    # names nothing the manifest declared; only the bare, compound-segment, or
+                    # digest forms are evidence for a dynamic member
+                    cand_configured = None
             classified = _classify_candidate(
                 cand,
                 purl,
