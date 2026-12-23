@@ -220,13 +220,13 @@ def test_resolve_role_with_nothing_approved_high_enough_says_so(tmp_path: Path) 
 
 
 def test_the_unverified_flag_binds_to_gateway_ids_that_carry_slashes(tmp_path: Path) -> None:
-    # Gateway model ids carry a provider prefix (`rits/zai-org/glm-5-3`); the flag must still bind.
+    # Gateway model ids carry a provider prefix (`rits/zai-org/glm-5-4`); the flag must still bind.
     text = ROLES_REGISTRY.replace(
         "m-haiku: {tier: haiku-class, batch_eligible: false}",
-        "rits/zai-org/glm-5-3: {tier: haiku-class, batch_eligible: false}  # price unverified",
-    ).replace("approved: [m-mythos, m-haiku]", "approved: [m-mythos, rits/zai-org/glm-5-3]")
+        "rits/zai-org/glm-5-4: {tier: haiku-class, batch_eligible: false}  # price unverified",
+    ).replace("approved: [m-mythos, m-haiku]", "approved: [m-mythos, rits/zai-org/glm-5-4]")
     catalog = _catalog(tmp_path, text)
-    assert catalog.resolve(ModelName("rits/zai-org/glm-5-3")).price_verified is False
+    assert catalog.resolve(ModelName("rits/zai-org/glm-5-4")).price_verified is False
     assert catalog.resolve(ModelName("m-sonnet")).price_verified is True
 
 
@@ -329,7 +329,7 @@ def test_resolve_routing_delivers_the_model_its_provider_and_its_connection(
     connected: RegistryModelCatalog,
 ) -> None:
     assert connected.resolve_routing("deep-work") == RoleRouting(
-        model=ModelName("glm-5-3"), provider="rits", connection=GATEWAY
+        model=ModelName("glm-5-4"), provider="rits", connection=GATEWAY
     )
 
 
@@ -359,7 +359,7 @@ def test_resolve_routing_follows_the_resolved_model_not_the_role(
     """The tier asked decides the model, and the model's provider section decides the routing."""
     assert connected.resolve_routing("mixed").provider == "anthropic"
     assert connected.resolve_routing("mixed", "opus-class") == RoleRouting(
-        model=ModelName("glm-5-3"), provider="rits", connection=GATEWAY
+        model=ModelName("glm-5-4"), provider="rits", connection=GATEWAY
     )
 
 
@@ -370,7 +370,7 @@ def test_a_model_listed_by_two_providers_refuses_the_load(tmp_path: Path, swap: 
     text = CONNECTIONS.read_text().replace(
         "      claude-opus-5-5:   {tier: opus-class,  batch_eligible: false}",
         "      claude-opus-5-5:   {tier: opus-class,  batch_eligible: false}\n"
-        "      glm-5-3:           {tier: opus-class,  batch_eligible: false}",
+        "      glm-5-4:           {tier: opus-class,  batch_eligible: false}",
     )
     if swap:
         document = yaml.safe_load(text)
@@ -378,7 +378,7 @@ def test_a_model_listed_by_two_providers_refuses_the_load(tmp_path: Path, swap: 
         text = yaml.safe_dump(document)
     with pytest.raises(
         ConfigError,
-        match=r"model glm-5-3 is listed by both (anthropic and rits|rits and anthropic)",
+        match=r"model glm-5-4 is listed by both (anthropic and rits|rits and anthropic)",
     ):
         _catalog(tmp_path, text)
 

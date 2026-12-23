@@ -24,7 +24,7 @@ providers:
       harness: omp
       credential: {source: secret, name: sci-enmaas-model, key: GATEWAY_API_KEY}
     models:
-      glm-5-3: {tier: opus-class, batch_eligible: false}
+      glm-5-4: {tier: opus-class, batch_eligible: false}
   google:
     data_handling: approved (test fixture)
     connection:
@@ -41,7 +41,7 @@ roles:
     ledger_validity_writer: false
   deep-work:
     floor: opus-class
-    approved: [glm-5-3]
+    approved: [glm-5-4]
     candidates: []
     ledger_validity_writer: false
   vision:
@@ -51,6 +51,6 @@ roles:
     ledger_validity_writer: false
   mixed:
     floor: haiku-class
-    approved: [claude-haiku-5-5, glm-5-3]
+    approved: [claude-haiku-5-5, glm-5-4]
     candidates: []
     ledger_validity_writer: false

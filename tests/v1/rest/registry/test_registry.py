@@ -40,7 +40,7 @@ def test_the_gateway_connection_travels_whole(
         "/v1/registry/resolve", params={"role": "deep-work"}, headers=bearer(context)
     )
     assert response.json() == {
-        "model": "glm-5-3",
+        "model": "glm-5-4",
         "provider": "rits",
         "connection": {
             "type": "openai-compatible",
